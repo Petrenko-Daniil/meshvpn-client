@@ -1,0 +1,6 @@
+netsh interface ipv4 delete route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 delete route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 delete route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1 store=active
+netsh interface ipv4 delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 store=active
+ipconfig /flushdns
+wfp remove

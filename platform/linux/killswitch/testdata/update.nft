@@ -1,0 +1,4 @@
+flush set inet meshvpn_client endpoints4
+add element inet meshvpn_client endpoints4 { 192.0.2.10 . udp . 443, 192.0.2.20 . tcp . 8443 }
+flush set inet meshvpn_client endpoints6
+add element inet meshvpn_client endpoints6 { 2001:db8::1 . tcp . 443 }

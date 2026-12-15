@@ -1,0 +1,159 @@
+// Package netcfg changes the Windows IP configuration that `meshvpn up`
+// needs besides the kill switch: routes and the TUN's DNS server. Commands
+// are netsh/ipconfig invocations through sysexec.Runner, so the rendering
+// is unit-tested on any OS. Every change is made with store=active: it
+// lives until the next reboot at most, and routes on the TUN vanish with
+// the adapter.
+//
+// The adapter inspector (Interfaces) is windows-only.
+package netcfg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strconv"
+	"strings"
+
+	"meshvpn.local/client/platform/linux/sysexec"
+)
+
+// Route is one IPv4 route.
+type Route struct {
+	Prefix  netip.Prefix `json:"prefix"`
+	IfIndex int          `json:"if_index"`
+	// NextHop is the gateway; the zero address (0.0.0.0) is on-link.
+	NextHop netip.Addr `json:"next_hop"`
+}
+
+func (r Route) String() string {
+	return fmt.Sprintf("%s via %s if %d", r.Prefix, r.NextHop, r.IfIndex)
+}
+
+func (r Route) validate() error {
+	if !r.Prefix.IsValid() || !r.Prefix.Addr().Is4() || r.IfIndex <= 0 || !r.NextHop.Is4() {
+		return fmt.Errorf("netcfg: invalid IPv4 route %v", r)
+	}
+	return nil
+}
+
+func (r Route) args(verb string) []string {
+	a := []string{"interface", "ipv4", verb, "route",
+		"prefix=" + r.Prefix.Masked().String(),
+		"interface=" + strconv.Itoa(r.IfIndex),
+		"nexthop=" + r.NextHop.String()}
+	if verb == "add" {
+		a = append(a, "metric=0")
+	}
+	return append(a, "store=active")
+}
+
+// AddRoute installs r, replacing a leftover identical route (after a
+// crash) instead of failing on it.
+func AddRoute(ctx context.Context, run sysexec.Runner, r Route) error {
+	if err := r.validate(); err != nil {
+		return err
+	}
+	_, _ = run.Run(ctx, "", "netsh", r.args("delete")...)
+	_, err := run.Run(ctx, "", "netsh", r.args("add")...)
+	return err
+}
+
+// DeleteRoute removes r; an absent route (or adapter) is not an error.
+func DeleteRoute(ctx context.Context, run sysexec.Runner, r Route) error {
+	if err := r.validate(); err != nil {
+		return err
+	}
+	_, err := run.Run(ctx, "", "netsh", r.args("delete")...)
+	if err != nil && notFound(err) {
+		return nil
+	}
+	return err
+}
+
+// notFound recognises netsh's "Element not found." and "The system cannot
+// find the file specified." (English UI). On a localised Windows the text
+// differs; callers that tolerate absence must ignore errors themselves.
+func notFound(err error) bool {
+	var ee *sysexec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	s := strings.ToLower(ee.Stderr + " " + ee.Cmd)
+	return strings.Contains(s, "not found") || strings.Contains(s, "cannot find")
+}
+
+// SetDNS makes addr the only DNS server of the interface (no dynamic DNS
+// registration, no reachability check: the resolver answers only through
+// the tunnel).
+func SetDNS(ctx context.Context, run sysexec.Runner, ifIndex int, addr netip.Addr) error {
+	if !addr.Is4() || ifIndex <= 0 {
+		return fmt.Errorf("netcfg: invalid DNS %v on interface %d", addr, ifIndex)
+	}
+	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "dnsservers",
+		"name="+strconv.Itoa(ifIndex), "source=static", "address="+addr.String(), "register=none", "validate=no")
+	return err
+}
+
+// ClearDNS removes the static DNS servers of the interface.
+func ClearDNS(ctx context.Context, run sysexec.Runner, ifIndex int) error {
+	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "dnsservers",
+		"name="+strconv.Itoa(ifIndex), "source=static", "address=none", "register=none", "validate=no")
+	return err
+}
+
+// SetMetric sets the interface metric. The TUN gets the lowest one, so
+// that the DNS client prefers its resolver and its routes win ties.
+func SetMetric(ctx context.Context, run sysexec.Runner, ifIndex, metric int) error {
+	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "interface",
+		"interface="+strconv.Itoa(ifIndex), "metric="+strconv.Itoa(metric), "store=active")
+	return err
+}
+
+// FlushDNS drops the DNS client cache (answers obtained outside the tunnel
+// before `up`, or through it after `down`).
+func FlushDNS(ctx context.Context, run sysexec.Runner) error {
+	_, err := run.Run(ctx, "", "ipconfig", "/flushdns")
+	return err
+}
+
+// Interface is one network adapter.
+type Interface struct {
+	Name    string // friendly name (the wintun adapter name for the TUN)
+	Index   int    // IPv4 interface index
+	LUID    uint64
+	Up      bool
+	Gateway netip.Addr // first IPv4 gateway, if any
+	Metric  uint32     // IPv4 interface metric
+}
+
+// DefaultGateway picks the IPv4 default gateway the host uses outside the
+// TUN: the operational adapter with an IPv4 gateway and the lowest metric,
+// ignoring the adapter named tun.
+func DefaultGateway(ifs []Interface, tun string) (Interface, error) {
+	var best Interface
+	found := false
+	for _, i := range ifs {
+		if i.Name == tun || !i.Up || !i.Gateway.Is4() || i.Gateway.IsUnspecified() || i.Index <= 0 {
+			continue
+		}
+		if !found || i.Metric < best.Metric {
+			best, found = i, true
+		}
+	}
+	if !found {
+		return Interface{}, errors.New("netcfg: no IPv4 default gateway outside the TUN")
+	}
+	return best, nil
+}
+
+// Find returns the adapter with the given friendly name.
+func Find(ifs []Interface, name string) (Interface, error) {
+	for _, i := range ifs {
+		if i.Name == name {
+			return i, nil
+		}
+	}
+	return Interface{}, fmt.Errorf("netcfg: adapter %q not found", name)
+}

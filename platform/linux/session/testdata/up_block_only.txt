@@ -1,0 +1,97 @@
+$ nft -f -
+  | table inet meshvpn_client
+  | delete table inet meshvpn_client
+  | table inet meshvpn_client {
+  | 	counter leaked {}
+  | 	counter dns_blocked {}
+  | 	counter ipv6_blocked {}
+  | 
+  | 	set endpoints4 {
+  | 		type ipv4_addr . inet_proto . inet_service
+  | 		elements = { 192.0.2.10 . tcp . 443, 192.0.2.10 . udp . 443 }
+  | 	}
+  | 
+  | 	set endpoints6 {
+  | 		type ipv6_addr . inet_proto . inet_service
+  | 	}
+  | 
+  | 	set lan4 {
+  | 		type ipv4_addr
+  | 		flags interval
+  | 		elements = { 192.168.1.0/24 }
+  | 	}
+  | 
+  | 	set lan6 {
+  | 		type ipv6_addr
+  | 		flags interval
+  | 	}
+  | 
+  | 	chain output {
+  | 		type filter hook output priority filter; policy drop;
+  | 		oifname "lo" accept
+  | 		ct direction reply ct state established,related accept
+  | 		meta mark 0x00004d56 ip daddr . meta l4proto . th dport @endpoints4 accept
+  | 		meta mark 0x00004d56 ip6 daddr . meta l4proto . th dport @endpoints6 accept
+  | 		udp sport 68 udp dport 67 accept
+  | 		ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept
+  | 		icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+  | 		ip6 daddr ff02::/16 icmpv6 type mld2-listener-report accept
+  | 		meta nfproto ipv6 counter name "ipv6_blocked" drop
+  | 		oifname "mvtun0" accept
+  | 		ct status dnat ip daddr 198.18.0.3 meta l4proto { tcp, udp } th dport 53 accept
+  | 		meta l4proto { tcp, udp } th dport { 53, 853 } counter name "dns_blocked" drop
+  | 		ip daddr @lan4 accept
+  | 		ip6 daddr @lan6 accept
+  | 		counter name "leaked" drop
+  | 	}
+  | 
+  | 	chain forward {
+  | 		type filter hook forward priority filter; policy drop;
+  | 		meta nfproto ipv6 counter name "ipv6_blocked" drop
+  | 		oifname "mvtun0" accept
+  | 		iifname "mvtun0" ct state established,related accept
+  | 		meta l4proto { tcp, udp } th dport { 53, 853 } counter name "dns_blocked" drop
+  | 		ip daddr @lan4 accept
+  | 		ip6 daddr @lan6 accept
+  | 		counter name "leaked" drop
+  | 	}
+  | 
+  | 	chain dns_redirect {
+  | 		type nat hook output priority dstnat; policy accept;
+  | 		oifname "lo" accept
+  | 		meta mark 0x00004d56 accept
+  | 		ip daddr != 198.18.0.3 meta l4proto { tcp, udp } th dport 53 dnat ip to 198.18.0.3
+  | 	}
+  | 
+  | 	chain dns_guard {
+  | 		type filter hook postrouting priority filter; policy accept;
+  | 		ip daddr 198.18.0.3 oifname != "mvtun0" counter name "dns_blocked" drop
+  | 	}
+  | }
+$ ip -4 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ ip -6 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ ip -4 -batch -
+  | route replace default dev mvtun0 table 19798
+  | rule add table main suppress_prefixlength 0 priority 19797
+  | rule add not fwmark 0x4d56 table 19798 priority 19798
+$ resolvectl --no-pager status
+$ ip -4 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ ip -6 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ nft list table inet meshvpn_client
+$ nft delete table inet meshvpn_client

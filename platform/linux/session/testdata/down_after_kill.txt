@@ -1,0 +1,13 @@
+$ ip link show dev mvtun0
+$ ip -4 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ ip -6 -force -batch -
+  | rule del priority 19798
+  | rule del priority 19797
+  | rule del priority 19796
+  | route flush table 19798
+$ nft list table inet meshvpn_client
+$ nft delete table inet meshvpn_client

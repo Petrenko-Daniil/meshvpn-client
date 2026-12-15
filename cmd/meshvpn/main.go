@@ -1,0 +1,413 @@
+// meshvpn is the MeshVPN native client for Linux and Windows.
+//
+//	meshvpn up [--paths /etc/meshvpn/paths.json] [--lan auto|off|CIDR,...] [--explain-log FILE]
+//	meshvpn down
+//	meshvpn service install|uninstall|start|stop   (Windows)
+//	meshvpn run --paths paths.json [--listen 127.0.0.1:1080] [--explain-log FILE]
+//	meshvpn timeline [--since 1h] [--session ID] [--json]
+//	meshvpn fixture-config <client.json> [--sni NAME]... [--server ADDR]... [--transports LIST] > paths.json
+//	meshvpn explain FILE
+//
+// Reality and Hysteria2 hops need the build tags with_utls,with_quic.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"meshvpn.local/client/agent"
+	"meshvpn.local/client/engine"
+	"meshvpn.local/client/pathconf"
+	"meshvpn.local/client/telemetry"
+	"meshvpn.local/core/path"
+)
+
+func main() {
+	if ok, code := runAsService(os.Args[1:]); ok {
+		os.Exit(code)
+	}
+	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// serviceStop delivers a service manager Stop to waitForSignal (Windows
+// service mode); nil, and so never ready, otherwise.
+var serviceStop chan os.Signal
+
+func usage(w io.Writer) int {
+	_, _ = fmt.Fprintf(w, `meshvpn client (%s/%s)
+
+usage:
+  meshvpn up [--paths FILE] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
+  meshvpn down
+  meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
+  meshvpn run --paths FILE [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
+  meshvpn timeline [--since 1h] [--session ID] [--json] [--dir DIR]
+  meshvpn fixture-config CLIENT_JSON [--sni NAME]... [--server ADDR]... [--transports LIST]
+  meshvpn explain FILE
+`, runtime.GOOS, runtime.GOARCH)
+	return 2
+}
+
+func dispatch(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return usage(stderr)
+	}
+	var err error
+	switch args[0] {
+	case "run":
+		err = cmdRun(args[1:], stderr)
+	case "up":
+		err = cmdUp(args[1:], stderr)
+	case "down":
+		err = cmdDown(args[1:], stderr)
+	case "service":
+		err = cmdService(args[1:], stderr)
+	case "timeline":
+		err = cmdTimeline(args[1:], stdout, stderr)
+	case "fixture-config":
+		err = cmdFixtureConfig(args[1:], stdout, stderr)
+	case "explain":
+		err = cmdExplain(args[1:], stdout)
+	case "-h", "--help", "help":
+		usage(stdout)
+		return 0
+	default:
+		return usage(stderr)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "meshvpn %s: %v\n", args[0], err)
+		return 1
+	}
+	return 0
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+// parseInterleaved parses flags that may come before or after positionals.
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos, nil
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+func cmdFixtureConfig(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("fixture-config", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var snis, servers listFlag
+	fs.Var(&snis, "sni", "Reality server name, repeatable, in preference order (default: client.json)")
+	fs.Var(&servers, "server", "address to dial, repeatable (default: client.json server)")
+	transports := fs.String("transports", strings.Join(pathconf.DefaultFixtureTransports, ","),
+		"comma list of reality-vision, xhttp-stream-up, xhttp-packet-up, hysteria2")
+	pos, err := parseInterleaved(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("need exactly one client.json")
+	}
+	c, err := pathconf.LoadFixtureClient(pos[0])
+	if err != nil {
+		return err
+	}
+	f, err := pathconf.FromFixture(c, pathconf.FixtureOptions{
+		Servers: servers, SNIs: snis, Transports: strings.Split(*transports, ","),
+	})
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(f)
+}
+
+func cmdExplain(args []string, stdout io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("need the explain log file")
+	}
+	b, err := os.ReadFile(args[0]) //nolint:gosec // operator-supplied file
+	if err != nil {
+		return err
+	}
+	var s agent.Snapshot
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	w := func(format string, a ...any) { _, _ = fmt.Fprintf(stdout, format, a...) }
+	w("snapshot at %s\n\npaths:\n", s.At.Format(time.RFC3339))
+	for _, p := range s.Paths {
+		w("  %-24s %-10s verified=%-5v conns=%d rtt=%v cost=%v flaps=%d reason=%s %s\n",
+			p.Path, p.State, p.Verified, p.Conns, p.RTT, p.Cost, p.Flaps, p.Reason, p.Detail)
+	}
+	w("\nswitches:\n")
+	for _, sw := range s.Switches {
+		w("  %s %s %s -> %s (%s)\n", sw.At.Format("15:04:05.000"), sw.Key, sw.From, sw.To, sw.Reason)
+	}
+	w("\nhistory:\n")
+	for _, t := range s.History {
+		w("  %s %s %s -> %s (%s) %s\n", t.At.Format("15:04:05.000"), t.Path, t.From, t.To, t.Reason, t.Detail)
+	}
+	w("\nprobes=%d deep=%d new_handshakes=%d deep_bytes=%d\n",
+		s.Stats.Probes, s.Stats.DeepProbes, s.Stats.NewHandshakes, s.Stats.DeepBytes)
+	return nil
+}
+
+// kernelFlags are the agent flags shared by run and up.
+type kernelFlags struct {
+	explainLog   *string
+	telemetryDir *string
+	logLevel     *string
+	tick         *time.Duration
+	rxGapMin     *uint64
+	newTLS       *time.Duration
+}
+
+// addKernelFlags registers the kernel overrides. Every default comes from
+// path.DefaultConfig(), the one configuration pathsim checks: the
+// flags only override it for field experiments until tactics deliver values.
+func addKernelFlags(fs *flag.FlagSet) *kernelFlags {
+	d := path.DefaultConfig()
+	return &kernelFlags{
+		explainLog:   fs.String("explain-log", "", "write the kernel state (meshvpn explain) to this file"),
+		telemetryDir: fs.String("telemetry-dir", "", "local flight-recorder ring directory (default: client state dir)"),
+		logLevel:     fs.String("log-level", "warn", "log level (sing-box; debug enables kernel trace logs)"),
+		tick:         fs.Duration("tick", d.TickInterval, "kernel tick interval"),
+		rxGapMin:     fs.Uint64("rx-gap-min-bytes", d.RxGapMinBytes, "bytes a connection must receive before a silence counts as an rx gap"),
+		newTLS:       fs.Duration("new-tls-interval", d.NewTLSInterval, "minimum gap between probes that open a new handshake to one entry"),
+	}
+}
+
+// config returns path.DefaultConfig() with the flag overrides.
+func (k *kernelFlags) config() path.Config {
+	c := path.DefaultConfig()
+	c.TickInterval = *k.tick
+	c.RxGapMinBytes = *k.rxGapMin
+	c.NewTLSInterval = *k.newTLS
+	return c
+}
+
+func (k *kernelFlags) agent(log *slog.Logger, cfg *pathconf.File, tel *agent.TelemetryConfig) *agent.Agent {
+	return newAgent(log, cfg, k.config(), tel)
+}
+
+func cmdRun(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pathsFile := fs.String("paths", "", "path config v0 (JSON)")
+	listen := fs.String("listen", "127.0.0.1:1080", "local mixed SOCKS5/HTTP inbound")
+	kf := addKernelFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *pathsFile == "" || fs.NArg() != 0 {
+		return errors.New("need --paths FILE and no positional arguments")
+	}
+	cfg, err := pathconf.Load(*pathsFile)
+	if err != nil {
+		return err
+	}
+	log := newLogger(stderr, *kf.logLevel)
+	var telCfg *agent.TelemetryConfig
+	if rec := openTelemetry(log, *kf.telemetryDir); rec != nil {
+		defer func() { _ = rec.Close() }()
+		telCfg = &agent.TelemetryConfig{Recorder: rec, Mode: "proxy"}
+	}
+	a := kf.agent(log, cfg, telCfg)
+	eng, err := engine.New(engine.Config{
+		Listen:         *listen,
+		Decider:        a.Decider(),
+		Resolver:       cfg.Resolve,
+		ProbeTarget:    cfg.Probe.Target,
+		ProbeLightPath: cfg.Probe.LightPath,
+		ProbeDeepPath:  cfg.Probe.DeepPath,
+		DialTimeout:    kf.config().DialTimeout,
+		SampleInterval: kf.config().SampleInterval,
+		LogLevel:       *kf.logLevel,
+	})
+	if err != nil {
+		return err
+	}
+	if err := eng.Start(); err != nil {
+		_ = eng.Shutdown()
+		return err
+	}
+	if err := a.Start(eng); err != nil {
+		_ = eng.Shutdown()
+		return err
+	}
+	log.Info("started", "listen", eng.ProxyAddr(), "paths", len(cfg.Paths))
+	sig := waitForSignal(log, a, *kf.explainLog, nil)
+	log.Info("stopping", "signal", signalDetail(sig))
+	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
+	dumpSnapshot(log, a, *kf.explainLog)
+	err = eng.Shutdown()
+	log.Info("stopped", "dropped_events", eng.Dropped())
+	return err
+}
+
+// waitForSignal blocks until SIGINT or SIGTERM, writing the explain log
+// every 5 s, and returns the received signal.
+func waitForSignal(log *slog.Logger, a *agent.Agent, explainLog string, reload func()) os.Signal {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	// SIGHUP calls reload (the geo-split lists of `up`); with no reload it
+	// is ignored instead of terminating the client.
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case sig := <-sigCh:
+			return sig
+		case sig := <-serviceStop:
+			return sig
+		case <-hupCh:
+			if reload != nil {
+				log.Info("reload", "signal", "SIGHUP")
+				reload()
+			}
+		case <-t.C:
+			dumpSnapshot(log, a, explainLog)
+		}
+	}
+}
+
+func dumpSnapshot(log *slog.Logger, a *agent.Agent, explainLog string) {
+	if explainLog == "" {
+		return
+	}
+	if err := writeSnapshot(explainLog, a.Snapshot()); err != nil {
+		log.Warn("explain-log", "err", err.Error())
+	}
+}
+
+// newLogger builds the JSON slog logger: Info by default (keeps switch/probe/path
+// logs at default --log-level warn) and Debug when --log-level is debug or trace.
+func newLogger(w io.Writer, level string) *slog.Logger {
+	lvl := slog.LevelInfo
+	if strings.EqualFold(level, "debug") || strings.EqualFold(level, "trace") {
+		lvl = slog.LevelDebug
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lvl}))
+}
+
+// formatTraceNum formats numeric trace inputs as a compact sorted "k=v ..." string.
+func formatTraceNum(num map[string]float64) string {
+	keys := make([]string, 0, len(num))
+	for k := range num {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		v := math.Round(num[k]*100) / 100
+		b.WriteString(strconv.FormatFloat(v, 'f', -1, 64))
+	}
+	return b.String()
+}
+
+// newAgent builds the kernel loop with logging hooks and flight-recorder telemetry.
+func newAgent(log *slog.Logger, cfg *pathconf.File, kcfg path.Config, tel *agent.TelemetryConfig) *agent.Agent {
+	return agent.New(agent.Config{
+		Kernel:       &kcfg,
+		TickInterval: kcfg.TickInterval,
+		Telemetry:    tel,
+		OnSwitch: func(s path.Switch) {
+			log.Info("switch", "at", s.At, "key", s.Key, "from", s.From, "to", s.To, "reason", s.Reason)
+		},
+		OnAction: func(act path.Action) {
+			switch act.Kind {
+			case path.ActProbe:
+				kind := "light"
+				if act.Probe.Kind == path.ProbeDeep {
+					kind = "deep"
+				}
+				log.Info("probe", "path", act.Path, "kind", kind, "reason", act.Reason, "new_handshake", act.Probe.NewHandshake)
+			case path.ActClosePath:
+				log.Info("close-path", "path", act.Path, "reason", act.Reason)
+			case path.ActCloseConn:
+				log.Info("close-conn", "path", act.Path, "conn", act.Conn, "reason", act.Reason)
+			}
+		},
+		OnTransition: func(t path.Transition) {
+			log.Info("path", "at", t.At, "path", t.Path, "from", t.From.String(), "to", t.To.String(),
+				"reason", t.Reason, "detail", t.Detail)
+		},
+		OnTrace: func(recs []path.TraceRecord, dropped uint64) {
+			if !log.Enabled(context.Background(), slog.LevelDebug) {
+				return
+			}
+			if dropped > 0 {
+				log.Debug("trace-dropped", "count", dropped)
+			}
+			for _, r := range recs {
+				attrs := []any{"at", r.At, "kind", string(r.Kind), "path", string(r.Path)}
+				if r.Reason != "" {
+					attrs = append(attrs, "reason", string(r.Reason))
+				}
+				if r.Detail != "" {
+					attrs = append(attrs, "detail", r.Detail)
+				}
+				if len(r.Num) > 0 {
+					attrs = append(attrs, "num", formatTraceNum(r.Num))
+				}
+				log.Debug("trace", attrs...)
+			}
+		},
+	}, cfg.Candidates())
+}
+
+// writeSnapshot replaces the file atomically.
+func writeSnapshot(name string, s agent.Snapshot) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".explain-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), name)
+}

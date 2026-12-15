@@ -1,0 +1,187 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/option"
+
+	"meshvpn.local/engine/meshbox"
+)
+
+// meshTag is the tag of our outbound; route.final points to it.
+const meshTag = "mesh"
+
+// boxInstance is the base-engine adapter: the only place that builds, starts
+// and stops a meshbox instance. The base is sing-box-lx (ADR-0023), wired in
+// through meshvpn.local/engine/meshbox; build tags gate its transports.
+type boxInstance struct {
+	box *meshbox.Box
+}
+
+// tunTag is the tag of the optional TUN inbound.
+const tunTag = "tun"
+
+// newBox builds a meshbox instance with a mixed inbound on listen (if not
+// empty), the TUN inbound (if configured) and route.final = mesh. The mesh
+// type is registered in a private registry handed to box.Context (no global
+// state, no change to sing-box).
+func newBox(e *Engine, listen string) (*boxInstance, *meshOutbound, error) {
+	cfg, err := boxConfig(&e.cfg, listen)
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	var created *meshOutbound
+	b, err := meshbox.New(meshbox.Options{
+		RawConfig: raw,
+		RegisterOutbounds: func(outbounds *outbound.Registry) {
+			registerMesh(outbounds, e, func(m *meshOutbound) { created = m })
+		},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("engine: %w", err)
+	}
+	if created == nil {
+		_ = b.Close()
+		return nil, nil, errors.New("engine: mesh outbound was not created")
+	}
+	return &boxInstance{box: b}, created, nil
+}
+
+// boxConfig renders the sing-box options (pure: tests pin its output).
+func boxConfig(c *Config, listen string) (map[string]any, error) {
+	var inbounds []any
+	if listen != "" {
+		host, portStr, err := net.SplitHostPort(listen)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			return nil, fmt.Errorf("engine: listen port: %w", err)
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type": "mixed", "tag": "in", "listen": host, "listen_port": port,
+		})
+	}
+	route := map[string]any{"final": meshTag}
+	cfg := map[string]any{
+		"log":      map[string]any{"level": c.LogLevel},
+		"inbounds": inbounds,
+		"outbounds": []any{
+			map[string]any{"type": meshTag, "tag": meshTag},
+			map[string]any{"type": "direct", "tag": "direct"},
+		},
+		"route": route,
+	}
+	if t := c.TUN; t != nil {
+		addTUN(cfg, route, t)
+	}
+	return cfg, nil
+}
+
+// addTUN adds the TUN inbound (system stack, no auto_route: the caller owns
+// routing) and answers every port-53 query entering it with a resolver
+// reached through the mesh outbound.
+func addTUN(cfg, route map[string]any, t *TUNConfig) {
+	tun := map[string]any{
+		"type": "tun", "tag": tunTag, "interface_name": t.Name,
+		"address": []string{t.Address.String()}, "stack": "system",
+		"auto_route": false, "dns_mode": "disabled",
+	}
+	if t.MTU != 0 {
+		tun["mtu"] = t.MTU
+	}
+	cfg["inbounds"] = append(cfg["inbounds"].([]any), tun)
+	route["rules"] = []any{map[string]any{
+		"inbound": []string{tunTag}, "port": []int{53}, "action": "hijack-dns",
+	}}
+	host, port := t.DNSServer, 53
+	if h, p, err := net.SplitHostPort(t.DNSServer); err == nil {
+		if n, err := strconv.Atoi(p); err == nil {
+			host, port = h, n
+		}
+	}
+	dns := map[string]any{
+		"servers": []any{map[string]any{
+			"type": "tcp", "tag": "tunnel", "server": host, "server_port": port, "detour": meshTag,
+		}},
+		"final": "tunnel",
+	}
+	if t.IPv4Only {
+		dns["strategy"] = "ipv4_only"
+	}
+	cfg["dns"] = dns
+	if t.GeoSplit != nil {
+		addGeoSplit(cfg, route, dns, t)
+	}
+}
+
+// Tags of the geo-split pieces.
+const (
+	geoDirectTag   = "geo-direct"
+	geoIPTag       = "geo-ip"
+	geoDomainTag   = "geo-domain"
+	geoResolverTag = "domestic"
+)
+
+// addGeoSplit routes the rule sets' destinations to a direct outbound that
+// marks its sockets, and resolves the domain rule set's names with the
+// domestic resolver (also marked, so it leaves outside the tunnel).
+//
+// Domains of TUN connections (which carry only IP addresses) come from
+// the engine's own DNS answers (reverse_mapping) or, for applications
+// with their own resolver, from sniffing TLS/HTTP/QUIC. DNS over TLS
+// (853) always stays in the tunnel, whatever its address.
+func addGeoSplit(cfg, route, dns map[string]any, t *TUNConfig) {
+	g := t.GeoSplit
+	direct := map[string]any{
+		"type": "direct", "tag": geoDirectTag, "routing_mark": g.DirectMark,
+		"domain_resolver": geoResolverTag,
+	}
+	cfg["outbounds"] = append(cfg["outbounds"].([]any), direct)
+	route["rule_set"] = []any{
+		map[string]any{"type": "local", "tag": geoIPTag, "format": "source", "path": g.IPRuleSet},
+		map[string]any{"type": "local", "tag": geoDomainTag, "format": "source", "path": g.DomainRuleSet},
+	}
+	route["rules"] = []any{
+		map[string]any{"inbound": []string{tunTag}, "action": "sniff", "sniffer": []string{"tls", "http", "quic"}},
+		map[string]any{"inbound": []string{tunTag}, "port": []int{53}, "action": "hijack-dns"},
+		map[string]any{"port": []int{853}, "action": "route", "outbound": meshTag},
+		map[string]any{"rule_set": []string{geoIPTag, geoDomainTag}, "action": "route", "outbound": geoDirectTag},
+	}
+	dns["servers"] = append(dns["servers"].([]any), map[string]any{
+		"type": "udp", "tag": geoResolverTag, "server": g.DomesticDNS.String(), "server_port": 53,
+		"routing_mark": g.DirectMark,
+	})
+	dns["rules"] = []any{
+		map[string]any{"rule_set": []string{geoDomainTag}, "action": "route", "server": geoResolverTag},
+	}
+	dns["reverse_mapping"] = true
+}
+
+func (b *boxInstance) start() error {
+	if err := b.box.Start(); err != nil {
+		return fmt.Errorf("engine: %w", err)
+	}
+	return nil
+}
+
+func (b *boxInstance) close() error {
+	return b.box.Close()
+}
+
+// parseOutbound decodes one hop with the box's registries (hop options are
+// typed by the outbound registry, as in box.New).
+func parseOutbound(ctx context.Context, raw json.RawMessage) (option.Outbound, error) {
+	return meshbox.ParseOutbound(ctx, raw)
+}

@@ -1,0 +1,288 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"meshvpn.local/client/agent"
+	"meshvpn.local/client/engine"
+	"meshvpn.local/client/pathconf"
+	"meshvpn.local/client/platform"
+	"meshvpn.local/client/platform/linux/session"
+	"meshvpn.local/client/telemetry"
+)
+
+// sysTimeout bounds every batch of system commands.
+const sysTimeout = 30 * time.Second
+
+// upSystem is the OS part of `meshvpn up`: the platform session and what
+// the engine needs to know about it. sys_windows.go and sys_other.go
+// build it from the OS's flags (sysFlags).
+type upSystem struct {
+	platform.Session
+	tun     string
+	tunAddr netip.Prefix
+	// mark is the fwmark set on the engine's outer sockets; 0 where the OS
+	// has none (Windows routes them by host routes instead).
+	mark     uint32
+	ipv4Only bool
+	// lockAttrs are logged once the kill switch is installed.
+	lockAttrs []any
+	// dnsMode describes the resolver setup after Attach.
+	dnsMode func() string
+	// geo is the running geo-split, nil when disabled (always on Windows
+	// for now).
+	geo *geoSplit
+}
+
+// cmdUp is the system-wide mode (docs/CLIENT.md §12): kill switch → TUN →
+// routing and DNS → path selection, in the foreground until SIGTERM.
+//
+// A clean stop (SIGINT/SIGTERM) removes everything and opens the network.
+// Any failure after the kill switch is installed leaves it in place
+// (fail-closed) until `meshvpn down`; so does kill -9.
+func cmdUp(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pathsFile := fs.String("paths", defaultPathsFile(), "path config v0 (JSON)")
+	lan := fs.String("lan", "auto", "LAN reachable outside the tunnel: auto (private subnets of this host's interfaces), off, or a comma list of CIDRs")
+	dnsServer := fs.String("dns", "1.1.1.1", "resolver reached through the tunnel (DNS over TCP), host[:port]")
+	inbound := fs.Bool("inbound-replies", true, "allow replies to connections opened from outside (e.g. SSH from the LAN)")
+	sf := addSysFlags(fs) // includes the geo-split flags
+	kf := addKernelFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("no positional arguments")
+	}
+	if !systemSupported() {
+		return fmt.Errorf("up is not supported on %s yet", runtime.GOOS)
+	}
+	if err := sf.validate(); err != nil {
+		return err
+	}
+	cfg, err := pathconf.Load(*pathsFile)
+	if err != nil {
+		return err
+	}
+	eps, err := cfg.Endpoints()
+	if err != nil {
+		return err
+	}
+	lanPrefixes, err := parseLAN(*lan, sf.tunName())
+	if err != nil {
+		return err
+	}
+	log := newLogger(stderr, *kf.logLevel)
+	// Geo-split lists are read here, before anything changes on the host:
+	// a broken list fails the start instead of leaving a half-configured
+	// session.
+	s, err := sf.newSystem(eps, lanPrefixes, *inbound, log)
+	if err != nil {
+		return err
+	}
+	geo := s.geo
+	sys := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), sysTimeout)
+	}
+
+	ctx, cancel := sys()
+	err = s.Lock(ctx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
+	failClosed := func(err error) error {
+		return fmt.Errorf("%w (the kill switch stays; `meshvpn down` opens the network)", err)
+	}
+
+	var telCfg *agent.TelemetryConfig
+	if rec := openTelemetry(log, *kf.telemetryDir); rec != nil {
+		defer func() { _ = rec.Close() }()
+		telCfg = &agent.TelemetryConfig{
+			Recorder:    rec,
+			Mode:        "tun",
+			IgnoreIface: s.tun,
+		}
+	}
+	a := kf.agent(log, cfg, telCfg)
+	eng, err := engine.New(engine.Config{
+		Decider:        a.Decider(),
+		Resolver:       cfg.MarkedResolver(s.mark),
+		ProbeTarget:    cfg.Probe.Target,
+		ProbeLightPath: cfg.Probe.LightPath,
+		ProbeDeepPath:  cfg.Probe.DeepPath,
+		DialTimeout:    kf.config().DialTimeout,
+		SampleInterval: kf.config().SampleInterval,
+		LogLevel:       *kf.logLevel,
+		TUN: &engine.TUNConfig{
+			Name:      s.tun,
+			Address:   s.tunAddr,
+			DNSServer: *dnsServer,
+			IPv4Only:  s.ipv4Only,
+			GeoSplit:  geo.engine(),
+		},
+	})
+	if err != nil {
+		return failClosed(err)
+	}
+	if err := eng.Start(); err != nil {
+		_ = eng.Shutdown()
+		return failClosed(err)
+	}
+	// The paths must exist on the engine before routing sends traffic
+	// into the TUN.
+	if err := a.Start(eng); err != nil {
+		_ = eng.Shutdown()
+		return failClosed(err)
+	}
+	ctx, cancel = sys()
+	err = s.Attach(ctx)
+	cancel()
+	if err != nil {
+		a.Stop()
+		_ = eng.Shutdown()
+		return failClosed(err)
+	}
+	log.Info("up", "tun", s.tun, "address", s.tunAddr.String(), "dns", s.dnsMode(), "paths", len(cfg.Paths))
+	notify(log, "READY=1\nSTATUS=up")
+
+	var reload func()
+	if geo != nil {
+		reload = func() {
+			if err := geo.reload(log); err != nil {
+				log.Warn("geo-split reload failed; the previous lists stay", "err", err.Error())
+			}
+		}
+	}
+	sig := waitForSignal(log, a, *kf.explainLog, reload)
+
+	notify(log, "STOPPING=1")
+	log.Info("stopping", "signal", signalDetail(sig))
+	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
+	dumpSnapshot(log, a, *kf.explainLog)
+	// Routing first: until the kill switch goes, nothing can leave
+	// outside the tunnel while the engine shuts down.
+	ctx, cancel = sys()
+	detachErr := s.Detach(ctx)
+	cancel()
+	engErr := eng.Shutdown()
+	if err := errors.Join(detachErr, engErr); err != nil {
+		return failClosed(err)
+	}
+	ctx, cancel = sys()
+	err = s.Unlock(ctx)
+	cancel()
+	if err != nil {
+		return failClosed(err)
+	}
+	log.Info("down", "dropped_events", eng.Dropped())
+	return nil
+}
+
+// cmdDown removes whatever `meshvpn up` left: after a clean stop it finds
+// nothing; after kill -9 or a failure it removes the kill switch, the
+// routing and a stale TUN. Stop a running `meshvpn up` first.
+func cmdDown(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	sf := addSysFlags(fs)
+	telemetryDir := fs.String("telemetry-dir", "", "local flight-recorder ring directory (default: client state dir)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("no positional arguments")
+	}
+	if err := sf.validate(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)
+	defer cancel()
+	if err := sf.down(ctx); err != nil {
+		return err
+	}
+	if terr := recordUserDown(*telemetryDir, os.Getenv("SERVICE_RESULT"), nil); terr != nil {
+		_, _ = fmt.Fprintf(stderr, "meshvpn down: telemetry: %v\n", terr)
+	}
+	return nil
+}
+
+// parseLAN turns the --lan flag into prefixes.
+func parseLAN(v, tun string) ([]netip.Prefix, error) {
+	switch v {
+	case "off", "":
+		return nil, nil
+	case "auto":
+		return session.LocalLAN(interfacePrefixes(tun)), nil
+	}
+	var out []netip.Prefix
+	for _, f := range strings.Split(v, ",") {
+		p, err := netip.ParsePrefix(strings.TrimSpace(f))
+		if err != nil {
+			return nil, fmt.Errorf("--lan: %w", err)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// interfacePrefixes lists the addresses of every interface except loopback
+// and the TUN.
+func interfacePrefixes(tun string) []netip.Prefix {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, i := range ifs {
+		if i.Flags&net.FlagLoopback != 0 || i.Name == tun {
+			continue
+		}
+		addrs, err := i.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				if p, err := netip.ParsePrefix(n.String()); err == nil {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// notify sends a state change to systemd (sd_notify); a no-op outside a
+// Type=notify unit.
+func notify(log *slog.Logger, state string) {
+	name := os.Getenv("NOTIFY_SOCKET")
+	if name == "" {
+		return
+	}
+	if name[0] == '@' {
+		name = "\x00" + name[1:]
+	}
+	c, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: name, Net: "unixgram"})
+	if err != nil {
+		log.Warn("sd_notify", "err", err.Error())
+		return
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.Write([]byte(state)); err != nil {
+		log.Warn("sd_notify", "err", err.Error())
+	}
+}

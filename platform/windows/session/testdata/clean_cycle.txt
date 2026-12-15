@@ -1,0 +1,20 @@
+wfp apply tun_luid=0x0 filters=20
+wfp apply tun_luid=0x83000000000003 filters=22
+netsh interface ipv4 delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 store=active
+netsh interface ipv4 add route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 metric=0 store=active
+netsh interface ipv4 delete route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1 store=active
+netsh interface ipv4 add route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1 metric=0 store=active
+netsh interface ipv4 delete route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 add route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0 metric=0 store=active
+netsh interface ipv4 delete route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 add route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0 metric=0 store=active
+netsh interface ipv4 set interface interface=23 metric=1 store=active
+netsh interface ipv4 set dnsservers name=23 source=static address=198.18.0.3 register=none validate=no
+ipconfig /flushdns
+netsh interface ipv4 set dnsservers name=23 source=static address=none register=none validate=no
+netsh interface ipv4 delete route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 delete route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0 store=active
+netsh interface ipv4 delete route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1 store=active
+netsh interface ipv4 delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 store=active
+ipconfig /flushdns
+wfp remove

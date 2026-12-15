@@ -1,0 +1,64 @@
+package netcfg
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+
+	"meshvpn.local/client/platform/linux/sysexec"
+)
+
+func TestDefaultGateway(t *testing.T) {
+	gw := netip.MustParseAddr("192.168.1.1")
+	ifs := []Interface{
+		{Name: "mvtun0", Index: 9, Up: true, Gateway: netip.MustParseAddr("198.18.0.2"), Metric: 1},
+		{Name: "down", Index: 3, Up: false, Gateway: netip.MustParseAddr("10.0.0.1"), Metric: 2},
+		{Name: "no-gw", Index: 4, Up: true, Metric: 3},
+		{Name: "Wi-Fi", Index: 7, Up: true, Gateway: gw, Metric: 35},
+		{Name: "Ethernet", Index: 5, Up: true, Gateway: netip.MustParseAddr("10.1.0.1"), Metric: 50},
+	}
+	got, err := DefaultGateway(ifs, "mvtun0")
+	if err != nil || got.Name != "Wi-Fi" || got.Gateway != gw {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	if _, err := DefaultGateway(ifs[:3], "mvtun0"); err == nil {
+		t.Fatal("no gateway accepted")
+	}
+	if i, err := Find(ifs, "Ethernet"); err != nil || i.Index != 5 {
+		t.Fatalf("find: %+v %v", i, err)
+	}
+}
+
+func TestRouteCommands(t *testing.T) {
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Args[2] == "delete" {
+			return "", &sysexec.ExitError{Cmd: c.String(), Code: 1, Stderr: "Element not found."}
+		}
+		return "", nil
+	}}
+	r := Route{Prefix: netip.MustParsePrefix("192.0.2.10/32"), IfIndex: 7, NextHop: netip.MustParseAddr("192.168.1.1")}
+	ctx := context.Background()
+	if err := AddRoute(ctx, f, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteRoute(ctx, f, r); err != nil {
+		t.Fatalf("absent route is an error: %v", err)
+	}
+	want := []string{
+		"netsh interface ipv4 delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 store=active",
+		"netsh interface ipv4 add route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 metric=0 store=active",
+		"netsh interface ipv4 delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1 store=active",
+	}
+	got := f.Lines()
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("call %d: %s\nwant %s", i, got[i], want[i])
+		}
+	}
+	if AddRoute(ctx, f, Route{Prefix: netip.MustParsePrefix("2001:db8::/32"), IfIndex: 1, NextHop: netip.IPv6Unspecified()}) == nil {
+		t.Fatal("IPv6 route accepted")
+	}
+	if SetDNS(ctx, f, 0, netip.MustParseAddr("198.18.0.3")) == nil {
+		t.Fatal("interface 0 accepted")
+	}
+}

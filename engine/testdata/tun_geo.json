@@ -1,0 +1,118 @@
+{
+  "dns": {
+    "final": "tunnel",
+    "reverse_mapping": true,
+    "rules": [
+      {
+        "action": "route",
+        "rule_set": [
+          "geo-domain"
+        ],
+        "server": "domestic"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "mesh",
+        "server": "1.1.1.1",
+        "server_port": 53,
+        "tag": "tunnel",
+        "type": "tcp"
+      },
+      {
+        "routing_mark": 19799,
+        "server": "198.51.100.53",
+        "server_port": 53,
+        "tag": "domestic",
+        "type": "udp"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "address": [
+        "198.18.0.1/29"
+      ],
+      "auto_route": false,
+      "dns_mode": "disabled",
+      "interface_name": "mvtun0",
+      "stack": "system",
+      "tag": "tun",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "warn"
+  },
+  "outbounds": [
+    {
+      "tag": "mesh",
+      "type": "mesh"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    },
+    {
+      "domain_resolver": "domestic",
+      "routing_mark": 19799,
+      "tag": "geo-direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "final": "mesh",
+    "rule_set": [
+      {
+        "format": "source",
+        "path": "/run/meshvpn/geo/geo-ip.json",
+        "tag": "geo-ip",
+        "type": "local"
+      },
+      {
+        "format": "source",
+        "path": "/run/meshvpn/geo/geo-domain.json",
+        "tag": "geo-domain",
+        "type": "local"
+      }
+    ],
+    "rules": [
+      {
+        "action": "sniff",
+        "inbound": [
+          "tun"
+        ],
+        "sniffer": [
+          "tls",
+          "http",
+          "quic"
+        ]
+      },
+      {
+        "action": "hijack-dns",
+        "inbound": [
+          "tun"
+        ],
+        "port": [
+          53
+        ]
+      },
+      {
+        "action": "route",
+        "outbound": "mesh",
+        "port": [
+          853
+        ]
+      },
+      {
+        "action": "route",
+        "outbound": "geo-direct",
+        "rule_set": [
+          "geo-ip",
+          "geo-domain"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,283 @@
+// Package session puts the leak-proof pieces of client/platform/windows
+// together behind platform.Session, in the order `meshvpn up` and `meshvpn
+// down` need (docs/CLIENT.md §11, §12):
+//
+//	Lock    WFP kill switch (persistent filters: they survive the process)
+//	        ... the engine creates the wintun TUN ...
+//	Attach  the kill switch re-applied with the TUN's LUID, host routes to
+//	        the entry endpoints via the physical gateway, split default
+//	        routes (0.0.0.0/1, 128.0.0.0/1) into the TUN, then the TUN's
+//	        DNS server and a DNS cache flush
+//	Detach  DNS and routes removed; the kill switch stays
+//	Unlock  kill switch removed: only on a clean stop
+//
+// The host routes live on the physical adapter, so they outlive the
+// process; Attach records them in a state file before adding them, and
+// Down (`meshvpn down`, after a crash) removes what the file lists, then
+// the kill switch. The split routes and the DNS server live on the TUN and
+// vanish with the adapter. Every Down step tolerates absent pieces, so Down
+// is idempotent.
+//
+// Everything that touches the system is injected (Firewall, Interfaces,
+// sysexec.Runner), so the order and the crash semantics are tested on any
+// OS.
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+
+	"meshvpn.local/client/platform"
+	"meshvpn.local/client/platform/linux/sysexec"
+	"meshvpn.local/client/platform/windows/netcfg"
+	"meshvpn.local/client/platform/windows/wfp"
+)
+
+// DefaultTUN is the wintun adapter name of `meshvpn up` on Windows; the
+// addresses below match the Linux client (benchmarking range, RFC 2544).
+const DefaultTUN = "mvtun0"
+
+// Default addresses: the device is .1, the system stack uses .2, the
+// in-tunnel resolver is .3.
+var (
+	DefaultTUNAddr = netip.MustParsePrefix("198.18.0.1/29")
+	DefaultDNSAddr = netip.MustParseAddr("198.18.0.3")
+)
+
+// TUNMetric is the IPv4 interface metric given to the TUN.
+const TUNMetric = 1
+
+// Firewall is the kill switch (wfp.Firewall on Windows).
+type Firewall interface {
+	Apply(c wfp.Config) error
+	Remove() error
+}
+
+// Interfaces lists the adapters (netcfg.Interfaces on Windows).
+type Interfaces func() ([]netcfg.Interface, error)
+
+// Config is the whole system state of one session.
+type Config struct {
+	TUN     string
+	TUNAddr netip.Prefix
+	DNSAddr netip.Addr
+	// App is the full path of the client executable.
+	App       string
+	Endpoints []wfp.Endpoint
+	LAN       []netip.Prefix
+	// InboundReplies keeps connections opened from outside working.
+	InboundReplies bool
+	// IPv6Tunnel is false for the IPv6 block (the only mode while paths
+	// carry no IPv6).
+	IPv6Tunnel bool
+	// StateFile records the host routes Attach added. Required.
+	StateFile string
+}
+
+// WithDefaults fills empty fields.
+func (c Config) WithDefaults() Config {
+	if c.TUN == "" {
+		c.TUN = DefaultTUN
+	}
+	if !c.TUNAddr.IsValid() {
+		c.TUNAddr = DefaultTUNAddr
+	}
+	if !c.DNSAddr.IsValid() {
+		c.DNSAddr = DefaultDNSAddr
+	}
+	return c
+}
+
+// Validate checks what the parts do not check themselves.
+func (c Config) Validate() error {
+	if !c.TUNAddr.Contains(c.DNSAddr) || c.DNSAddr == c.TUNAddr.Addr() || c.DNSAddr == c.TUNAddr.Addr().Next() {
+		return fmt.Errorf("session: DNS address %v must be in %v, not the device address or the next one", c.DNSAddr, c.TUNAddr)
+	}
+	if c.StateFile == "" {
+		return errors.New("session: StateFile is required")
+	}
+	for _, e := range c.Endpoints {
+		if !e.Addr.Unmap().Is4() {
+			return fmt.Errorf("session: entry endpoint %v: IPv6 entries are not supported on Windows yet", e.Addr)
+		}
+	}
+	return nil
+}
+
+// KillSwitch returns the kill switch config; luid is 0 before the TUN
+// exists.
+func (c Config) KillSwitch(luid uint64) wfp.Config {
+	return wfp.Config{
+		App:            c.App,
+		Endpoints:      c.Endpoints,
+		TUNLUID:        luid,
+		LAN:            c.LAN,
+		InboundReplies: c.InboundReplies,
+		IPv6Tunnel:     c.IPv6Tunnel,
+	}
+}
+
+// Session applies a Config.
+type Session struct {
+	Runner     sysexec.Runner
+	Firewall   Firewall
+	Interfaces Interfaces
+	Config     Config
+
+	tun    netcfg.Interface // set by Attach
+	routes []netcfg.Route   // added by Attach, in order
+}
+
+var _ platform.Session = (*Session)(nil)
+
+// TUNInterface is the TUN adapter found by Attach.
+func (s *Session) TUNInterface() netcfg.Interface { return s.tun }
+
+// Lock installs (or atomically takes over) the kill switch.
+func (s *Session) Lock(context.Context) error {
+	if err := s.Config.Validate(); err != nil {
+		return err
+	}
+	return s.Firewall.Apply(s.Config.KillSwitch(0))
+}
+
+// Attach opens the TUN in the kill switch, routes everything into it and
+// points the system resolver at it.
+func (s *Session) Attach(ctx context.Context) error {
+	c := s.Config
+	ifs, err := s.Interfaces()
+	if err != nil {
+		return err
+	}
+	tun, err := netcfg.Find(ifs, c.TUN)
+	if err != nil {
+		return err
+	}
+	gw, err := netcfg.DefaultGateway(ifs, c.TUN)
+	if err != nil {
+		return err
+	}
+	var routes []netcfg.Route
+	seen := map[netip.Addr]bool{}
+	for _, e := range c.Endpoints {
+		a := e.Addr.Unmap()
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		routes = append(routes, netcfg.Route{Prefix: netip.PrefixFrom(a, 32), IfIndex: gw.Index, NextHop: gw.Gateway})
+	}
+	onLink := netip.IPv4Unspecified()
+	routes = append(routes,
+		netcfg.Route{Prefix: netip.MustParsePrefix("0.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink},
+		netcfg.Route{Prefix: netip.MustParsePrefix("128.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink})
+	// Recorded before any is added: a crash half-way still leaves a full
+	// list for Down.
+	if err := saveState(c.StateFile, state{Routes: routes}); err != nil {
+		return err
+	}
+	if err := s.Firewall.Apply(c.KillSwitch(tun.LUID)); err != nil {
+		return err
+	}
+	s.tun = tun
+	for _, r := range routes {
+		if err := netcfg.AddRoute(ctx, s.Runner, r); err != nil {
+			return err
+		}
+		s.routes = append(s.routes, r)
+	}
+	if err := netcfg.SetMetric(ctx, s.Runner, tun.Index, TUNMetric); err != nil {
+		return err
+	}
+	if err := netcfg.SetDNS(ctx, s.Runner, tun.Index, c.DNSAddr); err != nil {
+		return err
+	}
+	return netcfg.FlushDNS(ctx, s.Runner)
+}
+
+// Detach removes the resolver setting and the routes. The kill switch
+// stays: until Unlock nothing leaves outside the tunnel.
+func (s *Session) Detach(ctx context.Context) error {
+	var errs []error
+	if s.tun.Index > 0 {
+		errs = append(errs, netcfg.ClearDNS(ctx, s.Runner, s.tun.Index))
+	}
+	// Reverse order: the split routes into the TUN go before the host
+	// routes that keep the entries reachable.
+	for i := len(s.routes) - 1; i >= 0; i-- {
+		errs = append(errs, netcfg.DeleteRoute(ctx, s.Runner, s.routes[i]))
+	}
+	s.routes = nil
+	errs = append(errs, removeState(s.Config.StateFile), netcfg.FlushDNS(ctx, s.Runner))
+	return errors.Join(errs...)
+}
+
+// Unlock removes the kill switch, opening the network.
+func (s *Session) Unlock(context.Context) error {
+	return s.Firewall.Remove()
+}
+
+// Down removes everything a session may have left: the host routes listed
+// in the state file, then the kill switch. Absent pieces are fine; route
+// deletions are best-effort (the adapter they were on may be gone).
+func Down(ctx context.Context, run sysexec.Runner, fw Firewall, stateFile string) error {
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	for i := len(st.Routes) - 1; i >= 0; i-- {
+		_ = netcfg.DeleteRoute(ctx, run, st.Routes[i])
+	}
+	_ = netcfg.FlushDNS(ctx, run)
+	return errors.Join(removeState(stateFile), fw.Remove())
+}
+
+type state struct {
+	Routes []netcfg.Route `json:"routes"`
+}
+
+func saveState(path string, st state) error {
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return fmt.Errorf("session: state dir: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return fmt.Errorf("session: state: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("session: state: %w", err)
+	}
+	return nil
+}
+
+func loadState(path string) (state, error) {
+	var st state
+	b, err := os.ReadFile(path) //nolint:gosec // path chosen by the caller (service state dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("session: state: %w", err)
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, fmt.Errorf("session: state %s: %w", path, err)
+	}
+	return st, nil
+}
+
+func removeState(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("session: state: %w", err)
+	}
+	return nil
+}

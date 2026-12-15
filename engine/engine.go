@@ -1,0 +1,328 @@
+// Package engine is "meshbox" (ADR-0023): the sing-box engine embedded as a
+// library in the client process, with our own `mesh` outbound that asks a
+// path.Decider for every new connection and implements contract C10
+// (path.Dataplane, core/path/contract.go).
+//
+// The public surface is core/path types plus Config. Everything specific to
+// the sing-box code base lives behind box.go (building and starting the box,
+// registries, option parsing) and the mesh outbound files, so switching the
+// base from upstream sing-box to the sing-box-lx fork touches go.mod and
+// those files only.
+//
+// The prototype this package is ported from is lab/spikes/s10-mesh-outbound.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"meshvpn.local/core/path"
+)
+
+// HopResolver turns a path into one sing-box outbound JSON object per hop,
+// in dial order (element 0 is dialed from this device). Detour fields are
+// overwritten by the engine. It is injected so that the transport catalogue
+// (ClientView → outbound options) stays outside the engine and tests can
+// supply their own hops.
+type HopResolver func(spec path.PathSpec) ([]json.RawMessage, error)
+
+// Config configures an Engine.
+type Config struct {
+	// Listen is the local mixed (SOCKS5/HTTP) inbound, host:port. Port 0
+	// picks a free port; see Engine.ProxyAddr. Default 127.0.0.1:0, or no
+	// mixed inbound at all when TUN is set.
+	Listen string
+	// TUN, if set, adds a TUN inbound (the system-wide mode of `meshvpn
+	// up`). Routing, the kill switch and the system resolver are owned by
+	// the caller (client/platform/linux), not by the engine.
+	TUN *TUNConfig
+	// Decider chooses a path for every new connection. Required.
+	Decider path.Decider
+	// Resolver builds hop outbounds for a path. Required.
+	Resolver HopResolver
+	// ProbeTarget is host:port of the HTTP endpoint reached through a path
+	// by Probe (in production: the exit's overlay /generate_204 service).
+	ProbeTarget string
+	// ProbeLightPath is the light probe request path. Default /generate_204.
+	ProbeLightPath string
+	// ProbeDeepPath is a fmt pattern with one %d for the byte count.
+	// Default /bytes?n=%d.
+	ProbeDeepPath string
+	// DialTimeout bounds one dial over one path. Default
+	// path.DefaultConfig().DialTimeout (the value pathsim assumes).
+	DialTimeout time.Duration
+	// ProbeConnIdle: a pooled probe connection idle for longer is closed.
+	// Default path.DefaultConfig().ProbeConnIdle.
+	ProbeConnIdle time.Duration
+	// SampleInterval is the period of ConnSample/SocketInfo events.
+	// Default path.DefaultConfig().SampleInterval.
+	SampleInterval time.Duration
+	// EventBuffer is the capacity of the Events channel. Default 4096.
+	EventBuffer int
+	// LogLevel is the sing-box log level. Default "warn".
+	LogLevel string
+}
+
+// TUNConfig is the TUN inbound. The engine creates the device and assigns
+// Address; it installs no routes (auto_route off).
+type TUNConfig struct {
+	// Name is the interface name, e.g. "mvtun0". Required.
+	Name string
+	// Address is the IPv4 address and prefix of the device, e.g.
+	// 198.18.0.1/29. The system stack uses the next address internally.
+	Address netip.Prefix
+	// MTU of the device; 0 means the sing-box default.
+	MTU uint32
+	// DNSServer is the resolver reached through the mesh outbound
+	// (host[:port], plain DNS over TCP inside the tunnel). DNS queries to
+	// port 53 that enter the TUN are answered by the engine with it.
+	// Required.
+	DNSServer string
+	// IPv4Only answers AAAA queries with nothing (IPv6 blocked by the
+	// kill switch, so applications do not wait on IPv6 first).
+	IPv4Only bool
+	// GeoSplit, if set, sends matching destinations DIRECT instead of
+	// through the mesh outbound (docs/CLIENT.md §11.6).
+	GeoSplit *GeoSplitConfig
+}
+
+// GeoSplitConfig routes destinations in two rule-set files DIRECT: their
+// sockets carry DirectMark, which the caller's policy routing sends to
+// the physical interface and its kill switch lets out. Names that match
+// the domain rule set are resolved by DomesticDNS, outside the tunnel; all
+// other names still go to TUNConfig.DNSServer through the tunnel.
+type GeoSplitConfig struct {
+	// IPRuleSet and DomainRuleSet are sing-box "source" rule-set files
+	// (client/engine/geosplit). The engine watches them: replacing a file
+	// reloads its rules.
+	IPRuleSet, DomainRuleSet string
+	// DirectMark is the fwmark of direct sockets. Required; it must
+	// differ from the mark of the outer (entry) sockets.
+	DirectMark uint32
+	// DomesticDNS is the IP address of the resolver for matching names
+	// (plain DNS over UDP, port 53, reached directly).
+	DomesticDNS netip.Addr
+}
+
+func (c *Config) setDefaults() {
+	if c.Listen == "" && c.TUN == nil {
+		c.Listen = "127.0.0.1:0"
+	}
+	if c.ProbeLightPath == "" {
+		c.ProbeLightPath = "/generate_204"
+	}
+	if c.ProbeDeepPath == "" {
+		c.ProbeDeepPath = "/bytes?n=%d"
+	}
+	kc := path.DefaultConfig()
+	if c.DialTimeout <= 0 {
+		c.DialTimeout = kc.DialTimeout
+	}
+	if c.SampleInterval <= 0 {
+		c.SampleInterval = kc.SampleInterval
+	}
+	if c.ProbeConnIdle <= 0 {
+		c.ProbeConnIdle = kc.ProbeConnIdle
+	}
+	if c.EventBuffer <= 0 {
+		c.EventBuffer = 4096
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "warn"
+	}
+}
+
+// Engine is one embedded engine instance. It implements path.Dataplane.
+type Engine struct {
+	cfg   Config
+	box   *boxInstance
+	mesh  *meshOutbound
+	proxy string
+
+	ids    atomic.Uint64 // conn, socket and probe ids share one counter
+	evMu   sync.RWMutex
+	events chan path.Event
+	closed bool
+
+	dropped atomic.Uint64
+
+	stopMonitor context.CancelFunc
+	monitorDone chan struct{}
+}
+
+var _ path.Dataplane = (*Engine)(nil)
+
+// New builds the engine; nothing listens until Start.
+func New(cfg Config) (*Engine, error) {
+	cfg.setDefaults()
+	if cfg.Decider == nil || cfg.Resolver == nil {
+		return nil, errors.New("engine: Decider and Resolver are required")
+	}
+	if cfg.TUN != nil {
+		if err := cfg.TUN.validate(); err != nil {
+			return nil, err
+		}
+	}
+	listen := ""
+	if cfg.Listen != "" {
+		var err error
+		if listen, err = resolveListen(cfg.Listen); err != nil {
+			return nil, err
+		}
+	}
+	e := &Engine{cfg: cfg, proxy: listen, events: make(chan path.Event, cfg.EventBuffer)}
+	b, m, err := newBox(e, listen)
+	if err != nil {
+		return nil, err
+	}
+	e.box, e.mesh = b, m
+	return e, nil
+}
+
+func (t *TUNConfig) validate() error {
+	if t.Name == "" || len(t.Name) > 15 {
+		return fmt.Errorf("engine: invalid TUN name %q", t.Name)
+	}
+	if !t.Address.IsValid() || !t.Address.Addr().Is4() || t.Address.Bits() > 30 {
+		return fmt.Errorf("engine: TUN address %v must be IPv4 with a prefix of /30 or shorter", t.Address)
+	}
+	if t.DNSServer == "" {
+		return errors.New("engine: TUN needs a DNS server")
+	}
+	if g := t.GeoSplit; g != nil {
+		if g.IPRuleSet == "" || g.DomainRuleSet == "" {
+			return errors.New("engine: geo-split needs both rule-set files")
+		}
+		if g.DirectMark == 0 {
+			return errors.New("engine: geo-split needs a direct fwmark")
+		}
+		if !g.DomesticDNS.IsValid() || g.DomesticDNS.IsUnspecified() {
+			return errors.New("engine: geo-split needs a domestic resolver address")
+		}
+	}
+	return nil
+}
+
+// resolveListen replaces port 0 with a free port so that the address is
+// known before sing-box binds it.
+func resolveListen(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("engine: listen %q: %w", addr, err)
+	}
+	if port != "0" {
+		return addr, nil
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return "", fmt.Errorf("engine: pick listen port: %w", err)
+	}
+	a := l.Addr().String()
+	_ = l.Close()
+	return a, nil
+}
+
+// ProxyAddr is the address of the local mixed (SOCKS5/HTTP) inbound, or ""
+// if there is none.
+func (e *Engine) ProxyAddr() string { return e.proxy }
+
+// Start starts the box and the sampling loop.
+func (e *Engine) Start() error {
+	if err := e.box.start(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.stopMonitor = cancel
+	e.monitorDone = make(chan struct{})
+	go func() {
+		defer close(e.monitorDone)
+		e.mesh.monitor(ctx, e.cfg.SampleInterval)
+	}()
+	return nil
+}
+
+// Shutdown stops the engine, closes every connection and the Events channel.
+// (Close is taken by path.Dataplane: it closes one connection.)
+func (e *Engine) Shutdown() error {
+	if e.stopMonitor != nil {
+		e.stopMonitor()
+		<-e.monitorDone
+	}
+	err := e.box.close()
+	e.evMu.Lock()
+	if !e.closed {
+		e.closed = true
+		close(e.events)
+	}
+	e.evMu.Unlock()
+	return err
+}
+
+// Dropped is the number of events dropped because the consumer was slow.
+func (e *Engine) Dropped() uint64 { return e.dropped.Load() }
+
+// emit delivers an event without blocking the data path; when the buffer is
+// full the event is counted in Dropped.
+func (e *Engine) emit(ev path.Event) {
+	e.evMu.RLock()
+	defer e.evMu.RUnlock()
+	if e.closed {
+		return
+	}
+	select {
+	case e.events <- ev:
+	default:
+		e.dropped.Add(1)
+	}
+}
+
+// Events implements path.Dataplane.
+func (e *Engine) Events() <-chan path.Event { return e.events }
+
+// EnsurePaths implements path.Dataplane.
+func (e *Engine) EnsurePaths(_ context.Context, specs []path.PathSpec) error {
+	return e.mesh.ensurePaths(specs)
+}
+
+// Probe implements path.Dataplane. The result arrives as a ProbeResult event.
+// A probe with NewHandshake=false rides the path's pooled probe connection
+// (see meshOutbound.probe) and fails with path.CauseNoConn when the path
+// has no open connection to its entry.
+func (e *Engine) Probe(ctx context.Context, id path.PathID, spec path.ProbeSpec) (path.ProbeID, error) {
+	if !e.mesh.hasPath(id) {
+		return 0, fmt.Errorf("engine: unknown path %q", id)
+	}
+	if e.cfg.ProbeTarget == "" {
+		return 0, errors.New("engine: no probe target configured")
+	}
+	// The kernel chooses the probe id and matches results by it (C10).
+	pid := spec.ID
+	if pid == 0 {
+		pid = path.ProbeID(e.ids.Add(1))
+	}
+	go e.mesh.probe(context.WithoutCancel(ctx), pid, id, spec)
+	return pid, nil
+}
+
+// CloseConn implements path.Dataplane: the application side sees the
+// connection end at once.
+func (e *Engine) CloseConn(conn path.ConnID, reason path.ReasonCode) error {
+	e.mesh.closeConn(conn, reason)
+	return nil
+}
+
+// ClosePath implements path.Dataplane.
+func (e *Engine) ClosePath(id path.PathID, reason path.ReasonCode) error {
+	e.mesh.closePath(id, reason)
+	return nil
+}
+
+// Migrate implements path.Dataplane; unsupported until milestone D.
+func (e *Engine) Migrate(path.ConnID, path.PathID) error { return path.ErrUnsupported }

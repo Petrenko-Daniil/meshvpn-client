@@ -1,0 +1,70 @@
+# MeshVPN client (docs/CLIENT.md §11, §12).
+#
+# Fail-closed: the nftables kill switch (table inet meshvpn_client) lives in the
+# kernel and survives the process. A crash, SIGKILL or a restart keeps it in
+# place; the restarted agent re-adopts it (atomic replace). Only a clean
+# stop (`systemctl stop`: SIGTERM, `meshvpn up` tears down and exits 0,
+# SERVICE_RESULT=success) removes it, the same as `meshvpn down`.
+#
+# Paths: /etc/meshvpn/paths.json (path config v0, contains credentials:
+# mode 0600). Extra flags (e.g. --lan off) go into a drop-in that resets
+# ExecStart.
+#
+# Geo-split (on by default, --geo-split=false disables it): list overrides
+# in /etc/meshvpn/geo/ (ru-cidr.txt, ru-domains.txt); after replacing a
+# file, `systemctl reload meshvpn` applies it without dropping the tunnel.
+[Unit]
+Description=MeshVPN client
+Documentation=file:///usr/share/doc/meshvpn/CLIENT.md
+Wants=network-pre.target
+After=network-pre.target systemd-resolved.service
+Before=network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/meshvpn up --paths /etc/meshvpn/paths.json
+ExecReload=/bin/kill -HUP $MAINPID
+# Clean stop only: make sure the network is open again (normally `up` has
+# already removed everything). On failure the kill switch and the
+# policy-routing rules stay (fail-closed); the TUN, its routes and its
+# resolved settings vanish with the process.
+ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] && exec /usr/bin/meshvpn down; exit 0'
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+
+StateDirectory=meshvpn
+StateDirectoryMode=0700
+RuntimeDirectory=meshvpn
+RuntimeDirectoryMode=0750
+ConfigurationDirectory=meshvpn
+
+# Hardening. Root is needed only for the capabilities below.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,210 @@
+//go:build windows
+
+// Package service runs `meshvpn up` as a Windows service, the counterpart
+// of the systemd unit on Linux (client/packaging/systemd): automatic start
+// at boot, restart on failure, a clean stop on `meshvpn service stop` or
+// shutdown.
+//
+// Crash semantics follow the kill switch (client/platform/windows/wfp):
+// the WFP filters are persistent, so between a crash and the restart by
+// the service manager the host stays closed, and the restarted process
+// takes the filters over atomically. A clean stop removes them.
+//
+// It uses golang.org/x/sys/windows/svc and svc/mgr, part of the
+// golang.org/x/sys module the client already requires.
+package service
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+// DefaultName is the service name.
+const DefaultName = "MeshVPN"
+
+// Config describes the service to install.
+type Config struct {
+	Name        string
+	DisplayName string
+	Description string
+	// Exe is the full path of meshvpn.exe; Args follow it (e.g. "up",
+	// "--paths", ...).
+	Exe  string
+	Args []string
+}
+
+// IsService reports whether the process was started by the service
+// control manager.
+func IsService() (bool, error) { return svc.IsWindowsService() }
+
+// Install registers the service: automatic start, restart 5 s after a
+// crash or a non-zero exit (three times a day, the counter resets daily).
+func Install(c Config) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("service: connect to the service manager (administrator rights needed): %w", err)
+	}
+	defer func() { _ = m.Disconnect() }()
+	if s, err := m.OpenService(c.Name); err == nil {
+		_ = s.Close()
+		return fmt.Errorf("service: %s is already installed (uninstall it first)", c.Name)
+	}
+	s, err := m.CreateService(c.Name, c.Exe, mgr.Config{
+		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
+		StartType:    mgr.StartAutomatic,
+		ErrorControl: mgr.ErrorNormal,
+		DisplayName:  c.DisplayName,
+		Description:  c.Description,
+	}, c.Args...)
+	if err != nil {
+		return fmt.Errorf("service: create %s: %w", c.Name, err)
+	}
+	defer func() { _ = s.Close() }()
+	restart := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: 5 * time.Second}
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 24*60*60); err != nil {
+		return fmt.Errorf("service: recovery actions: %w", err)
+	}
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return fmt.Errorf("service: recovery on failures: %w", err)
+	}
+	return nil
+}
+
+// Uninstall stops the service if it runs and deletes it. The caller then
+// removes whatever a crashed run left (`meshvpn down`).
+func Uninstall(name string, timeout time.Duration) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("service: connect to the service manager (administrator rights needed): %w", err)
+	}
+	defer func() { _ = m.Disconnect() }()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("service: open %s: %w", name, err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := stop(s, timeout); err != nil {
+		return err
+	}
+	if err := s.Delete(); err != nil {
+		return fmt.Errorf("service: delete %s: %w", name, err)
+	}
+	return nil
+}
+
+// Start starts the service and waits until it runs or stops.
+func Start(name string, timeout time.Duration) error {
+	return withService(name, func(s *mgr.Service) error {
+		if err := s.Start(); err != nil {
+			return fmt.Errorf("service: start %s: %w", name, err)
+		}
+		st, err := waitState(s, func(st svc.State) bool { return st == svc.Running || st == svc.Stopped }, timeout)
+		if err != nil {
+			return err
+		}
+		if st != svc.Running {
+			return fmt.Errorf("service: %s stopped right after start (see its log)", name)
+		}
+		return nil
+	})
+}
+
+// Stop asks the service to stop (a clean stop: the network is opened) and
+// waits for it.
+func Stop(name string, timeout time.Duration) error {
+	return withService(name, func(s *mgr.Service) error { return stop(s, timeout) })
+}
+
+func withService(name string, fn func(*mgr.Service) error) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("service: connect to the service manager (administrator rights needed): %w", err)
+	}
+	defer func() { _ = m.Disconnect() }()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("service: open %s: %w", name, err)
+	}
+	defer func() { _ = s.Close() }()
+	return fn(s)
+}
+
+func stop(s *mgr.Service, timeout time.Duration) error {
+	st, err := s.Query()
+	if err != nil {
+		return fmt.Errorf("service: query %s: %w", s.Name, err)
+	}
+	if st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("service: stop %s: %w", s.Name, err)
+	}
+	_, err = waitState(s, func(st svc.State) bool { return st == svc.Stopped }, timeout)
+	return err
+}
+
+func waitState(s *mgr.Service, done func(svc.State) bool, timeout time.Duration) (svc.State, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		st, err := s.Query()
+		if err != nil {
+			return 0, fmt.Errorf("service: query %s: %w", s.Name, err)
+		}
+		if done(st.State) {
+			return st.State, nil
+		}
+		if time.Now().After(deadline) {
+			return st.State, fmt.Errorf("service: %s still in state %d after %v", s.Name, st.State, timeout)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// Run serves the service control manager until run returns. run gets a
+// channel that is closed when the manager asks the service to stop
+// (Stop or system shutdown); run must then stop cleanly and return. A
+// non-nil error from run is reported as a service-specific exit code 1,
+// which makes the manager apply the recovery actions (restart).
+func Run(name string, run func(stop <-chan struct{}) error) error {
+	return svc.Run(name, &handler{run: run})
+}
+
+type handler struct {
+	run func(stop <-chan struct{}) error
+}
+
+func (h *handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+	status <- svc.Status{State: svc.StartPending}
+	stopCh := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- h.run(stopCh) }()
+	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	stopping := false
+	for {
+		select {
+		case c := <-req:
+			switch c.Cmd {
+			case svc.Interrogate:
+				status <- c.CurrentStatus
+			case svc.Stop, svc.Shutdown:
+				if !stopping {
+					stopping = true
+					status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
+					close(stopCh)
+				}
+			default:
+			}
+		case err := <-done:
+			if err != nil {
+				return true, 1
+			}
+			return false, 0
+		}
+	}
+}

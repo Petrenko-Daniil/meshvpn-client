@@ -1,0 +1,28 @@
+# Domains that go DIRECT (resolved by the domestic resolver, connected
+# outside the tunnel). One domain suffix per line: "example.ru" matches
+# example.ru and every name under it. "#" starts a comment. Unicode names
+# are converted to punycode. Format: docs/CLIENT.md §11.6.
+
+# National top-level domains.
+ru
+su
+рф
+москва
+moscow
+tatar
+дети
+
+# Russian services on other TLDs (their own domains under .ru match above).
+yandex.net
+yandex.com
+yastatic.net
+yandex.cloud
+yandexcloud.net
+vk.com
+vk.me
+vk.cc
+vkuser.net
+userapi.com
+vk-cdn.net
+mycdn.me
+mradx.net

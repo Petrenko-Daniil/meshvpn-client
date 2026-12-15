@@ -1,0 +1,25 @@
+connect_v4     permit w=15 loopback  # loopback
+connect_v6     permit w=15 loopback  # loopback
+recv_accept_v4 permit w=15 loopback  # loopback
+recv_accept_v6 permit w=15 loopback  # loopback
+connect_v4     permit w=14 iface=0x6000000001234  # tun
+connect_v6     permit w=14 iface=0x6000000001234  # tun
+recv_accept_v4 permit w=14 iface=0x6000000001234  # tun
+recv_accept_v6 permit w=14 iface=0x6000000001234  # tun
+connect_v4     permit w=13 app=C:\Program Files\MeshVPN\meshvpn.exe remote=192.0.2.10 rport=443 proto=tcp  # endpoint 192.0.2.10:443/tcp
+connect_v4     permit w=13 app=C:\Program Files\MeshVPN\meshvpn.exe remote=198.51.100.20 rport=443 proto=udp  # endpoint 198.51.100.20:443/udp
+connect_v6     permit w=13 app=C:\Program Files\MeshVPN\meshvpn.exe remote=2001:db8::1 rport=8443 proto=tcp  # endpoint [2001:db8::1]:8443/tcp
+connect_v4     block  w=12 proto=tcp proto=udp rport=53 rport=853  # dns outside the tunnel
+connect_v6     block  w=12 proto=tcp proto=udp rport=53 rport=853  # dns outside the tunnel
+connect_v4     permit w=11 proto=udp lport=68 rport=67  # dhcpv4
+recv_accept_v4 permit w=11 proto=udp lport=68 rport=67  # dhcpv4
+connect_v6     permit w=11 proto=udp lport=546 rport=547  # dhcpv6
+connect_v6     permit w=11 proto=icmpv6 icmp_type=133 icmp_type=134 icmp_type=135 icmp_type=136 icmp_type=137  # ipv6 neighbour discovery
+recv_accept_v6 permit w=11 proto=udp lport=546 rport=547  # dhcpv6
+recv_accept_v6 permit w=11 proto=icmpv6 icmp_type=133 icmp_type=134 icmp_type=135 icmp_type=136 icmp_type=137  # ipv6 neighbour discovery
+connect_v4     permit w=10 remote=192.168.1.0/24  # lan
+recv_accept_v4 permit w=10 remote=192.168.1.0/24  # lan
+connect_v6     permit w=10 remote=fe80::/10  # lan
+recv_accept_v6 permit w=10 remote=fe80::/10  # lan
+connect_v4     block  w=0   # block all
+connect_v6     block  w=0   # block all
