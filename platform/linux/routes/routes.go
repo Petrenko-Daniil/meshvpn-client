@@ -12,6 +12,12 @@
 //
 //	rule priority P-2: fwmark DIRECT lookup main
 //
+// With MonitorMark (opt-in, for an external measurement service) one more
+// rule sends that service's sockets to the main table as well, so they
+// measure the physical network instead of the tunnel:
+//
+//	rule priority P-3: fwmark MONITOR lookup main
+//
 // Packets the engine marks with MARK (SO_MARK on its dials to entries) skip
 // rule P and leave by the main table's default route, so the tunnel never
 // loops into itself. The kill switch then decides whether they may leave.
@@ -48,6 +54,10 @@ type Config struct {
 	// DirectMark, if non-zero, is the fwmark of the engine's direct
 	// (geo-split) sockets; they bypass the TUN. It must differ from Mark.
 	DirectMark uint32
+	// MonitorMark, if non-zero, is the fwmark of an external measurement
+	// service's sockets; they bypass the TUN. It must differ from Mark and
+	// DirectMark. Zero (the default) adds no rule.
+	MonitorMark uint32
 }
 
 var ifaceRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
@@ -71,7 +81,10 @@ func (c Config) normalize() (Config, error) {
 	if c.DirectMark != 0 && c.DirectMark == c.Mark {
 		return c, fmt.Errorf("routes: direct fwmark equals the outer-socket fwmark")
 	}
-	if c.Priority < 3 || c.Priority > 32765 {
+	if c.MonitorMark != 0 && (c.MonitorMark == c.Mark || c.MonitorMark == c.DirectMark) {
+		return c, fmt.Errorf("routes: monitor fwmark equals the outer-socket or direct fwmark")
+	}
+	if c.Priority < 4 || c.Priority > 32765 {
 		return c, fmt.Errorf("routes: invalid priority %d", c.Priority)
 	}
 	return c, nil
@@ -87,6 +100,9 @@ func Render(cfg Config) (v4, v6 string, err error) {
 	script := func() string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "route replace default dev %s table %d\n", c.TUN, c.Table)
+		if c.MonitorMark != 0 {
+			fmt.Fprintf(&b, "rule add fwmark 0x%x table main priority %d\n", c.MonitorMark, c.Priority-3)
+		}
 		if c.DirectMark != 0 {
 			fmt.Fprintf(&b, "rule add fwmark 0x%x table main priority %d\n", c.DirectMark, c.Priority-2)
 		}
@@ -102,11 +118,11 @@ func Render(cfg Config) (v4, v6 string, err error) {
 }
 
 // renderRemove returns a script that deletes everything Render installs,
-// the direct rule included whether or not it is configured (a leftover of
-// an earlier geo-split session).
+// the direct and monitor rules included whether or not they are configured
+// (leftovers of an earlier session).
 func renderRemove(c Config) string {
-	return fmt.Sprintf("rule del priority %d\nrule del priority %d\nrule del priority %d\nroute flush table %d\n",
-		c.Priority, c.Priority-1, c.Priority-2, c.Table)
+	return fmt.Sprintf("rule del priority %d\nrule del priority %d\nrule del priority %d\nrule del priority %d\nroute flush table %d\n",
+		c.Priority, c.Priority-1, c.Priority-2, c.Priority-3, c.Table)
 }
 
 // Routes installs and removes the policy routing through a Runner.

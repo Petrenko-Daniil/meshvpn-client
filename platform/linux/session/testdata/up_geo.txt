@@ -77,11 +77,13 @@ $ ip -4 -force -batch -
   | rule del priority 19798
   | rule del priority 19797
   | rule del priority 19796
+  | rule del priority 19795
   | route flush table 19798
 $ ip -6 -force -batch -
   | rule del priority 19798
   | rule del priority 19797
   | rule del priority 19796
+  | rule del priority 19795
   | route flush table 19798
 $ ip -4 -batch -
   | route replace default dev mvtun0 table 19798
