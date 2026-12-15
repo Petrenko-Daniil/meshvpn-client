@@ -1,6 +1,7 @@
 package pathconf
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +22,10 @@ import (
 // and bundle.EffectiveCreds (spec/bundle/README.md §7).
 //
 // Gap note: pathconf.File currently represents single-hop entry paths (v0),
-// and Transport.Params key names are not yet frozen in a formal spec table
-// (they follow spec/bundle/README.md §4.2 and spec/vectors/bundle/gen_reference.py).
+// and AWG entries are skipped because client/engine only builds sing-box
+// outbounds (WireGuard/AWG requires endpoint support and with_wireguard/with_awg
+// build tags). Leaf-cert SHA-256 pinning (pin) without spki is also rejected
+// because sing-box outbounds only pin SPKI via certificate_public_key_sha256.
 func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint64) (*File, error) {
 	if view == nil {
 		return nil, errors.New("pathconf: nil ClientView")
@@ -144,111 +147,268 @@ func entryOutbound(ep bundle.EntryPoint, nc bundle.NodeCred) (map[string]any, st
 
 	switch ep.Transport.Protocol {
 	case "vless":
-		uuidStr, err := formatUUID(nc.Secret)
-		if err != nil {
-			return nil, "", false, err
-		}
-		ob := map[string]any{
-			"type":        "vless",
-			"server":      ipStr,
-			"server_port": ep.Port,
-			"uuid":        uuidStr,
-		}
-		security := paramString(params, "security")
-		sni := paramString(params, "sni", "server_name")
-		flow := paramString(params, "flow")
-		network := paramString(params, "network", "transport")
-		xPath := paramString(params, "path")
-		mode := paramString(params, "mode")
-		fp := paramString(params, "fp", "fingerprint")
-		pbk := paramBase64URL(params, "pbk", "public_key")
-		sid := paramHex(params, "sid", "short_id")
+		return vlessOutbound(ipStr, ep.Port, nc.Secret, params)
+	case "hysteria2":
+		return hysteria2Outbound(ipStr, ep.Port, nc.Secret, params)
+	case "trojan":
+		return trojanOutbound(ipStr, ep.Port, nc.Secret, params)
+	case "awg":
+		return nil, "", false, errors.New("awg is not supported by client/engine (requires sing-box endpoint support and with_wireguard,with_awg build tags)")
+	default:
+		return nil, "", false, fmt.Errorf("unsupported entry protocol %q", ep.Transport.Protocol)
+	}
+}
 
-		if security == "reality" || pbk != "" {
-			if fp == "" {
-				fp = "chrome"
+func vlessOutbound(ipStr string, port uint16, secret []byte, params map[string]bundle.Scalar) (map[string]any, string, bool, error) {
+	uuidStr, err := formatUUID(secret)
+	if err != nil {
+		return nil, "", false, err
+	}
+	ob := map[string]any{
+		"type":        "vless",
+		"server":      ipStr,
+		"server_port": port,
+		"uuid":        uuidStr,
+	}
+	network, _, err := paramText(params, "network")
+	if err != nil {
+		return nil, "", false, err
+	}
+	security, _, err := paramText(params, "security")
+	if err != nil {
+		return nil, "", false, err
+	}
+	flow, _, err := paramText(params, "flow")
+	if err != nil {
+		return nil, "", false, err
+	}
+
+	if network == "xhttp" {
+		if flow != "" {
+			return nil, "", false, errors.New("vless xhttp must not set flow")
+		}
+		switch security {
+		case "reality":
+			tlsObj, err := buildRealityTLS(params)
+			if err != nil {
+				return nil, "", false, err
 			}
-			ob["tls"] = map[string]any{
-				"enabled":     true,
-				"server_name": sni,
-				"utls":        map[string]any{"enabled": true, "fingerprint": fp},
-				"reality":     map[string]any{"enabled": true, "public_key": pbk, "short_id": sid},
-			}
-		} else if security == "tls" || sni != "" {
+			ob["tls"] = tlsObj
+		case "tls":
 			tlsObj := map[string]any{"enabled": true}
+			sni, _, err := paramText(params, "sni")
+			if err != nil {
+				return nil, "", false, err
+			}
 			if sni != "" {
 				tlsObj["server_name"] = sni
+			}
+			fp, _, err := paramText(params, "fp")
+			if err != nil {
+				return nil, "", false, err
 			}
 			if fp != "" {
 				tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 			}
 			ob["tls"] = tlsObj
+		default:
+			return nil, "", false, fmt.Errorf("vless xhttp unsupported security %q", security)
 		}
-
-		if network == "xhttp" || mode != "" || xPath != "" {
-			if mode == "" {
-				mode = "packet-up"
-			}
-			if xPath == "" {
-				xPath = "/"
-			}
-			ob["transport"] = map[string]any{
-				"type": "xhttp",
-				"path": xPath,
-				"mode": mode,
-			}
-			return ob, "xhttp-" + mode, false, nil
+		xPath, _, err := paramText(params, "path")
+		if err != nil {
+			return nil, "", false, err
 		}
-		if flow != "" {
-			ob["flow"] = flow
+		if xPath == "" {
+			xPath = "/"
+		} else if !strings.HasPrefix(xPath, "/") {
+			return nil, "", false, fmt.Errorf("vless xhttp path %q must start with '/'", xPath)
 		}
-		if flow == "xtls-rprx-vision" {
-			return ob, TrRealityVision, false, nil
+		mode, _, err := paramText(params, "mode")
+		if err != nil {
+			return nil, "", false, err
 		}
-		return ob, "vless", false, nil
-
-	case "hysteria2":
-		ob := map[string]any{
-			"type":        "hysteria2",
-			"server":      ipStr,
-			"server_port": ep.Port,
-			"password":    formatPassword(nc.Secret),
+		if mode == "" {
+			mode = "packet-up"
 		}
-		tlsObj := map[string]any{
-			"enabled": true,
-			"alpn":    []string{"h3"},
+		if mode != "stream-up" && mode != "packet-up" {
+			return nil, "", false, fmt.Errorf("vless xhttp unsupported mode %q", mode)
 		}
-		if sni := paramString(params, "sni", "server_name"); sni != "" {
-			tlsObj["server_name"] = sni
+		ob["transport"] = map[string]any{
+			"type": "xhttp",
+			"path": xPath,
+			"mode": mode,
 		}
-		if cert := paramString(params, "certificate", "cert_pem"); cert != "" {
-			tlsObj["certificate"] = strings.Split(strings.TrimSpace(cert), "\n")
-		}
-		ob["tls"] = tlsObj
-		if obfs := paramString(params, "obfs"); obfs != "" {
-			if obfsPwd := paramString(params, "obfs_password"); obfsPwd != "" {
-				ob["obfs"] = map[string]any{"type": obfs, "password": obfsPwd}
-			}
-		}
-		return ob, TrHysteria2, true, nil
-
-	case "trojan":
-		ob := map[string]any{
-			"type":        "trojan",
-			"server":      ipStr,
-			"server_port": ep.Port,
-			"password":    formatPassword(nc.Secret),
-		}
-		tlsObj := map[string]any{"enabled": true}
-		if sni := paramString(params, "sni", "server_name"); sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		ob["tls"] = tlsObj
-		return ob, "trojan", false, nil
-
-	default:
-		return nil, "", false, fmt.Errorf("unsupported entry protocol %q", ep.Transport.Protocol)
+		return ob, "xhttp-" + mode, false, nil
 	}
+
+	if network != "" {
+		return nil, "", false, fmt.Errorf("vless unsupported network %q", network)
+	}
+	if security != "reality" {
+		return nil, "", false, fmt.Errorf("vless requires security=reality, got %q", security)
+	}
+	tlsObj, err := buildRealityTLS(params)
+	if err != nil {
+		return nil, "", false, err
+	}
+	ob["tls"] = tlsObj
+	if flow == "" {
+		flow = "xtls-rprx-vision"
+	}
+	if flow != "xtls-rprx-vision" {
+		return nil, "", false, fmt.Errorf("vless requires flow=xtls-rprx-vision, got %q", flow)
+	}
+	ob["flow"] = flow
+	return ob, TrRealityVision, false, nil
+}
+
+func buildRealityTLS(params map[string]bundle.Scalar) (map[string]any, error) {
+	sni, _, err := paramText(params, "sni")
+	if err != nil {
+		return nil, err
+	}
+	if sni == "" {
+		return nil, errors.New("reality requires sni")
+	}
+	fp, _, err := paramText(params, "fp")
+	if err != nil {
+		return nil, err
+	}
+	if fp == "" {
+		fp = "chrome"
+	}
+	pbk, hasPBK, err := paramBytes(params, "pbk")
+	if err != nil {
+		return nil, err
+	}
+	if !hasPBK || len(pbk) != 32 {
+		return nil, errors.New("reality requires 32-byte pbk")
+	}
+	sid, hasSID, err := paramBytes(params, "sid")
+	if err != nil {
+		return nil, err
+	}
+	if !hasSID || len(sid) < 1 || len(sid) > 8 {
+		return nil, errors.New("reality requires 1..8-byte sid")
+	}
+	return map[string]any{
+		"enabled":     true,
+		"server_name": sni,
+		"utls":        map[string]any{"enabled": true, "fingerprint": fp},
+		"reality": map[string]any{
+			"enabled":    true,
+			"public_key": base64.RawURLEncoding.EncodeToString(pbk),
+			"short_id":   hex.EncodeToString(sid),
+		},
+	}, nil
+}
+
+func hysteria2Outbound(ipStr string, port uint16, secret []byte, params map[string]bundle.Scalar) (map[string]any, string, bool, error) {
+	ob := map[string]any{
+		"type":        "hysteria2",
+		"server":      ipStr,
+		"server_port": port,
+		"password":    formatPassword(secret),
+	}
+	tlsObj := map[string]any{
+		"enabled": true,
+		"alpn":    []string{"h3"},
+	}
+	sni, _, err := paramText(params, "sni")
+	if err != nil {
+		return nil, "", false, err
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	if err := applyTLSPins(tlsObj, params, "hysteria2", true); err != nil {
+		return nil, "", false, err
+	}
+	ob["tls"] = tlsObj
+
+	obfs, _, err := paramText(params, "obfs")
+	if err != nil {
+		return nil, "", false, err
+	}
+	obfsPwd, _, err := paramText(params, "obfs_password")
+	if err != nil {
+		return nil, "", false, err
+	}
+	switch obfs {
+	case "":
+		if obfsPwd != "" {
+			return nil, "", false, errors.New("hysteria2 obfs_password set without obfs=salamander")
+		}
+	case "salamander":
+		if obfsPwd == "" {
+			return nil, "", false, errors.New("hysteria2 obfs=salamander requires obfs_password")
+		}
+		ob["obfs"] = map[string]any{"type": "salamander", "password": obfsPwd}
+	default:
+		return nil, "", false, fmt.Errorf("hysteria2 unsupported obfs %q", obfs)
+	}
+	return ob, TrHysteria2, true, nil
+}
+
+func trojanOutbound(ipStr string, port uint16, secret []byte, params map[string]bundle.Scalar) (map[string]any, string, bool, error) {
+	ob := map[string]any{
+		"type":        "trojan",
+		"server":      ipStr,
+		"server_port": port,
+		"password":    formatPassword(secret),
+	}
+	tlsObj := map[string]any{"enabled": true}
+	sni, _, err := paramText(params, "sni")
+	if err != nil {
+		return nil, "", false, err
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	fp, _, err := paramText(params, "fp")
+	if err != nil {
+		return nil, "", false, err
+	}
+	if fp != "" {
+		tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+	}
+	if err := applyTLSPins(tlsObj, params, "trojan", false); err != nil {
+		return nil, "", false, err
+	}
+	ob["tls"] = tlsObj
+	return ob, "trojan", false, nil
+}
+
+func applyTLSPins(tlsObj map[string]any, params map[string]bundle.Scalar, proto string, requirePin bool) error {
+	pin, hasPin, err := paramBytes(params, "pin")
+	if err != nil {
+		return fmt.Errorf("%s %w", proto, err)
+	}
+	if requirePin && !hasPin {
+		return fmt.Errorf("%s missing required pin", proto)
+	}
+	if hasPin && len(pin) != sha256.Size {
+		return fmt.Errorf("%s pin must be %d bytes, got %d", proto, sha256.Size, len(pin))
+	}
+
+	spki, hasSPKI, err := paramBytes(params, "spki")
+	if err != nil {
+		return fmt.Errorf("%s %w", proto, err)
+	}
+	if hasSPKI {
+		if len(spki) < 1 || len(spki) > 256 {
+			return fmt.Errorf("%s spki must be 1..256 bytes, got %d", proto, len(spki))
+		}
+		sum := sha256.Sum256(spki)
+		tlsObj["certificate_public_key_sha256"] = []string{base64.StdEncoding.EncodeToString(sum[:])}
+		return nil
+	}
+	if hasPin {
+		// sing-box OutboundTLSOptions supports SPKI pinning (certificate_public_key_sha256),
+		// not raw leaf-certificate SHA-256 pinning; never fall back to WebPKI or insecure TLS.
+		return fmt.Errorf("%s leaf cert pin without spki is not supported by sing-box outbounds", proto)
+	}
+	return nil
 }
 
 func formatRef(b []byte) string {
@@ -288,55 +448,26 @@ func formatPassword(secret []byte) string {
 	return base64.RawURLEncoding.EncodeToString(secret)
 }
 
-func paramString(m map[string]bundle.Scalar, keys ...string) string {
-	for _, k := range keys {
-		sc, ok := m[k]
-		if !ok {
-			continue
-		}
-		if s, ok := sc.Value().(string); ok && s != "" {
-			return s
-		}
+func paramText(m map[string]bundle.Scalar, key string) (string, bool, error) {
+	sc, ok := m[key]
+	if !ok {
+		return "", false, nil
 	}
-	return ""
+	s, ok := sc.Value().(string)
+	if !ok {
+		return "", true, fmt.Errorf("param %q must be text", key)
+	}
+	return s, true, nil
 }
 
-func paramBase64URL(m map[string]bundle.Scalar, keys ...string) string {
-	for _, k := range keys {
-		sc, ok := m[k]
-		if !ok {
-			continue
-		}
-		switch v := sc.Value().(type) {
-		case []byte:
-			if len(v) > 0 {
-				return base64.RawURLEncoding.EncodeToString(v)
-			}
-		case string:
-			if v != "" {
-				return v
-			}
-		}
+func paramBytes(m map[string]bundle.Scalar, key string) ([]byte, bool, error) {
+	sc, ok := m[key]
+	if !ok {
+		return nil, false, nil
 	}
-	return ""
-}
-
-func paramHex(m map[string]bundle.Scalar, keys ...string) string {
-	for _, k := range keys {
-		sc, ok := m[k]
-		if !ok {
-			continue
-		}
-		switch v := sc.Value().(type) {
-		case []byte:
-			if len(v) > 0 {
-				return hex.EncodeToString(v)
-			}
-		case string:
-			if v != "" {
-				return v
-			}
-		}
+	b, ok := sc.Value().([]byte)
+	if !ok {
+		return nil, true, fmt.Errorf("param %q must be bytes", key)
 	}
-	return ""
+	return b, true, nil
 }
