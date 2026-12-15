@@ -1,0 +1,546 @@
+package enroll
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/creds"
+	csync "meshvpn.local/core/sync"
+)
+
+const (
+	cborContentType        = "application/cbor"
+	maxHealthResponseBytes = 64 << 10
+)
+
+// AuthorityError is a non-200 HTTP error returned by an authority endpoint.
+type AuthorityError struct {
+	URL        string
+	HTTPStatus int
+	Code       string
+	Detail     string
+}
+
+func (e *AuthorityError) Error() string {
+	if e.Code != "" && e.Detail != "" {
+		return fmt.Sprintf("authority %s: HTTP %d (%s: %s)", e.URL, e.HTTPStatus, e.Code, e.Detail)
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("authority %s: HTTP %d (%s)", e.URL, e.HTTPStatus, e.Code)
+	}
+	return fmt.Sprintf("authority %s: HTTP %d", e.URL, e.HTTPStatus)
+}
+
+// AuthorityClient speaks the v1 authority HTTPS/CBOR protocol (ADR-0031).
+type AuthorityClient struct {
+	// Timeout bounds each HTTP request. Defaults to 30s per ADR-0031 §6.1.
+	Timeout time.Duration
+	// RootCAs optionally overrides system CAs for WebPKI authorities (tests).
+	RootCAs *x509.CertPool
+}
+
+// NewAuthorityClient creates an AuthorityClient with ADR-0031 default timeouts.
+func NewAuthorityClient() *AuthorityClient {
+	return &AuthorityClient{
+		Timeout: time.Duration(csync.DefaultSyncOpsTimeoutMs) * time.Millisecond,
+	}
+}
+
+func (c *AuthorityClient) timeout() time.Duration {
+	if c != nil && c.Timeout > 0 {
+		return c.Timeout
+	}
+	return time.Duration(csync.DefaultSyncOpsTimeoutMs) * time.Millisecond
+}
+
+// TLSConfigFor builds the TLS 1.3 client configuration for authority a
+// (spec/proto/authority/README.md §2.1-§2.2).
+func (c *AuthorityClient) TLSConfigFor(a Authority) (*tls.Config, error) {
+	if err := a.Validate(); err != nil {
+		return nil, err
+	}
+	pinKey, err := a.PinKeyBytes()
+	if err != nil {
+		return nil, err
+	}
+	pinID, err := a.PinIDBytes()
+	if err != nil {
+		return nil, err
+	}
+	if len(pinKey) > 0 || len(pinID) > 0 {
+		return &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			//nolint:gosec // G402: ADR-0031 §2.2 pinned Ed25519 SPKI verified in VerifyConnection
+			InsecureSkipVerify: true,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if cs.Version < tls.VersionTLS13 {
+					return errors.New("authority TLS version below TLS 1.3")
+				}
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("authority presented no TLS certificate")
+				}
+				pub, ok := cs.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+				if !ok || len(pub) != ed25519.PublicKeySize {
+					return errors.New("authority TLS certificate public key is not Ed25519")
+				}
+				if len(pinKey) > 0 && subtle.ConstantTimeCompare(pub, pinKey) != 1 {
+					return errors.New("authority TLS Ed25519 public key pin mismatch")
+				}
+				if len(pinID) > 0 {
+					nid, err := creds.NodeID(pub)
+					if err != nil {
+						return err
+					}
+					if subtle.ConstantTimeCompare(nid, pinID) != 1 {
+						return errors.New("authority TLS node_id pin mismatch")
+					}
+				}
+				return nil
+			},
+		}, nil
+	}
+	if a.WebPKI {
+		var roots *x509.CertPool
+		if c != nil {
+			roots = c.RootCAs
+		}
+		return &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    roots,
+		}, nil
+	}
+	return nil, errors.New("authority TLS authentication not configured")
+}
+
+func (c *AuthorityClient) httpClient(a Authority) (*http.Client, error) {
+	tlsCfg, err := c.TLSConfigFor(a)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{
+		TLSClientConfig:       tlsCfg,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   c.timeout(),
+	}, nil
+}
+
+func endpointURL(base, path string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// Health calls GET /v1/health on authority a (spec/proto/authority/README.md §4.6).
+func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.HealthResponse, error) {
+	hc, err := c.httpClient(a)
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+
+	target, err := endpointURL(a.URL, csync.PathHealth)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Accept", cborContentType)
+
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s health: %w", a.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readBounded(resp.Body, maxHealthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s health: %w", a.URL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+	}
+	out, err := csync.DecodeHealthResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s health decode: %w", a.URL, err)
+	}
+	return out, nil
+}
+
+// GetBundle calls POST /v1/bundle on authority a with canonical CBOR and
+// Bearer bundle_token authentication (spec/proto/authority/README.md §4.4, §5.4).
+func (c *AuthorityClient) GetBundle(ctx context.Context, a Authority, req *csync.GetBundleRequest, bearerToken string) (*csync.GetBundleResponse, error) {
+	if req == nil {
+		return nil, errors.New("enroll: nil GetBundleRequest")
+	}
+	reqBytes, err := req.Encode()
+	if err != nil {
+		return nil, fmt.Errorf("enroll: encode GetBundleRequest: %w", err)
+	}
+	if len(reqBytes) > csync.MaxGetBundleRequestBytes {
+		return nil, fmt.Errorf("enroll: GetBundleRequest exceeds %d bytes", csync.MaxGetBundleRequestBytes)
+	}
+	hc, err := c.httpClient(a)
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+
+	target, err := endpointURL(a.URL, csync.PathGetBundle)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", cborContentType)
+	httpReq.Header.Set("Accept", cborContentType)
+	if bearerToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s: %w", a.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readBounded(resp.Body, csync.MaxGetBundleResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s: %w", a.URL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+	}
+	out, err := csync.DecodeGetBundleResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s decode GetBundleResponse: %w", a.URL, err)
+	}
+	return out, nil
+}
+
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("response exceeds %d-byte limit", limit)
+	}
+	return b, nil
+}
+
+func parseAuthorityError(rawURL string, status int, body []byte) error {
+	ae := &AuthorityError{URL: rawURL, HTTPStatus: status}
+	if len(body) > 0 {
+		if er, err := csync.DecodeErrorResponse(body); err == nil {
+			ae.Code = er.Code
+			ae.Detail = er.Detail
+			if ae.Detail == "" {
+				ae.Detail = er.Message
+			}
+		}
+	}
+	return ae
+}
+
+// UpdateStatus describes the outcome of a bundle update check.
+type UpdateStatus string
+
+// Bundle update outcomes.
+const (
+	UpdateUpdated     UpdateStatus = "updated"
+	UpdateNotModified UpdateStatus = "not_modified"
+)
+
+// UpdateResult reports the outcome of Manager.Enroll or Manager.Update.
+type UpdateResult struct {
+	Status       UpdateStatus
+	AuthorityURL string
+	Seq          uint64
+	BundleHash   bundle.Hash
+	ChainHead    bundle.Hash
+	TokenUpdated bool
+	Verified     *bundle.Verified
+}
+
+// Manager orchestrates enrollment, authority bundle updates with failover,
+// out-of-band file import, and offline bundle loading.
+type Manager struct {
+	Store  *Store
+	Client *AuthorityClient
+}
+
+// NewManager creates a Manager using stateDir and default ADR-0031 settings.
+func NewManager(stateDir string) *Manager {
+	return &Manager{
+		Store:  NewStore(stateDir),
+		Client: NewAuthorityClient(),
+	}
+}
+
+// Enroll stores the invite's authority list and pins and fetches + verifies
+// the first bundle from the invite's authorities with failover. State and
+// bundle are committed atomically only after a valid bundle is verified.
+func (m *Manager) Enroll(ctx context.Context, inv *Invite, force bool) (*UpdateResult, error) {
+	if err := inv.Validate(); err != nil {
+		return nil, err
+	}
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+
+	s := &State{
+		Version:     stateFileVersion,
+		NetworkID:   inv.NetworkID,
+		DeviceID:    inv.DeviceID,
+		BundleToken: inv.BundleToken,
+		Authorities: append([]Authority(nil), inv.Authorities...),
+	}
+
+	if m.Store.HasState() {
+		existing, loadErr := m.Store.LoadState()
+		if loadErr == nil {
+			sameIdentity := strings.EqualFold(existing.NetworkID, inv.NetworkID) &&
+				strings.EqualFold(existing.DeviceID, inv.DeviceID)
+			if !sameIdentity && !force {
+				return nil, fmt.Errorf("%w (network=%s device=%s; use --force to replace)",
+					ErrAlreadyEnrolled, existing.NetworkID, existing.DeviceID)
+			}
+			// Preserve anti-rollback state when re-enrolling the same device
+			// unless --force is explicitly requested.
+			if sameIdentity && !force {
+				s.Bundle = existing.Bundle
+			}
+		} else if !force {
+			return nil, fmt.Errorf("enroll: existing state is unreadable: %w (use --force to overwrite)", loadErr)
+		}
+	}
+
+	return m.fetchAndInstall(ctx, s, key, true)
+}
+
+// Update fetches a newer bundle from the stored authorities with failover,
+// verifies it with core/bundle before use, and atomically replaces the active
+// bundle. Any candidate failing verification or older than the current bundle
+// is rejected and the current bundle remains active.
+func (m *Manager) Update(ctx context.Context) (*UpdateResult, error) {
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+	s, err := m.Store.LoadState()
+	if err != nil {
+		return nil, err
+	}
+	if len(s.Authorities) == 0 {
+		return nil, errors.New("enroll: no authorities configured in state")
+	}
+	return m.fetchAndInstall(ctx, s, key, false)
+}
+
+func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey, isEnroll bool) (*UpdateResult, error) {
+	netID, err := s.NetworkIDBytes()
+	if err != nil {
+		return nil, err
+	}
+	devID, err := s.DeviceIDBytes()
+	if err != nil {
+		return nil, err
+	}
+	local, err := s.Local()
+	if err != nil {
+		return nil, err
+	}
+	opsDigest, err := s.OpsDigestBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	req := &csync.GetBundleRequest{
+		Version:   csync.ProtocolVersion,
+		NetworkID: netID,
+		Audience: csync.Audience{
+			Kind: csync.AudienceDevice,
+			ID:   devID,
+		},
+	}
+	if local != nil {
+		req.KnownSeq = local.Seq
+		req.KnownBundleHash = bytes.Clone(local.BundleHash[:])
+		req.KnownChainHead = bytes.Clone(local.Chain[len(local.Chain)-1][:])
+		if len(opsDigest) == 32 {
+			req.KnownOpsDigest = opsDigest
+		}
+		if s.Bundle != nil && s.Bundle.OpCount > 0 {
+			req.KnownOpCount = s.Bundle.OpCount
+		}
+	}
+
+	var errs []error
+	for _, auth := range s.Authorities {
+		resp, err := m.Client.GetBundle(ctx, auth, req, s.BundleToken)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		switch resp.Status {
+		case csync.BundleStale:
+			errs = append(errs, fmt.Errorf("authority %s: stale (behind local state)", auth.URL))
+			continue
+		case csync.BundleNotModified:
+			if local == nil || !m.Store.HasActiveBundle() {
+				errs = append(errs, fmt.Errorf("authority %s: returned not_modified with no local bundle", auth.URL))
+				continue
+			}
+			if isEnroll {
+				// Re-enrolling same device with updated authorities/pins/token
+				// while already holding the latest bundle.
+				if saveErr := m.Store.SaveState(s); saveErr != nil {
+					return nil, saveErr
+				}
+			}
+			return &UpdateResult{
+				Status:       UpdateNotModified,
+				AuthorityURL: auth.URL,
+				Seq:          local.Seq,
+				BundleHash:   local.BundleHash,
+				ChainHead:    local.Chain[len(local.Chain)-1],
+			}, nil
+		case csync.BundleOK:
+			inst, vErr := m.Store.VerifyAndInstall(resp.Bundle, s, key, resp.OpsDigest, 0)
+			if vErr != nil {
+				errs = append(errs, fmt.Errorf("authority %s: bundle rejected: %w", auth.URL, vErr))
+				continue
+			}
+			status := UpdateUpdated
+			if inst.Result == bundle.ResultDuplicate {
+				status = UpdateNotModified
+				if isEnroll {
+					if saveErr := m.Store.SaveState(s); saveErr != nil {
+						return nil, saveErr
+					}
+				}
+			}
+			return &UpdateResult{
+				Status:       status,
+				AuthorityURL: auth.URL,
+				Seq:          inst.Seq,
+				BundleHash:   inst.BundleHash,
+				ChainHead:    inst.ChainHead,
+				TokenUpdated: inst.TokenUpdated,
+				Verified:     inst.Verified,
+			}, nil
+		default:
+			errs = append(errs, fmt.Errorf("authority %s: unexpected GetBundle status %d", auth.URL, resp.Status))
+			continue
+		}
+	}
+	return nil, fmt.Errorf("enroll: all %d authorities failed: %w", len(s.Authorities), errors.Join(errs...))
+}
+
+// ImportFile reads a NetworkBundle delivered by file, runs full core/bundle
+// verification and anti-rollback against the enrolled state, and atomically
+// installs it when newer (ResultOK) or accepts an identical active bundle
+// (ResultDuplicate). Invalid, expired, or older bundles are rejected without
+// modifying the active bundle.
+func (m *Manager) ImportFile(bundlePath string) (*InstallResult, error) {
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+	s, err := m.Store.LoadState()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := readBundleFile(bundlePath)
+	if err != nil {
+		return nil, err
+	}
+	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+}
+
+// ImportFileWithPin is like ImportFile for a fresh offline device that has
+// generated its keypair (meshvpn keygen) and received an out-of-band bundle
+// file before contacting any authority (ADR-0027). If state.json already
+// exists, its pinned network_id and device_id take precedence and must match.
+func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string) (*InstallResult, error) {
+	if m.Store.HasState() {
+		s, err := m.Store.LoadState()
+		if err != nil {
+			return nil, err
+		}
+		if networkIDHex != "" && !strings.EqualFold(s.NetworkID, networkIDHex) {
+			return nil, fmt.Errorf("enroll: --network-id does not match enrolled network %s", s.NetworkID)
+		}
+		if deviceIDHex != "" && !strings.EqualFold(s.DeviceID, deviceIDHex) {
+			return nil, fmt.Errorf("enroll: --device-id does not match enrolled device %s", s.DeviceID)
+		}
+		return m.ImportFile(bundlePath)
+	}
+	if networkIDHex == "" || deviceIDHex == "" {
+		return nil, fmt.Errorf("%w in %s (run 'meshvpn enroll <invite>' or pass --network-id and --device-id)", ErrNotEnrolled, m.Store.Dir())
+	}
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+	netBytes, err := hex.DecodeString(networkIDHex)
+	if err != nil || len(netBytes) != 32 {
+		return nil, errors.New("enroll: --network-id must be 64 hex characters (32 bytes)")
+	}
+	devBytes, err := hex.DecodeString(deviceIDHex)
+	if err != nil || len(devBytes) < 1 || len(devBytes) > 64 {
+		return nil, errors.New("enroll: --device-id must be hex encoding 1..64 bytes")
+	}
+	s := &State{
+		Version:   stateFileVersion,
+		NetworkID: strings.ToLower(networkIDHex),
+		DeviceID:  strings.ToLower(deviceIDHex),
+	}
+	raw, err := readBundleFile(bundlePath)
+	if err != nil {
+		return nil, err
+	}
+	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+}
+
+func readBundleFile(bundlePath string) ([]byte, error) {
+	f, err := os.Open(bundlePath) //nolint:gosec // user-supplied bundle file path
+	if err != nil {
+		return nil, fmt.Errorf("enroll: open bundle file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := readBounded(f, csync.MaxGetBundleResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("enroll: read bundle file: %w", err)
+	}
+	return raw, nil
+}
