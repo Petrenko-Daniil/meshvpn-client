@@ -22,6 +22,8 @@
 // v6) of a sublayer with the maximum weight. Inside it, the first matching
 // filter by weight decides:
 //
+//	16 permit MonitorApp, if set (opt-in): an external measurement
+//	   service, by executable path, unrestricted (DNS and IPv6 included)
 //	15 permit loopback
 //	14 permit the TUN interface (by LUID, once the TUN exists); IPv6 only
 //	   with IPv6Tunnel
@@ -51,6 +53,7 @@ import (
 
 // Weights of the filters inside the sublayer (higher is evaluated first).
 const (
+	WeightMonitor  = 16
 	WeightLoopback = 15
 	WeightTUN      = 14
 	WeightEndpoint = 13
@@ -220,12 +223,37 @@ type Config struct {
 	// IPv6Tunnel lets IPv6 into the TUN and to IPv6 LAN prefixes; false is
 	// the IPv6 block (the safe default, docs/CLIENT.md §11.3).
 	IPv6Tunnel bool
+	// MonitorApp, if set, is the absolute path of an external measurement
+	// service's executable. Its connections are permitted everywhere,
+	// above every block of the sublayer (DNS and IPv6 included), so it can
+	// probe the paths directly while the tunnel is up. Empty, the default,
+	// adds no filter. It must not be App.
+	MonitorApp string
+}
+
+// isAbsWindowsPath reports whether p is an absolute Windows path: a drive
+// path (C:\...) or a UNC / device path (\\server\share, \\?\C:\...).
+// Plan is OS-neutral, so filepath.IsAbs (host-dependent) is not used.
+func isAbsWindowsPath(p string) bool {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		(('a' <= p[0] && p[0] <= 'z') || ('A' <= p[0] && p[0] <= 'Z')) {
+		return true
+	}
+	return len(p) > 2 && p[0] == '\\' && p[1] == '\\'
 }
 
 // Plan returns the filters of the config, ordered by weight and layer.
 func Plan(c Config) ([]Filter, error) {
 	if c.App == "" {
 		return nil, errors.New("wfp: App (client executable path) is required")
+	}
+	if c.MonitorApp != "" {
+		if !isAbsWindowsPath(c.MonitorApp) {
+			return nil, fmt.Errorf("wfp: MonitorApp %q must be an absolute path", c.MonitorApp)
+		}
+		if strings.EqualFold(c.MonitorApp, c.App) {
+			return nil, errors.New("wfp: MonitorApp must not be the client executable")
+		}
 	}
 	for _, e := range c.Endpoints {
 		if !e.Addr.IsValid() || e.Port == 0 || (e.Proto != "tcp" && e.Proto != "udp") {
@@ -238,6 +266,11 @@ func Plan(c Config) ([]Filter, error) {
 		out = append(out, Filter{Name: name, Layer: l, Action: a, Weight: w, Conditions: cs})
 	}
 
+	if c.MonitorApp != "" {
+		for _, l := range all {
+			add("monitor", l, Permit, WeightMonitor, Condition{Field: FieldAppID, App: c.MonitorApp})
+		}
+	}
 	for _, l := range all {
 		add("loopback", l, Permit, WeightLoopback, Condition{Field: FieldLoopback})
 	}

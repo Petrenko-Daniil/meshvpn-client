@@ -78,6 +78,10 @@ type Config struct {
 	IPv6Tunnel bool
 	// StateFile records the host routes Attach added. Required.
 	StateFile string
+	// MonitorApp, if set, is the absolute path of an external measurement
+	// service's executable that the kill switch lets through unrestricted
+	// (wfp.Config.MonitorApp). Empty, the default, changes nothing.
+	MonitorApp string
 }
 
 // WithDefaults fills empty fields.
@@ -120,6 +124,7 @@ func (c Config) KillSwitch(luid uint64) wfp.Config {
 		LAN:            c.LAN,
 		InboundReplies: c.InboundReplies,
 		IPv6Tunnel:     c.IPv6Tunnel,
+		MonitorApp:     c.MonitorApp,
 	}
 }
 
