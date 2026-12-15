@@ -1,6 +1,9 @@
 // meshvpn is the MeshVPN native client for Linux and Windows.
 //
-//	meshvpn up [--paths /etc/meshvpn/paths.json] [--lan auto|off|CIDR,...] [--explain-log FILE]
+//	meshvpn keygen [--state-dir DIR] [--force] [--json]
+//	meshvpn enroll <invite> [--state-dir DIR] [--force] [--timeout 30s] [--json]
+//	meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
+//	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
 //	meshvpn down
 //	meshvpn service install|uninstall|start|stop   (Windows)
 //	meshvpn run --paths paths.json [--listen 127.0.0.1:1080] [--explain-log FILE]
@@ -52,7 +55,10 @@ func usage(w io.Writer) int {
 	_, _ = fmt.Fprintf(w, `meshvpn client (%s/%s)
 
 usage:
-  meshvpn up [--paths FILE] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
+  meshvpn keygen [--state-dir DIR] [--force] [--json]
+  meshvpn enroll <invite> [--state-dir DIR] [--force] [--timeout 30s] [--json]
+  meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
+  meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
   meshvpn down
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
   meshvpn run --paths FILE [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
@@ -69,6 +75,12 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	}
 	var err error
 	switch args[0] {
+	case "keygen":
+		err = cmdKeygen(args[1:], stdout, stderr)
+	case "enroll":
+		err = cmdEnroll(args[1:], stdout, stderr)
+	case "bundle":
+		err = cmdBundle(args[1:], stdout, stderr)
 	case "run":
 		err = cmdRun(args[1:], stderr)
 	case "up":

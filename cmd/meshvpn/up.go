@@ -16,10 +16,12 @@ import (
 
 	"meshvpn.local/client/agent"
 	"meshvpn.local/client/engine"
+	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
 	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/session"
 	"meshvpn.local/client/telemetry"
+	"meshvpn.local/core/hlc"
 )
 
 // sysTimeout bounds every batch of system commands.
@@ -55,6 +57,10 @@ func cmdUp(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pathsFile := fs.String("paths", defaultPathsFile(), "path config v0 (JSON)")
+	bundleFile := fs.String("bundle", "", "signed NetworkBundle file (CBOR); verified before use")
+	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
+	networkID := fs.String("network-id", "", "pinned network_id hex (only needed with --bundle before enroll)")
+	deviceID := fs.String("device-id", "", "device_id hex (only needed with --bundle before enroll)")
 	lan := fs.String("lan", "auto", "LAN reachable outside the tunnel: auto (private subnets of this host's interfaces), off, or a comma list of CIDRs")
 	dnsServer := fs.String("dns", "1.1.1.1", "resolver reached through the tunnel (DNS over TCP), host[:port]")
 	inbound := fs.Bool("inbound-replies", true, "allow replies to connections opened from outside (e.g. SSH from the LAN)")
@@ -66,15 +72,29 @@ func cmdUp(args []string, stderr io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("no positional arguments")
 	}
-	if !systemSupported() {
-		return fmt.Errorf("up is not supported on %s yet", runtime.GOOS)
-	}
+	pathsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "paths" {
+			pathsExplicit = true
+		}
+	})
 	if err := sf.validate(); err != nil {
 		return err
 	}
-	cfg, err := pathconf.Load(*pathsFile)
+	log := newLogger(stderr, *kf.logLevel)
+	cfg, err := loadUpConfig(upConfigOptions{
+		BundleFile:    *bundleFile,
+		PathsFile:     *pathsFile,
+		PathsExplicit: pathsExplicit,
+		StateDir:      resolveStateDir(*stateDir),
+		NetworkID:     *networkID,
+		DeviceID:      *deviceID,
+	}, log)
 	if err != nil {
 		return err
+	}
+	if !systemSupported() {
+		return fmt.Errorf("up is not supported on %s yet", runtime.GOOS)
 	}
 	eps, err := cfg.Endpoints()
 	if err != nil {
@@ -84,7 +104,6 @@ func cmdUp(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	log := newLogger(stderr, *kf.logLevel)
 	// Geo-split lists are read here, before anything changes on the host:
 	// a broken list fails the start instead of leaving a half-configured
 	// session.
@@ -218,6 +237,62 @@ func cmdDown(args []string, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stderr, "meshvpn down: telemetry: %v\n", terr)
 	}
 	return nil
+}
+
+// upConfigOptions selects where `meshvpn up` loads its path configuration from.
+type upConfigOptions struct {
+	BundleFile    string
+	PathsFile     string
+	PathsExplicit bool
+	StateDir      string
+	NetworkID     string
+	DeviceID      string
+	Now           func() time.Time
+}
+
+// loadUpConfig resolves and verifies the path configuration for `meshvpn up`:
+//   - --bundle FILE: verifies the signed NetworkBundle with core/bundle before
+//     use (same verification and anti-rollback as `bundle update`), updates
+//     the active bundle when newer, and compiles the effective ClientView.
+//   - active enrolled bundle in StateDir (offline fallback) when neither
+//     --bundle nor explicit --paths was given.
+//   - --paths FILE (legacy v0 paths.json).
+func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error) {
+	if opts.BundleFile != "" && opts.PathsExplicit {
+		return nil, errors.New("--bundle and --paths are mutually exclusive")
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if opts.BundleFile != "" {
+		mgr := enroll.NewManager(opts.StateDir)
+		mgr.Store.WithClock(nowFn)
+		res, err := mgr.ImportFileWithPin(opts.BundleFile, opts.NetworkID, opts.DeviceID)
+		if err != nil {
+			return nil, err
+		}
+		nowHLC := hlc.New(nowFn().UnixMilli(), 0).Uint64()
+		if log != nil {
+			log.Info("bundle verified", "seq", res.Seq, "result", res.Result)
+		}
+		return pathconf.FromBundle(res.Verified.Bundle.View, res.Verified.Creds, nowHLC)
+	}
+	if !opts.PathsExplicit {
+		st := enroll.NewStore(opts.StateDir).WithClock(nowFn)
+		if st.HasActiveBundle() {
+			active, err := st.LoadActiveVerified()
+			if err != nil {
+				return nil, err
+			}
+			if active.SoftExpired && log != nil {
+				log.Warn("active bundle is past soft expiry; run 'meshvpn bundle update' when online",
+					"seq", active.Verified.Bundle.Seq)
+			}
+			return pathconf.FromBundle(active.Verified.Bundle.View, active.Verified.Creds, active.NowHLC)
+		}
+	}
+	return pathconf.Load(opts.PathsFile)
 }
 
 // parseLAN turns the --lan flag into prefixes.

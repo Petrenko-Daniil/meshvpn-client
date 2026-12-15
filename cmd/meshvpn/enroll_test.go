@@ -1,0 +1,421 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"meshvpn.local/client/enroll"
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+	csync "meshvpn.local/core/sync"
+)
+
+type cliTestFixture struct {
+	root      crypto.PrivateKey
+	issuer    crypto.PrivateKey
+	aums      [][]byte
+	netID     chain.Hash
+	chainHead chain.Hash
+	userID    []byte
+	deviceID  []byte
+	subSecret []byte
+}
+
+func newCLITestFixture(t *testing.T) *cliTestFixture {
+	t.Helper()
+	mk := func(b byte) crypto.PrivateKey {
+		k, err := crypto.NewKeyFromSeed(bytes.Repeat([]byte{b}, crypto.SeedSize))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	root := mk(0x12)
+	issuer := mk(0x23)
+	aumTime := hlc.New(time.Now().Add(-24*time.Hour).UnixMilli(), 0).Uint64()
+
+	rp := root.Public()
+	gen := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: rp[:], Role: chain.RoleRoot, Weight: 100, Scopes: []string{chain.ScopeChain}, Label: "root"},
+		Params:  &chain.Params{NetworkName: "cli-test", ChainThreshold: 100},
+		Created: aumTime,
+	}
+	if err := gen.Sign(root); err != nil {
+		t.Fatal(err)
+	}
+	genRaw, _ := gen.Encode()
+	netID, _ := gen.Hash()
+
+	ip := issuer.Public()
+	add := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    netID[:],
+		Key:     &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: ip[:], Role: chain.RoleService, Weight: 0, Scopes: []string{"awg:lease", bundle.ScopeBundleIssue}, Label: "issuer"},
+		Created: aumTime + 1,
+	}
+	if err := add.Sign(root); err != nil {
+		t.Fatal(err)
+	}
+	addRaw, _ := add.Encode()
+	head, _ := add.Hash()
+
+	return &cliTestFixture{
+		root:      root,
+		issuer:    issuer,
+		aums:      [][]byte{genRaw, addRaw},
+		netID:     netID,
+		chainHead: head,
+		userID:    bytes.Repeat([]byte{0x42}, 16),
+		deviceID:  []byte("cli-device-01"),
+		subSecret: bytes.Repeat([]byte{0x53}, 32),
+	}
+}
+
+func (f *cliTestFixture) token(t *testing.T) ([]byte, string) {
+	t.Helper()
+	raw, tok, err := csync.BundleToken(f.subSecret, f.userID, f.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, tok
+}
+
+func (f *cliTestFixture) makeBundle(t *testing.T, devPub crypto.BoxPublicKey, seq uint64, entryByte byte, corruptSig bool) []byte {
+	t.Helper()
+	now := time.Now()
+	model := &bundle.Model{
+		Nodes: []bundle.ModelNode{
+			{
+				Ref:     []byte("entry-1"),
+				Overlay: []byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+				Public: []bundle.ModelEndpoint{
+					{
+						Ref:     []byte("entry-1/reality"),
+						Bucket:  []byte("default"),
+						Address: []byte{198, 51, 100, entryByte},
+						Port:    443,
+						Transport: bundle.Transport{
+							Protocol: "vless",
+							Params: map[string]bundle.Scalar{
+								"security": bundle.Text("reality"),
+								"sni":      bundle.Text("www.example.com"),
+								"flow":     bundle.Text("xtls-rprx-vision"),
+								"pbk":      bundle.Bytes(bytes.Repeat([]byte{0x7a}, 32)),
+								"sid":      bundle.Bytes([]byte{0x0a, 0x0b, 0x0c, 0x0d}),
+							},
+						},
+					},
+				},
+				Caps: 7,
+			},
+		},
+		Tactics: bundle.Tactics{
+			SoftExpiryMs: 24 * 3600 * 1000,
+			Switching:    bundle.Switching{MaxHops: 3},
+		},
+		ProbeSink: &bundle.ProbeSink{Address: []byte{127, 0, 0, 1}, Port: 18480},
+	}
+	view, err := bundle.Project(model, bundle.VariantLogical, f.deviceID, []byte("default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokRaw, _ := f.token(t)
+	dc := &bundle.DeviceCreds{
+		Version:     1,
+		DeviceID:    bytes.Clone(f.deviceID),
+		Creds:       []bundle.NodeCred{{Target: []byte("entry-1/reality"), Secret: bytes.Repeat([]byte{0x66}, 16)}},
+		BundleToken: tokRaw,
+	}
+	sealed, err := bundle.SealDeviceCreds(rand.Reader, devPub, f.netID[:], seq, dc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bundle.NetworkBundle{
+		Version:     1,
+		NetworkID:   bytes.Clone(f.netID[:]),
+		Audience:    bundle.Audience{Kind: bundle.AudienceDevice, ID: bytes.Clone(f.deviceID)},
+		Seq:         seq,
+		Created:     hlc.New(now.Add(-time.Minute).UnixMilli(), 0).Uint64(),
+		NotAfter:    hlc.New(now.Add(24*time.Hour).UnixMilli(), 0).Uint64(),
+		Chain:       f.aums,
+		ChainHead:   bytes.Clone(f.chainHead[:]),
+		View:        view,
+		DeviceCreds: sealed,
+	}
+	if err := b.Sign(f.issuer); err != nil {
+		t.Fatal(err)
+	}
+	if corruptSig {
+		b.Signatures[0].Sig[0] ^= 0xff
+	}
+	raw, err := b.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string) (*httptest.Server, enroll.Authority, func(raw []byte, seq uint64)) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := csync.NewMemStore()
+	for _, a := range f.aums {
+		if _, _, err := st.AddAUM(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nid, err := creds.NodeID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authID [32]byte
+	copy(authID[:], nid)
+	auth := csync.NewAuthority(csync.AuthorityConfig{
+		NetworkID:   f.netID,
+		AuthorityID: authID,
+		Store:       st,
+	})
+
+	var mu sync.Mutex
+	var curRaw []byte
+	var curSeq uint64
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/cbor")
+		if r.URL.Path == csync.PathHealth {
+			code, body := auth.HandleHealthRaw(csync.Caller{Role: csync.CallerAnonymous})
+			w.WriteHeader(code)
+			_, _ = w.Write(body)
+			return
+		}
+		if r.URL.Path != csync.PathGetBundle {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			er := &csync.ErrorResponse{Version: 1, Code: csync.CodeUnauthorized}
+			b, _ := er.Encode()
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write(b)
+			return
+		}
+		reqRaw, _ := io.ReadAll(io.LimitReader(r.Body, csync.MaxGetBundleRequestBytes+1))
+		if _, err := csync.DecodeGetBundleRequest(reqRaw); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		raw := bytes.Clone(curRaw)
+		seq := curSeq
+		mu.Unlock()
+		resp := &csync.GetBundleResponse{
+			Version:   1,
+			Status:    csync.BundleOK,
+			ChainHead: bytes.Clone(f.chainHead[:]),
+			OpsDigest: bytes.Repeat([]byte{byte(seq % 251)}, 32),
+			Bundle:    raw,
+			Seq:       seq,
+		}
+		b, _ := resp.Encode()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	setBundle := func(raw []byte, seq uint64) {
+		mu.Lock()
+		defer mu.Unlock()
+		curRaw = bytes.Clone(raw)
+		curSeq = seq
+	}
+	return srv, enroll.Authority{URL: srv.URL, PinKey: hex.EncodeToString(pub)}, setBundle
+}
+
+func TestCLIEndToEndKeygenEnrollUpdateAndUpBundle(t *testing.T) {
+	f := newCLITestFixture(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	// 1. meshvpn keygen: prints only public key, never private key.
+	var out, errBuf bytes.Buffer
+	if code := dispatch([]string{"keygen", "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("keygen exit=%d stderr=%s", code, errBuf.String())
+	}
+	key, err := enroll.LoadKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(key.Public[:])
+	privHex := hex.EncodeToString(key.Private[:])
+	if !strings.Contains(out.String(), pubHex) {
+		t.Fatalf("keygen stdout %q missing public key", out.String())
+	}
+	if strings.Contains(out.String(), privHex) || strings.Contains(errBuf.String(), privHex) {
+		t.Fatal("keygen leaked private key")
+	}
+
+	// 2. meshvpn enroll <invite>: stores pins + fetches bundle seq=1, never prints token.
+	_, tok := f.token(t)
+	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok)
+	b1 := f.makeBundle(t, key.Public, 1, 10, false)
+	setBundle(b1, 1)
+
+	inv := &enroll.Invite{
+		Version:     enroll.InviteVersion,
+		NetworkID:   hex.EncodeToString(f.netID[:]),
+		DeviceID:    hex.EncodeToString(f.deviceID),
+		BundleToken: tok,
+		Authorities: []enroll.Authority{authCfg},
+	}
+	invPath := filepath.Join(t.TempDir(), "invite.json")
+	invBytes, _ := json.Marshal(inv)
+	if err := os.WriteFile(invPath, invBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invPath, "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("enroll exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), tok) || strings.Contains(errBuf.String(), tok) {
+		t.Fatal("enroll leaked bundle_token")
+	}
+	if !strings.Contains(out.String(), "seq=1") {
+		t.Fatalf("enroll output = %q, want seq=1", out.String())
+	}
+
+	// 3. meshvpn bundle update: fetches seq=2.
+	b2 := f.makeBundle(t, key.Public, 2, 11, false)
+	setBundle(b2, 2)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("bundle update exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), tok) || strings.Contains(out.String(), privHex) {
+		t.Fatal("bundle update leaked secrets")
+	}
+	if !strings.Contains(out.String(), "seq=2") {
+		t.Fatalf("bundle update output = %q, want seq=2", out.String())
+	}
+
+	// 4. meshvpn bundle update rejects bad/older bundle and keeps seq=2 active.
+	setBundle(f.makeBundle(t, key.Public, 3, 12, true), 3)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+		t.Fatal("bundle update accepted bad signature")
+	}
+
+	// 5. meshvpn up --bundle <file>: verifies before touching host network.
+	b3 := f.makeBundle(t, key.Public, 3, 13, false)
+	b3File := filepath.Join(t.TempDir(), "b3.cbor")
+	if err := os.WriteFile(b3File, b3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bOldFile := filepath.Join(t.TempDir(), "old.cbor")
+	if err := os.WriteFile(bOldFile, b1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bBadFile := filepath.Join(t.TempDir(), "bad.cbor")
+	if err := os.WriteFile(bBadFile, f.makeBundle(t, key.Public, 4, 14, true), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid bundle file compiles cleanly to pathconf.File and updates active seq=3.
+	cfg, err := loadUpConfig(upConfigOptions{BundleFile: b3File, StateDir: stateDir}, nil)
+	if err != nil {
+		t.Fatalf("loadUpConfig(--bundle valid): %v", err)
+	}
+	eps, err := cfg.Endpoints()
+	if err != nil || len(eps) != 1 || eps[0].Addr.String() != "198.51.100.13" {
+		t.Fatalf("unexpected endpoints from bundle: %v %v", eps, err)
+	}
+
+	// Older and tampered bundles fail in `meshvpn up --bundle` before touching OS network.
+	for _, badPath := range []string{bOldFile, bBadFile} {
+		out.Reset()
+		errBuf.Reset()
+		if code := dispatch([]string{"up", "--bundle", badPath, "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+			t.Fatalf("up --bundle %s succeeded, want failure", badPath)
+		}
+	}
+
+	// Mutually exclusive --bundle and --paths rejected.
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"up", "--bundle", b3File, "--paths", "p.json", "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+		t.Fatal("up accepted both --bundle and --paths")
+	}
+
+	// Offline fallback: loadUpConfig with no --bundle and no explicit --paths uses active seq=3.
+	offlineCfg, err := loadUpConfig(upConfigOptions{StateDir: stateDir}, nil)
+	if err != nil {
+		t.Fatalf("loadUpConfig offline: %v", err)
+	}
+	offEps, err := offlineCfg.Endpoints()
+	if err != nil || len(offEps) != 1 || offEps[0].Addr.String() != "198.51.100.13" {
+		t.Fatalf("unexpected offline endpoints: %v %v", offEps, err)
+	}
+}
+
+func TestCLIHelpEnglish(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := dispatch([]string{"--help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("--help exit=%d", code)
+	}
+	for _, want := range []string{"meshvpn keygen", "meshvpn enroll", "meshvpn bundle update", "--bundle FILE"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("help output missing %q:\n%s", want, out.String())
+		}
+	}
+	out.Reset()
+	if code := dispatch([]string{"bundle", "--help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("bundle --help exit=%d", code)
+	}
+	if !strings.Contains(out.String(), "meshvpn bundle update") {
+		t.Fatalf("bundle help missing update: %s", out.String())
+	}
+}
