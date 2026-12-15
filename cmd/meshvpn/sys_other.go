@@ -31,6 +31,14 @@ type sysFlags struct {
 	tun  *string
 	mark *uint
 	geo  geoFlags
+	// monitorMark (--monitor-mark, opt-in, 0 = off) is the fwmark of an
+	// external measurement service (meshmon, issue #9; it uses 0x4d58).
+	// Sockets carrying it bypass the tunnel (policy rule to the main
+	// table) and the kill switch (any address, DNS and IPv6 included), so
+	// the service can probe the paths directly while `up` runs. Setting
+	// SO_MARK needs CAP_NET_ADMIN, so only a privileged process can use
+	// the exemption. Must differ from --mark and --geo-mark.
+	monitorMark *uint
 }
 
 func addSysFlags(fs *flag.FlagSet) *sysFlags {
@@ -38,12 +46,19 @@ func addSysFlags(fs *flag.FlagSet) *sysFlags {
 		tun:  fs.String("tun", session.DefaultTUN, "TUN interface name"),
 		mark: fs.Uint("mark", session.DefaultMark, "fwmark of the engine's outer sockets (also the routing table and rule priority)"),
 		geo:  addGeoFlags(fs),
+		monitorMark: fs.Uint("monitor-mark", 0, "fwmark of an external measurement service (e.g. 0x4d58) whose sockets bypass the tunnel "+
+			"and the kill switch; 0 (default) disables the exemption; must differ from --mark and --geo-mark"),
 	}
 }
 
 func (f *sysFlags) validate() error {
 	if *f.mark == 0 || *f.mark > 0xffffffff {
 		return errors.New("--mark must be a non-zero 32-bit value")
+	}
+	if m := *f.monitorMark; m != 0 {
+		if m > 0xffffffff || m == *f.mark || (*f.geo.enabled && m == *f.geo.mark) {
+			return errors.New("--monitor-mark must be a 32-bit value different from --mark and --geo-mark")
+		}
 	}
 	return nil
 }
@@ -59,24 +74,29 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		InboundReplies: inbound,
 		// The paths carry no IPv6 yet (fixture and v0 configs are IPv4):
 		// block it rather than let it pass outside the tunnel.
-		IPv6: killswitch.IPv6Block,
+		IPv6:        killswitch.IPv6Block,
+		MonitorMark: uint32(*f.monitorMark), //nolint:gosec // range checked by validate
 	}.WithDefaults()
 	geo, err := setupGeo(f.geo, scfg.Mark, scfg.IPv6 == killswitch.IPv6Tunnel, log)
 	if err != nil {
 		return nil, err
 	}
 	geo.session(&scfg)
+	lockAttrs := []any{"table", killswitch.DefaultTable, "endpoints", len(scfg.Endpoints),
+		"lan", fmt.Sprint(scfg.LAN), "ipv6", "block"}
+	if scfg.MonitorMark != 0 {
+		lockAttrs = append(lockAttrs, "monitor_mark", fmt.Sprintf("%#x", scfg.MonitorMark))
+	}
 	s := &session.Session{Runner: sysexec.Exec{}, Config: scfg}
 	return &upSystem{
-		Session:  s,
-		tun:      scfg.TUN,
-		tunAddr:  scfg.TUNAddr,
-		mark:     scfg.Mark,
-		ipv4Only: scfg.IPv6 == killswitch.IPv6Block,
-		lockAttrs: []any{"table", killswitch.DefaultTable, "endpoints", len(scfg.Endpoints),
-			"lan", fmt.Sprint(scfg.LAN), "ipv6", "block"},
-		dnsMode: func() string { return s.DNSMode.String() },
-		geo:     geo,
+		Session:   s,
+		tun:       scfg.TUN,
+		tunAddr:   scfg.TUNAddr,
+		mark:      scfg.Mark,
+		ipv4Only:  scfg.IPv6 == killswitch.IPv6Block,
+		lockAttrs: lockAttrs,
+		dnsMode:   func() string { return s.DNSMode.String() },
+		geo:       geo,
 	}, nil
 }
 

@@ -37,6 +37,14 @@ type sysFlags struct {
 	tun   *string
 	state *string
 	geo   geoFlags
+	// monitorApp (--monitor-app, opt-in, empty = off) is the absolute
+	// path of an external measurement service's executable (meshmon,
+	// issue #9). The kill switch permits that executable everywhere
+	// (DNS and IPv6 included) in the same WFP transaction as its blocks;
+	// the service binds its sockets to the physical adapter
+	// (IP_UNICAST_IF) so they bypass the tunnel routes. Installing WFP
+	// filters already needs administrator rights.
+	monitorApp *string
 }
 
 func addSysFlags(fs *flag.FlagSet) *sysFlags {
@@ -47,10 +55,30 @@ func addSysFlags(fs *flag.FlagSet) *sysFlags {
 		// needs a per-socket mark for its direct sockets, which Windows
 		// lacks (docs/CLIENT.md §11.5).
 		geo: addGeoFlagsDefault(fs, false),
+		monitorApp: fs.String("monitor-app", "", "absolute path of an external measurement service's executable that the kill switch "+
+			"lets through unrestricted; empty (default) disables the exemption"),
 	}
 }
 
-func (f *sysFlags) validate() error { return nil }
+func (f *sysFlags) validate() error {
+	p := *f.monitorApp
+	if p == "" {
+		return nil
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("--monitor-app %q must be an absolute path", p)
+	}
+	// WFP resolves the app id from the file: a missing file would fail
+	// the kill switch, so refuse it before anything changes on the host.
+	st, err := os.Stat(p)
+	if err != nil {
+		return fmt.Errorf("--monitor-app: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("--monitor-app %q is not a regular file", p)
+	}
+	return nil
+}
 
 func (f *sysFlags) tunName() string { return *f.tun }
 
@@ -78,16 +106,21 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		// The paths carry no IPv6 yet: block it, as on Linux.
 		IPv6Tunnel: false,
 		StateFile:  *f.state,
+		MonitorApp: *f.monitorApp,
 	}.WithDefaults()
 	s := &winsession.Session{Runner: sysexec.Exec{}, Firewall: wfp.Firewall{}, Interfaces: netcfg.Interfaces, Config: cfg}
+	lockAttrs := []any{"wfp_provider", wfp.ProviderKey.String(), "endpoints", len(cfg.Endpoints),
+		"lan", fmt.Sprint(cfg.LAN), "ipv6", "block"}
+	if cfg.MonitorApp != "" {
+		lockAttrs = append(lockAttrs, "monitor_app", cfg.MonitorApp)
+	}
 	return &upSystem{
-		Session:  s,
-		tun:      cfg.TUN,
-		tunAddr:  cfg.TUNAddr,
-		ipv4Only: !cfg.IPv6Tunnel,
-		lockAttrs: []any{"wfp_provider", wfp.ProviderKey.String(), "endpoints", len(cfg.Endpoints),
-			"lan", fmt.Sprint(cfg.LAN), "ipv6", "block"},
-		dnsMode: func() string { return "interface " + cfg.DNSAddr.String() },
+		Session:   s,
+		tun:       cfg.TUN,
+		tunAddr:   cfg.TUNAddr,
+		ipv4Only:  !cfg.IPv6Tunnel,
+		lockAttrs: lockAttrs,
+		dnsMode:   func() string { return "interface " + cfg.DNSAddr.String() },
 	}, nil
 }
 
