@@ -1,6 +1,7 @@
 package pathconf
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -199,6 +200,11 @@ func entryOutbound(ep bundle.EntryPoint, nc bundle.NodeCred) (map[string]any, st
 			}
 			return ob, "xhttp-" + mode, false, nil
 		}
+		if flow == "" && security == "reality" {
+			// Same default as the node (core/compile DefaultFlow): a
+			// Reality endpoint without "flow" is served as Reality-Vision.
+			flow = "xtls-rprx-vision"
+		}
 		if flow != "" {
 			ob["flow"] = flow
 		}
@@ -223,6 +229,11 @@ func entryOutbound(ep bundle.EntryPoint, nc bundle.NodeCred) (map[string]any, st
 		}
 		if cert := paramString(params, "certificate", "cert_pem"); cert != "" {
 			tlsObj["certificate"] = strings.Split(strings.TrimSpace(cert), "\n")
+		} else if spki := paramBytes(params, "spki"); len(spki) > 0 {
+			// Nodes serve a self-signed certificate; the projected
+			// DER SubjectPublicKeyInfo pins it (as in the subscription).
+			pin := sha256.Sum256(spki)
+			tlsObj["certificate_public_key_sha256"] = []string{base64.StdEncoding.EncodeToString(pin[:])}
 		}
 		ob["tls"] = tlsObj
 		if obfs := paramString(params, "obfs"); obfs != "" {
@@ -299,6 +310,19 @@ func paramString(m map[string]bundle.Scalar, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func paramBytes(m map[string]bundle.Scalar, keys ...string) []byte {
+	for _, k := range keys {
+		sc, ok := m[k]
+		if !ok {
+			continue
+		}
+		if v, ok := sc.Value().([]byte); ok && len(v) > 0 {
+			return v
+		}
+	}
+	return nil
 }
 
 func paramBase64URL(m map[string]bundle.Scalar, keys ...string) string {
