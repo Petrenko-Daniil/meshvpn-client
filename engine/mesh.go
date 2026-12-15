@@ -471,6 +471,16 @@ func (m *meshOutbound) connClosed(tc *trackedConn, reason path.ReasonCode) {
 	m.e.emit(path.Event{ConnClosed: &path.ConnClosed{Conn: tc.id, Path: tc.path.id, Reason: reason}})
 }
 
+func (m *meshOutbound) liveConns() []path.ConnID {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]path.ConnID, 0, len(m.conns))
+	for id := range m.conns {
+		out = append(out, id)
+	}
+	return out
+}
+
 // dialWithDeadline enforces the context deadline even if a hop's handshake
 // ignores the context.
 func dialWithDeadline(ctx context.Context, d N.Dialer, network string, destination M.Socksaddr) (net.Conn, error) {
