@@ -14,6 +14,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"meshvpn.local/client/telemetry"
@@ -101,19 +102,26 @@ type Snapshot struct {
 	Stats    path.Stats        `json:"stats"`
 }
 
+type liveDataplane interface {
+	Dropped() uint64
+	LiveConns() []path.ConnID
+}
+
 // Agent runs the loop. Create it with New, hand Decider() to the engine,
 // then Start it with the engine as the dataplane.
 type Agent struct {
 	cfg   Config
 	clock path.Clock
 
-	mu      sync.Mutex
-	k       Kernel
-	specs   []path.PathSpec
-	lastSw  *path.Switch
-	lastTr  *path.Transition
-	started bool
-	ready   bool // the paths exist on the dataplane: Route may pick them
+	mu              sync.Mutex
+	k               Kernel
+	specs           []path.PathSpec
+	openConns       map[path.ConnID]path.PathID // mirrors kernel e.conns for overflow resync
+	lastSw          *path.Switch
+	lastTr          *path.Transition
+	started         bool
+	ready           bool // the paths exist on the dataplane: Route may pick them
+	lastTickDropped atomic.Uint64
 
 	dp     path.Dataplane
 	cancel context.CancelFunc
@@ -156,7 +164,7 @@ func New(cfg Config, cands []path.Candidate) *Agent {
 	for i, c := range cands {
 		specs[i] = c.Spec
 	}
-	a := &Agent{cfg: cfg, clock: cfg.Clock, k: k, specs: specs}
+	a := &Agent{cfg: cfg, clock: cfg.Clock, k: k, specs: specs, openConns: map[path.ConnID]path.PathID{}}
 	if cfg.Telemetry != nil && cfg.Telemetry.Recorder != nil {
 		tc := cfg.Telemetry
 		a.tel = tc.Recorder
@@ -291,13 +299,61 @@ func (a *Agent) Snapshot() Snapshot {
 func (a *Agent) observe(ev path.Event) {
 	ev.At = time.UnixMilli(a.clock.Now()).UTC()
 	a.mu.Lock()
+	switch {
+	case ev.ConnOpened != nil:
+		a.openConns[ev.ConnOpened.Conn] = ev.ConnOpened.Path
+	case ev.ConnClosed != nil:
+		delete(a.openConns, ev.ConnClosed.Conn)
+	}
 	a.k.Observe(ev)
+	a.mu.Unlock()
+}
+
+// resyncConns reconciles openConns (and the kernel's connection table) against
+// ldp.LiveConns when the dataplane event buffer has overflowed. Any open
+// connection missing from LiveConns receives a synthetic ConnClosed so
+// tracking state cannot leak if ConnClosed was dropped.
+func (a *Agent) resyncConns(ldp liveDataplane) {
+	a.mu.Lock()
+	if len(a.openConns) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	candidates := make(map[path.ConnID]path.PathID, len(a.openConns))
+	for id, pid := range a.openConns {
+		candidates[id] = pid
+	}
+	a.mu.Unlock()
+
+	liveIDs := ldp.LiveConns()
+	live := make(map[path.ConnID]struct{}, len(liveIDs))
+	for _, id := range liveIDs {
+		live[id] = struct{}{}
+	}
+
+	now := time.UnixMilli(a.clock.Now()).UTC()
+	a.mu.Lock()
+	for id, pid := range candidates {
+		if _, ok := live[id]; ok {
+			continue
+		}
+		if _, stillOpen := a.openConns[id]; !stillOpen {
+			continue
+		}
+		delete(a.openConns, id)
+		a.k.Observe(path.Event{
+			At:         now,
+			ConnClosed: &path.ConnClosed{Conn: id, Path: pid, Reason: path.ReasonClosed},
+		})
+	}
 	a.mu.Unlock()
 }
 
 func (a *Agent) eventLoop(ctx context.Context) {
 	defer a.wg.Done()
 	events := a.dp.Events()
+	ldp, hasLive := a.dp.(liveDataplane)
+	var lastDropped uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -307,6 +363,12 @@ func (a *Agent) eventLoop(ctx context.Context) {
 				return
 			}
 			a.observe(ev)
+			if hasLive && len(events) == 0 {
+				if d := ldp.Dropped(); d != lastDropped {
+					a.resyncConns(ldp)
+					lastDropped = d
+				}
+			}
 		}
 	}
 }
@@ -341,6 +403,13 @@ func (a *Agent) tickOnce(ctx context.Context) {
 		nowMono = a.telClock.Mono()
 		needSnap = nowMono-a.lastSnapMono >= a.snapInterval || nowWall.Sub(a.lastSnapWall) >= a.snapInterval
 		a.telMu.Unlock()
+	}
+
+	if ldp, ok := a.dp.(liveDataplane); ok {
+		if d := ldp.Dropped(); d != a.lastTickDropped.Load() {
+			a.resyncConns(ldp)
+			a.lastTickDropped.Store(d)
+		}
 	}
 
 	a.mu.Lock()
