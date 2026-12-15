@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +52,13 @@ type AuthorityClient struct {
 	Timeout time.Duration
 	// RootCAs optionally overrides system CAs for WebPKI authorities (tests).
 	RootCAs *x509.CertPool
+	// DialContext, if set, opens the TCP connections to authorities
+	// instead of the default dialer, e.g. to bind them to a physical
+	// interface or mark them so they bypass the tunnel (an external
+	// measurement service, issue #9). TLS, pinning and timeouts are
+	// unchanged: the hook only supplies the raw connection. Nil (the
+	// default) uses the standard dialer.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewAuthorityClient creates an AuthorityClient with ADR-0031 default timeouts.
@@ -132,6 +140,7 @@ func (c *AuthorityClient) httpClient(a Authority) (*http.Client, error) {
 		return nil, err
 	}
 	tr := &http.Transport{
+		DialContext:           c.DialContext,
 		TLSClientConfig:       tlsCfg,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -659,6 +660,54 @@ func TestInviteParseValidateAndRedact(t *testing.T) {
 	badUnpinned.Authorities = []Authority{{URL: "https://198.51.100.10:8443"}}
 	if err := badUnpinned.Validate(); err == nil {
 		t.Fatal("accepted unpinned authority without webpki=true")
+	}
+}
+
+// TestAuthorityDialContextHook: an optional DialContext hook carries the
+// authority connections; TLS pinning still applies on top of it.
+func TestAuthorityDialContextHook(t *testing.T) {
+	w := newTestWorld(t)
+	_, tok := w.bundleToken(t, 0)
+	stub := newTestAuthorityStub(t, w, tok)
+	srvAddr := strings.TrimPrefix(stub.srv.URL, "https://")
+	var mu sync.Mutex
+	var dialed []string
+	client := NewAuthorityClient()
+	client.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, network+" "+addr)
+		mu.Unlock()
+		// Whatever address is asked for, the hook decides where to go.
+		var d net.Dialer
+		return d.DialContext(ctx, network, srvAddr)
+	}
+	ctx := context.Background()
+	// 192.0.2.1 (TEST-NET-1) is never dialled: the hook redirects it.
+	a := Authority{URL: "https://192.0.2.1:443", PinKey: hex.EncodeToString(stub.pubKey)}
+	hr, err := client.Health(ctx, a)
+	if err != nil {
+		t.Fatalf("Health via hook: %v", err)
+	}
+	if !hr.OK {
+		t.Fatalf("unexpected HealthResponse: %+v", hr)
+	}
+	mu.Lock()
+	got := slices.Clone(dialed)
+	mu.Unlock()
+	if len(got) == 0 || got[0] != "tcp 192.0.2.1:443" {
+		t.Fatalf("hook calls: %v", got)
+	}
+	// The hook does not weaken pinning.
+	bad := Authority{URL: "https://192.0.2.1:443", PinKey: strings.Repeat("ff", 32)}
+	if _, err := client.Health(ctx, bad); err == nil {
+		t.Fatal("Health via hook accepted a mismatched PinKey")
+	}
+	// A failing hook fails the request.
+	client.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("hook refused")
+	}
+	if _, err := client.Health(ctx, a); err == nil || !strings.Contains(err.Error(), "hook refused") {
+		t.Fatalf("Health with failing hook: %v", err)
 	}
 }
 
