@@ -205,3 +205,23 @@ func TestValidate(t *testing.T) {
 		t.Fatal("missing state file accepted")
 	}
 }
+
+// TestMonitorAppReachesEveryApply: the opt-in monitor permit is part of
+// the kill switch at Lock and after Attach (same plan, same transaction).
+func TestMonitorAppReachesEveryApply(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	s.Config.MonitorApp = `C:\Program Files\MeshMon\meshmon.exe`
+	ctx := context.Background()
+	for i, step := range []func(context.Context) error{s.Lock, s.Attach} {
+		if err := step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if w.installed == nil || w.installed.MonitorApp != s.Config.MonitorApp {
+			t.Fatalf("step %d: monitor app not in the applied config: %+v", i, w.installed)
+		}
+	}
+	if newSession(t, &world{}).Config.KillSwitch(0).MonitorApp != "" {
+		t.Fatal("monitor app set by default")
+	}
+}

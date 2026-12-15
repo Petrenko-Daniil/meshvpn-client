@@ -29,7 +29,10 @@ func golden(t *testing.T, name, got string) {
 	}
 }
 
-const app = `C:\Program Files\MeshVPN\meshvpn.exe`
+const (
+	app        = `C:\Program Files\MeshVPN\meshvpn.exe`
+	monitorApp = `C:\Program Files\MeshMon\meshmon.exe`
+)
 
 func base() Config {
 	return Config{
@@ -54,8 +57,11 @@ func TestPlanGolden(t *testing.T) {
 	v6 := attached
 	v6.IPv6Tunnel = true
 	v6.Endpoints = append(v6.Endpoints, Endpoint{Addr: netip.MustParseAddr("2001:db8::1"), Port: 8443, Proto: "tcp"})
+	monitor := attached
+	monitor.MonitorApp = monitorApp
 	for name, c := range map[string]Config{
 		"lock.txt": locked, "attach.txt": attached, "strict.txt": strict, "ipv6_tunnel.txt": v6,
+		"monitor.txt": monitor,
 	} {
 		fs, err := Plan(c)
 		if err != nil {
@@ -68,7 +74,9 @@ func TestPlanGolden(t *testing.T) {
 // TestPlanInvariants checks the properties the kill switch relies on,
 // independently of the golden text.
 func TestPlanInvariants(t *testing.T) {
-	for _, c := range []Config{base(), func() Config { c := base(); c.TUNLUID = 7; c.IPv6Tunnel = true; return c }()} {
+	withMonitor := func(c Config) Config { c.MonitorApp = monitorApp; return c }
+	tunnel := func() Config { c := base(); c.TUNLUID = 7; c.IPv6Tunnel = true; return c }()
+	for _, c := range []Config{base(), tunnel, withMonitor(base()), withMonitor(tunnel)} {
 		fs, err := Plan(c)
 		if err != nil {
 			t.Fatal(err)
@@ -80,6 +88,15 @@ func TestPlanInvariants(t *testing.T) {
 			}
 			if f.Action == Block && len(f.Conditions) == 0 {
 				blockAll[f.Layer] = true
+			}
+			if f.Weight == WeightMonitor {
+				// The monitor permit names exactly the monitor app and
+				// exists only when configured.
+				if c.MonitorApp == "" || f.Action != Permit || len(f.Conditions) != 1 ||
+					f.Conditions[0].Field != FieldAppID || f.Conditions[0].App != c.MonitorApp {
+					t.Errorf("unexpected monitor filter: %s", f)
+				}
+				continue
 			}
 			if f.Action == Permit && f.Weight > WeightDNSBlock && f.Weight != WeightLoopback && f.Weight != WeightTUN {
 				// Only endpoint permits may outrank the DNS block, and
@@ -100,6 +117,57 @@ func TestPlanInvariants(t *testing.T) {
 		}
 		if !blockAll[ConnectV4] || !blockAll[ConnectV6] || !blockAll[RecvAcceptV6] != c.IPv6Tunnel {
 			t.Errorf("block-all filters: %v", blockAll)
+		}
+	}
+}
+
+// TestPlanMonitor checks the opt-in monitor permit: absent by default; when
+// set, one permit per layer, above every block, added with the kill switch
+// filters in the same plan.
+func TestPlanMonitor(t *testing.T) {
+	plain, err := Plan(base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := base()
+	c.MonitorApp = monitorApp
+	fs, err := Plan(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fs) != len(plain)+4 {
+		t.Fatalf("want 4 extra filters, got %d -> %d", len(plain), len(fs))
+	}
+	layers := map[Layer]bool{}
+	for _, f := range fs {
+		if f.Name != "monitor" {
+			continue
+		}
+		layers[f.Layer] = true
+		for _, g := range fs {
+			if g.Action == Block && g.Layer == f.Layer && g.Weight >= f.Weight {
+				t.Errorf("block %s not below the monitor permit", g)
+			}
+		}
+	}
+	if len(layers) != 4 {
+		t.Errorf("monitor permit layers: %v", layers)
+	}
+	for _, f := range plain {
+		if f.Name == "monitor" {
+			t.Fatalf("monitor filter without MonitorApp: %s", f)
+		}
+	}
+	for _, bad := range []string{`meshmon.exe`, `Program Files\meshmon.exe`, `C:meshmon.exe`, `/usr/bin/meshmon`, strings.ToUpper(app)} {
+		c.MonitorApp = bad
+		if _, err := Plan(c); err == nil {
+			t.Errorf("MonitorApp %q accepted", bad)
+		}
+	}
+	for _, ok := range []string{`D:/tools/meshmon.exe`, `\\?\C:\meshmon.exe`, `\\host\share\meshmon.exe`} {
+		c.MonitorApp = ok
+		if _, err := Plan(c); err != nil {
+			t.Errorf("MonitorApp %q rejected: %v", ok, err)
 		}
 	}
 }

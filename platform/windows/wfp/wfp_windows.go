@@ -59,11 +59,24 @@ func (Firewall) Apply(c Config) error {
 	if err != nil {
 		return err
 	}
-	app, err := appID(c.App)
-	if err != nil {
-		return err
+	// One app id per executable the plan names (the client and, if set,
+	// the monitor); every filter is added in the same transaction below.
+	apps := map[string]*fwpByteBlob{}
+	defer func() {
+		for _, b := range apps {
+			freeMemory(unsafe.Pointer(&b))
+		}
+	}()
+	for _, path := range []string{c.App, c.MonitorApp} {
+		if path == "" || apps[path] != nil {
+			continue
+		}
+		b, err := appID(path)
+		if err != nil {
+			return err
+		}
+		apps[path] = b
 	}
-	defer freeMemory(unsafe.Pointer(&app))
 	return withEngine(func(h uintptr) error {
 		// Outside the transaction: an expected "already exists" must not
 		// be able to doom it. The provider and the sublayer hold no rules.
@@ -75,7 +88,7 @@ func (Firewall) Apply(c Config) error {
 				return err
 			}
 			for _, f := range plan {
-				if err := addFilter(h, f, app); err != nil {
+				if err := addFilter(h, f, apps); err != nil {
 					return fmt.Errorf("wfp: filter %q: %w", f.String(), err)
 				}
 			}
@@ -238,7 +251,7 @@ var layerKeys = map[Layer]*windows.GUID{
 	RecvAcceptV6: &layerALEAuthRecvAcceptV6,
 }
 
-func addFilter(h uintptr, f Filter, app *fwpByteBlob) error {
+func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 	var keep []any // Go memory referenced through uintptr fields
 	conds := make([]fwpmFilterCondition0, len(f.Conditions))
 	for i, c := range f.Conditions {
@@ -255,6 +268,10 @@ func addFilter(h uintptr, f Filter, app *fwpByteBlob) error {
 			fc.fieldKey = condLocalInterface
 			fc.value = fwpValue0{typ: fwpUint64, value: uintptr(unsafe.Pointer(v))}
 		case FieldAppID:
+			app := apps[c.App]
+			if app == nil {
+				return fmt.Errorf("no app id for %s", c.App)
+			}
 			fc.fieldKey = condAppID
 			fc.value = fwpValue0{typ: fwpByteBlobType, value: uintptr(unsafe.Pointer(app))}
 		case FieldRemoteAddr:

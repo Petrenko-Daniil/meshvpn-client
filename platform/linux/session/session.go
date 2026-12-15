@@ -64,6 +64,10 @@ type Config struct {
 	DirectMark uint32
 	// DirectDNS is the domestic resolver that direct sockets may query.
 	DirectDNS netip.Addr
+	// MonitorMark, if non-zero, lets sockets with this fwmark (an external
+	// measurement service) bypass both the TUN and the kill switch. Zero,
+	// the default, changes nothing.
+	MonitorMark uint32
 }
 
 // WithDefaults fills empty fields.
@@ -104,6 +108,7 @@ func (c Config) KillSwitch() killswitch.Config {
 		DNSRedirect:         c.DNSAddr,
 		DirectMark:          c.DirectMark,
 		DirectDNS:           c.DirectDNS,
+		MonitorMark:         c.MonitorMark,
 	}
 }
 
@@ -112,6 +117,7 @@ func (c Config) Routes() routes.Config {
 	return routes.Config{
 		TUN: c.TUN, Mark: c.Mark, Table: c.Table, Priority: c.Priority,
 		IPv6: c.IPv6 == killswitch.IPv6Tunnel, DirectMark: c.DirectMark,
+		MonitorMark: c.MonitorMark,
 	}
 }
 

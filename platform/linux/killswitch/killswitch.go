@@ -33,6 +33,13 @@
 // DirectDNS (the domestic resolver); 853 and every other resolver stay
 // blocked, and direct IPv6 falls under the IPv6 policy like the rest.
 //
+// With MonitorMark (opt-in, off by default), packets carrying that third
+// fwmark leave unrestricted: any address, any port, DNS and IPv6 included,
+// and they are never redirected into the TUN. It exists for a separate
+// measurement service that probes the paths directly while the tunnel is
+// up; like DirectMark it needs CAP_NET_ADMIN to set, so an ordinary
+// process cannot claim it. It must differ from Mark and DirectMark.
+//
 // DNS (port 53 and 853) to anything but the TUN is dropped even when the LAN
 // is allowed. With IPv6Block, all IPv6 except ND, DHCPv6 and marked packets
 // to IPv6 endpoints is dropped, including IPv6 into the TUN.
@@ -55,10 +62,11 @@ const DefaultTable = "meshvpn_client"
 
 // Counter names exposed by the rendered table.
 const (
-	CounterLeaked      = "leaked"       // final drop: anything not allowed
-	CounterDNSBlocked  = "dns_blocked"  // DNS outside the tunnel
-	CounterIPv6Blocked = "ipv6_blocked" // IPv6 under IPv6Block
-	CounterGeoDirect   = "geo_direct"   // allowed direct (geo-split) packets
+	CounterLeaked      = "leaked"         // final drop: anything not allowed
+	CounterDNSBlocked  = "dns_blocked"    // DNS outside the tunnel
+	CounterIPv6Blocked = "ipv6_blocked"   // IPv6 under IPv6Block
+	CounterGeoDirect   = "geo_direct"     // allowed direct (geo-split) packets
+	CounterMonitor     = "monitor_bypass" // allowed measurement-service packets ("monitor" is an nft keyword)
 )
 
 // Proto is the transport protocol of an entry endpoint.
@@ -142,6 +150,12 @@ type Config struct {
 	// DirectDNS, if valid, is the one IPv4 resolver that direct sockets
 	// may query (port 53). Requires DirectMark.
 	DirectDNS netip.Addr
+	// MonitorMark, if non-zero, is the fwmark of an external measurement
+	// service's sockets: such packets bypass the kill switch entirely
+	// (any address, DNS and IPv6 included) and are never DNS-redirected.
+	// Zero (the default) adds no rule. It must differ from Mark and
+	// DirectMark.
+	MonitorMark uint32
 }
 
 var (
@@ -192,6 +206,9 @@ func (c Config) normalize() (Config, error) {
 	}
 	if c.DirectMark != 0 && c.DirectMark == c.Mark {
 		return c, fmt.Errorf("killswitch: direct mark 0x%x equals the entry mark", c.DirectMark)
+	}
+	if c.MonitorMark != 0 && (c.MonitorMark == c.Mark || c.MonitorMark == c.DirectMark) {
+		return c, fmt.Errorf("killswitch: monitor mark 0x%x equals the entry or direct mark", c.MonitorMark)
 	}
 	if c.DirectDNS.IsValid() && (c.DirectMark == 0 || !c.DirectDNS.Is4() || c.DirectDNS.IsUnspecified()) {
 		return c, fmt.Errorf("killswitch: direct DNS %v needs a direct mark and a unicast IPv4 address", c.DirectDNS)
@@ -251,6 +268,9 @@ func Render(cfg Config) (string, error) {
 	if c.DirectMark != 0 {
 		w("\tcounter %s {}", CounterGeoDirect)
 	}
+	if c.MonitorMark != 0 {
+		w("\tcounter %s {}", CounterMonitor)
+	}
 	w("")
 	v4, v6 := splitEndpoints(c.Endpoints)
 	writeSet(w, "endpoints4", "ipv4_addr . inet_proto . inet_service", "", endpointElems(v4))
@@ -270,6 +290,10 @@ func Render(cfg Config) (string, error) {
 	w("\tchain output {")
 	w("\t\ttype filter hook output priority filter; policy drop;")
 	w("\t\toifname \"lo\" accept")
+	if c.MonitorMark != 0 {
+		// Before every drop, the DNS and IPv6 blocks included.
+		w("\t\tmeta mark 0x%08x counter name %q accept", c.MonitorMark, CounterMonitor)
+	}
 	if c.AllowInboundReplies {
 		w("\t\tct direction reply ct state established,related accept")
 	}
@@ -331,6 +355,9 @@ func Render(cfg Config) (string, error) {
 		}
 		if c.DirectMark != 0 {
 			w("\t\tmeta mark 0x%08x accept", c.DirectMark)
+		}
+		if c.MonitorMark != 0 {
+			w("\t\tmeta mark 0x%08x accept", c.MonitorMark)
 		}
 		w("\t\tip daddr != %s meta l4proto { tcp, udp } th dport 53 dnat ip to %s", c.DNSRedirect, c.DNSRedirect)
 		w("\t}")

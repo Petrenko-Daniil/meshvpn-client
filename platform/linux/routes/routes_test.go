@@ -33,6 +33,18 @@ func TestRender(t *testing.T) {
 	if v4 != want {
 		t.Fatalf("geo v4:\n%s\nwant:\n%s", v4, want)
 	}
+	v4, _, err = Render(Config{TUN: "mvtun0", Mark: 0x4d56, DirectMark: 0x4d57, MonitorMark: 0x4d58})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "route replace default dev mvtun0 table 19798\n" +
+		"rule add fwmark 0x4d58 table main priority 19795\n" +
+		"rule add fwmark 0x4d57 table main priority 19796\n" +
+		"rule add table main suppress_prefixlength 0 priority 19797\n" +
+		"rule add not fwmark 0x4d56 table 19798 priority 19798\n"
+	if v4 != want {
+		t.Fatalf("monitor v4:\n%s\nwant:\n%s", v4, want)
+	}
 	_, v6, _ = Render(Config{TUN: "mvtun0", Mark: 1, IPv6: true})
 	if !strings.Contains(v6, "default dev mvtun0") {
 		t.Fatalf("v6: %q", v6)
@@ -47,6 +59,9 @@ func TestRenderRejects(t *testing.T) {
 		{TUN: "t0", Mark: 1, Priority: 40000},
 		{TUN: "t0", Mark: 1, Priority: 2},
 		{TUN: "t0", Mark: 1, DirectMark: 1},
+		{TUN: "t0", Mark: 1, MonitorMark: 1},
+		{TUN: "t0", Mark: 1, DirectMark: 2, MonitorMark: 2},
+		{TUN: "t0", Mark: 1, Priority: 3},
 	} {
 		if _, _, err := Render(c); err == nil {
 			t.Errorf("case %d: want error", i)
@@ -69,7 +84,7 @@ func TestApplyRemove(t *testing.T) {
 	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s", got)
 	}
-	if !strings.Contains(f.Calls[0].Stdin, "rule del priority 19798") {
+	if !strings.Contains(f.Calls[0].Stdin, "rule del priority 19798") || !strings.Contains(f.Calls[0].Stdin, "rule del priority 19795") {
 		t.Fatalf("remove script: %q", f.Calls[0].Stdin)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +75,87 @@ type Config struct {
 	// OnTrace, if set, is called (outside the kernel lock, from the tick
 	// goroutine) with the decision trace drained on each tick.
 	OnTrace func(recs []path.TraceRecord, dropped uint64)
+	// OnProbe, if set, is called once per probe result (outside the kernel
+	// lock, from the event goroutine, or from the tick goroutine when the
+	// probe could not start), after the kernel has observed it. It must
+	// not block. Nil (the default) costs nothing: no start times are kept.
+	// It lets an embedding measurement service (issue #9) record the same
+	// probes the client uses for path selection.
+	OnProbe func(ProbeEvent)
 }
+
+// ProbeClass is the coarse outcome of one probe.
+type ProbeClass uint8
+
+// Probe outcomes.
+const (
+	// ProbeOK: the probe completed (deep probes: the full body arrived).
+	ProbeOK ProbeClass = iota
+	// ProbeFailed: the probe ran and failed (error, short body).
+	ProbeFailed
+	// ProbeTimeout: the probe ran and hit its deadline.
+	ProbeTimeout
+	// ProbeNoConn: path.CauseNoConn; nothing was sent and the kernel does
+	// not count it against the path.
+	ProbeNoConn
+	// ProbeNotStarted: the dataplane refused to start the probe.
+	ProbeNotStarted
+)
+
+func (c ProbeClass) String() string {
+	switch c {
+	case ProbeOK:
+		return "ok"
+	case ProbeFailed:
+		return "failed"
+	case ProbeTimeout:
+		return "timeout"
+	case ProbeNoConn:
+		return "no_conn"
+	case ProbeNotStarted:
+		return "not_started"
+	}
+	return "unknown"
+}
+
+// probeStartCause prefixes the Cause of a probe the dataplane refused.
+const probeStartCause = "probe-start: "
+
+// ClassifyProbe returns the class of a probe result.
+func ClassifyProbe(r path.ProbeResult) ProbeClass {
+	switch {
+	case r.OK:
+		return ProbeOK
+	case r.Cause == path.CauseNoConn:
+		return ProbeNoConn
+	case strings.HasPrefix(r.Cause, probeStartCause):
+		return ProbeNotStarted
+	case strings.Contains(r.Cause, "deadline exceeded") || strings.Contains(r.Cause, "timeout"):
+		return ProbeTimeout
+	}
+	return ProbeFailed
+}
+
+// ProbeEvent is one probe result as reported to Config.OnProbe.
+type ProbeEvent struct {
+	Path  path.PathID
+	Probe path.ProbeID
+	Kind  path.ProbeKind
+	Class ProbeClass
+	// Duration is the agent-clock time from the probe action to its
+	// result; zero if the start was not seen (e.g. a result after the
+	// start record expired).
+	Duration time.Duration
+	// RTT is the dataplane's time to first byte; Bytes the body received.
+	RTT   time.Duration
+	Bytes uint32
+	// Cause is the raw failure cause; empty when Class is ProbeOK.
+	Cause string
+}
+
+// probeStartTTL bounds how long a probe start is remembered for
+// ProbeEvent.Duration; a result that never comes must not leak.
+const probeStartTTL = 10 * time.Minute
 
 // TelemetryConfig wires a local flight recorder into the agent tick loop.
 type TelemetryConfig struct {
@@ -117,6 +198,7 @@ type Agent struct {
 	k               Kernel
 	specs           []path.PathSpec
 	openConns       map[path.ConnID]path.PathID // mirrors kernel e.conns for overflow resync
+	probeStarts     map[path.ProbeID]int64      // agent-clock ms of each probe action (only with OnProbe)
 	lastSw          *path.Switch
 	lastTr          *path.Transition
 	started         bool
@@ -164,7 +246,7 @@ func New(cfg Config, cands []path.Candidate) *Agent {
 	for i, c := range cands {
 		specs[i] = c.Spec
 	}
-	a := &Agent{cfg: cfg, clock: cfg.Clock, k: k, specs: specs, openConns: map[path.ConnID]path.PathID{}}
+	a := &Agent{cfg: cfg, clock: cfg.Clock, k: k, specs: specs, openConns: map[path.ConnID]path.PathID{}, probeStarts: map[path.ProbeID]int64{}}
 	if cfg.Telemetry != nil && cfg.Telemetry.Recorder != nil {
 		tc := cfg.Telemetry
 		a.tel = tc.Recorder
@@ -297,16 +379,45 @@ func (a *Agent) Snapshot() Snapshot {
 }
 
 func (a *Agent) observe(ev path.Event) {
-	ev.At = time.UnixMilli(a.clock.Now()).UTC()
+	now := a.clock.Now()
+	ev.At = time.UnixMilli(now).UTC()
+	var probe *ProbeEvent
 	a.mu.Lock()
 	switch {
 	case ev.ConnOpened != nil:
 		a.openConns[ev.ConnOpened.Conn] = ev.ConnOpened.Path
 	case ev.ConnClosed != nil:
 		delete(a.openConns, ev.ConnClosed.Conn)
+	case ev.ProbeResult != nil && a.cfg.OnProbe != nil:
+		r := ev.ProbeResult
+		probe = &ProbeEvent{
+			Path: r.Path, Probe: r.Probe, Kind: r.Kind, Class: ClassifyProbe(*r),
+			RTT: r.RTT, Bytes: r.Bytes, Cause: r.Cause,
+		}
+		if start, ok := a.probeStarts[r.Probe]; ok {
+			delete(a.probeStarts, r.Probe)
+			probe.Duration = time.Duration(max(now-start, 0)) * time.Millisecond
+		}
 	}
 	a.k.Observe(ev)
 	a.mu.Unlock()
+	if probe != nil {
+		a.cfg.OnProbe(*probe)
+	}
+}
+
+// noteProbeStart remembers when a probe action ran (for ProbeEvent.Duration)
+// and forgets starts older than probeStartTTL.
+func (a *Agent) noteProbeStart(id path.ProbeID) {
+	now := a.clock.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for pid, at := range a.probeStarts {
+		if now-at > probeStartTTL.Milliseconds() {
+			delete(a.probeStarts, pid)
+		}
+	}
+	a.probeStarts[id] = now
 }
 
 // resyncConns reconciles openConns (and the kernel's connection table) against
@@ -506,11 +617,14 @@ func (a *Agent) recordTick(nowWall time.Time, nowMono time.Duration, traceRecs [
 func (a *Agent) execute(ctx context.Context, act path.Action) {
 	switch act.Kind {
 	case path.ActProbe:
+		if a.cfg.OnProbe != nil {
+			a.noteProbeStart(act.Probe.ID)
+		}
 		if _, err := a.dp.Probe(ctx, act.Path, act.Probe); err != nil {
 			// The probe never started: report it as a failed result so
 			// the kernel does not wait for the lost-probe guard.
 			a.observe(path.Event{ProbeResult: &path.ProbeResult{
-				Probe: act.Probe.ID, Path: act.Path, Kind: act.Probe.Kind, Cause: "probe-start: " + err.Error(),
+				Probe: act.Probe.ID, Path: act.Path, Kind: act.Probe.Kind, Cause: probeStartCause + err.Error(),
 			}})
 		}
 	case path.ActClosePath:

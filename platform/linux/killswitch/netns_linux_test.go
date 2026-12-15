@@ -223,6 +223,54 @@ func TestNetnsGeoDirect(t *testing.T) {
 	}
 }
 
+// TestNetnsMonitorMark checks the opt-in monitor exemption: sockets with
+// the monitor mark leave by the physical link to any address, DNS and IPv6
+// included, and their DNS is not redirected into the TUN; without the mark
+// the same packets stay blocked.
+func TestNetnsMonitorMark(t *testing.T) {
+	if os.Getenv(envNetns) == "" {
+		runInNetns(t, "^TestNetnsMonitorMark$")
+		return
+	}
+	const monitorMark = 0x4d58
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(readyToken)
+	setupLinks(ctx, t, r)
+	k := KillSwitch{Runner: r}
+	cfg := nsConfig(ep("192.0.2.10:443", TCP))
+	cfg.DNSRedirect = netip.MustParseAddr("198.51.100.53")
+	cfg.DirectMark = 0x4d57
+	cfg.MonitorMark = monitorMark
+	if err := k.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	wan, tun := txPackets(t, wanIface), txPackets(t, tunIface)
+	mustSend(t, "udp4", "192.0.2.50:9999", monitorMark)
+	mustSend(t, "udp4", "192.0.2.53:53", monitorMark) // DNS, not redirected
+	mustSend(t, "udp4", "192.0.2.53:853", monitorMark)
+	mustSend(t, "udp6", "[2001:db8::50]:9999", monitorMark) // under the IPv6 block
+	if got := txPackets(t, wanIface); got < wan+4 {
+		t.Fatalf("monitor packets did not leave %s: tx %d -> %d", wanIface, wan, got)
+	}
+	if got := txPackets(t, tunIface); got != tun {
+		t.Fatalf("monitor packets went into %s: tx %d -> %d", tunIface, tun, got)
+	}
+	mustDrop(t, "udp4", "192.0.2.50:9999", 0)
+	mustDrop(t, "udp4", "192.0.2.50:9999", monitorMark+1)
+	mustDrop(t, "udp6", "[2001:db8::50]:9999", 0)
+	c, err := k.Counters(ctx, testTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c[CounterMonitor] < 4 {
+		t.Fatalf("monitor counter %v", c)
+	}
+	if err := k.Remove(ctx, testTable); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNetnsHelperApply(t *testing.T) {
 	if os.Getenv(envHelper) == "" {
 		t.Skip("helper process only")

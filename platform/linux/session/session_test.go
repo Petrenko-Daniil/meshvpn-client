@@ -182,3 +182,16 @@ func TestLocalLAN(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
+
+// TestMonitorMarkPropagates checks that the opt-in monitor mark reaches
+// both the kill switch and the policy routing, and is absent by default.
+func TestMonitorMarkPropagates(t *testing.T) {
+	c := Config{}.WithDefaults()
+	if c.KillSwitch().MonitorMark != 0 || c.Routes().MonitorMark != 0 {
+		t.Fatal("monitor mark set by default")
+	}
+	c.MonitorMark = 0x4d58
+	if c.KillSwitch().MonitorMark != 0x4d58 || c.Routes().MonitorMark != 0x4d58 {
+		t.Fatalf("monitor mark not propagated: ks=%#x routes=%#x", c.KillSwitch().MonitorMark, c.Routes().MonitorMark)
+	}
+}

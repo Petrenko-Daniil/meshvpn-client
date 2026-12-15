@@ -75,6 +75,16 @@ func TestRenderGolden(t *testing.T) {
 			DirectMark:          0x4d57,
 			DirectDNS:           netip.MustParseAddr("198.51.100.53"),
 		},
+		"up_monitor.nft": {
+			TUN:                 "mvtun0",
+			Mark:                0x4d56,
+			Endpoints:           []Endpoint{ep("192.0.2.10:443", TCP)},
+			AllowInboundReplies: true,
+			DNSRedirect:         netip.MustParseAddr("198.18.0.3"),
+			DirectMark:          0x4d57,
+			DirectDNS:           netip.MustParseAddr("198.51.100.53"),
+			MonitorMark:         0x4d58,
+		},
 		"geo_no_dns.nft": {
 			TUN:        "mvtun0",
 			Mark:       0x4d56,
@@ -146,6 +156,49 @@ func TestRenderInvariants(t *testing.T) {
 	}
 }
 
+// TestRenderMonitorMark checks the opt-in monitor exemption: absent by
+// default, and when set it is accepted before every drop of the output
+// chain (DNS and IPv6 blocks included), skips the DNS redirect, and never
+// appears in the forward chain.
+func TestRenderMonitorMark(t *testing.T) {
+	base := Config{TUN: "mvtun0", Mark: 1, DirectMark: 2, DNSRedirect: netip.MustParseAddr("198.18.0.3")}
+	off, err := Render(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(off, CounterMonitor) || strings.Contains(off, "0x00000003") {
+		t.Fatalf("monitor rule rendered without MonitorMark:\n%s", off)
+	}
+	on := base
+	on.MonitorMark = 3
+	s, err := Render(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept := `meta mark 0x00000003 counter name "monitor_bypass" accept`
+	if strings.Count(s, accept) != 1 {
+		t.Fatalf("want exactly one monitor accept:\n%s", s)
+	}
+	output := s[strings.Index(s, "chain output {"):strings.Index(s, "chain forward {")]
+	ai := strings.Index(output, accept)
+	if ai < 0 {
+		t.Fatalf("monitor accept not in the output chain:\n%s", s)
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasSuffix(line, " drop") && strings.Index(output, line) < ai {
+			t.Errorf("drop %q before the monitor accept", line)
+		}
+	}
+	forward := s[strings.Index(s, "chain forward {"):]
+	forward = forward[:strings.Index(forward, "\t}")]
+	if strings.Contains(forward, "0x00000003") {
+		t.Errorf("monitor mark in the forward chain:\n%s", forward)
+	}
+	if !strings.Contains(s[strings.Index(s, "chain dns_redirect {"):], "meta mark 0x00000003 accept") {
+		t.Errorf("monitor packets are DNS-redirected:\n%s", s)
+	}
+}
+
 func TestRenderRejectsBadInput(t *testing.T) {
 	bad := []Config{
 		{TUN: ""},
@@ -162,6 +215,8 @@ func TestRenderRejectsBadInput(t *testing.T) {
 		{TUN: "t0", Mark: 7, DirectMark: 7},
 		{TUN: "t0", DirectDNS: netip.MustParseAddr("198.51.100.53")},
 		{TUN: "t0", DirectMark: 8, DirectDNS: netip.MustParseAddr("2001:db8::53")},
+		{TUN: "t0", Mark: 7, MonitorMark: 7},
+		{TUN: "t0", Mark: 7, DirectMark: 8, MonitorMark: 8},
 	}
 	for i, c := range bad {
 		if _, err := Render(c); err == nil {
