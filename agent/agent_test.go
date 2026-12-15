@@ -273,3 +273,95 @@ func TestTraceDrainedEachTick(t *testing.T) {
 		return req && res
 	})
 }
+
+type overflowFakeDP struct {
+	*fakeDP
+	liveMu  sync.Mutex
+	dropped uint64
+	live    map[path.ConnID]struct{}
+}
+
+func newOverflowFakeDP() *overflowFakeDP {
+	return &overflowFakeDP{fakeDP: newFakeDP(), live: map[path.ConnID]struct{}{}}
+}
+
+func (o *overflowFakeDP) Dropped() uint64 {
+	o.liveMu.Lock()
+	defer o.liveMu.Unlock()
+	return o.dropped
+}
+
+func (o *overflowFakeDP) LiveConns() []path.ConnID {
+	o.liveMu.Lock()
+	defer o.liveMu.Unlock()
+	out := make([]path.ConnID, 0, len(o.live))
+	for id := range o.live {
+		out = append(out, id)
+	}
+	return out
+}
+
+func (o *overflowFakeDP) addLive(id path.ConnID) {
+	o.liveMu.Lock()
+	o.live[id] = struct{}{}
+	o.liveMu.Unlock()
+}
+
+func (o *overflowFakeDP) dropClosed(id path.ConnID) {
+	o.liveMu.Lock()
+	delete(o.live, id)
+	o.dropped++
+	o.liveMu.Unlock()
+}
+
+func TestOverflowResyncsLostConnClosed(t *testing.T) {
+	a := New(Config{TickInterval: 15 * time.Millisecond}, cands())
+	dp := newOverflowFakeDP()
+	if err := a.Start(dp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Stop(); dp.shutdown() })
+
+	d := a.Decider()
+	pathConns := func(id path.PathID) int {
+		for _, in := range a.Snapshot().Paths {
+			if in.Path == id {
+				return in.Conns
+			}
+		}
+		return -1
+	}
+
+	// Open two connections on A and verify both are tracked.
+	for _, cid := range []path.ConnID{1, 2} {
+		if got := d.Route(path.ConnMeta{Conn: cid, Network: path.NetTCP, Destination: "example.org"}); got.Path != "A" {
+			t.Fatalf("route conn %d = %+v, want A", cid, got)
+		}
+		dp.addLive(cid)
+		dp.events <- path.Event{ConnOpened: &path.ConnOpened{Conn: cid, Path: "A", DialTime: 10 * time.Millisecond}}
+	}
+	eventually(t, "2 conns tracked on A", func() bool { return pathConns("A") == 2 })
+
+	// Normal ConnClosed clears conn 1.
+	dp.liveMu.Lock()
+	delete(dp.live, 1)
+	dp.liveMu.Unlock()
+	dp.events <- path.Event{ConnClosed: &path.ConnClosed{Conn: 1, Path: "A", Reason: path.ReasonClosed}}
+	eventually(t, "1 conn tracked on A", func() bool { return pathConns("A") == 1 })
+
+	// Forced overflow: conn 2 closes in the dataplane, its ConnClosed is lost,
+	// and only Dropped() advances.
+	dp.dropClosed(2)
+	eventually(t, "resync clears leaked conn 2", func() bool { return pathConns("A") == 0 })
+
+	// Queued ConnOpened followed immediately by a dropped ConnClosed before the
+	// event loop drains ConnOpened must also be reconciled cleanly.
+	d.Route(path.ConnMeta{Conn: 3, Network: path.NetTCP, Destination: "example.org"})
+	dp.events <- path.Event{ConnOpened: &path.ConnOpened{Conn: 3, Path: "A", DialTime: 10 * time.Millisecond}}
+	dp.dropClosed(3)
+	// Give the tick loop and event loop time to settle and assert 0 leaked conns.
+	time.Sleep(50 * time.Millisecond)
+	if got := pathConns("A"); got != 0 {
+		t.Fatalf("leaked conn after queued ConnOpened + dropped ConnClosed: Conns=%d", got)
+	}
+}

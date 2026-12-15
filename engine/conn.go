@@ -54,12 +54,16 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 // Close is called by the engine's copy loop when either side ends.
 func (c *trackedConn) Close() error { return c.closeWith(reasonClosed) }
 
-// closeWith closes the connection and its outer sockets: a frozen
-// TLS/Reality close_notify write must not keep the socket alive.
+// closeWith closes the connection and, on forced close (CloseConn/ClosePath),
+// its outer sockets so a frozen TLS/Reality close_notify write cannot keep a
+// dead socket alive. Normal close leaves multiplexed outer sockets intact so
+// concurrent streams and NewHandshake=false probes reuse them.
 func (c *trackedConn) closeWith(reason path.ReasonCode) error {
 	c.closeOnce.Do(func() { c.owner.connClosed(c, reason) })
 	err := c.Conn.Close()
-	c.rec.closeAll()
+	if reason != reasonClosed {
+		c.rec.closeAll()
+	}
 	return err
 }
 

@@ -268,6 +268,9 @@ func (e *Engine) Shutdown() error {
 // Dropped is the number of events dropped because the consumer was slow.
 func (e *Engine) Dropped() uint64 { return e.dropped.Load() }
 
+// LiveConns returns the IDs of all connections currently open in the engine.
+func (e *Engine) LiveConns() []path.ConnID { return e.mesh.liveConns() }
+
 // emit delivers an event without blocking the data path; when the buffer is
 // full the event is counted in Dropped.
 func (e *Engine) emit(ev path.Event) {
