@@ -141,6 +141,7 @@ func cmdUp(args []string, stderr io.Writer) error {
 		Decider:        a.Decider(),
 		Resolver:       cfg.MarkedResolver(s.mark),
 		ProbeTarget:    cfg.Probe.Target,
+		ProbeTargetFor: cfg.ProbeTargetOf,
 		ProbeLightPath: cfg.Probe.LightPath,
 		ProbeDeepPath:  cfg.Probe.DeepPath,
 		DialTimeout:    kf.config().DialTimeout,

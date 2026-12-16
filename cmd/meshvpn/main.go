@@ -256,6 +256,7 @@ func cmdRun(args []string, stderr io.Writer) error {
 		Decider:        a.Decider(),
 		Resolver:       cfg.Resolve,
 		ProbeTarget:    cfg.Probe.Target,
+		ProbeTargetFor: cfg.ProbeTargetOf,
 		ProbeLightPath: cfg.Probe.LightPath,
 		ProbeDeepPath:  cfg.Probe.DeepPath,
 		DialTimeout:    kf.config().DialTimeout,

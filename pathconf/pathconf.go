@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -33,14 +34,22 @@ type Probe struct {
 	DeepPath  string `json:"deep_path,omitempty"`  // fmt pattern with one %d; default /bytes?n=%d
 }
 
-// Entry is one single-hop path.
+// Entry is one path: a single hop to the entry, or a two-hop chain when
+// Exit names another node (the entry sends the path's traffic on to the
+// exit over the node overlay; the client dials only the entry).
 type Entry struct {
-	ID        path.PathID `json:"id"`
-	Entry     string      `json:"entry"`     // logical node id of the entry, never an address
-	Transport string      `json:"transport"` // transport profile id; the fixture ids (Tr*) are checked against Outbound
-	PriorMS   int         `json:"prior_ms"`
-	UDP       bool        `json:"udp"`
-	Warm      bool        `json:"warm,omitempty"`
+	ID    path.PathID `json:"id"`
+	Entry string      `json:"entry"` // logical node id of the entry, never an address
+	// Exit is the logical node id of the exit of a two-hop chain; empty
+	// (or equal to Entry) means the entry is the exit.
+	Exit string `json:"exit,omitempty"`
+	// Probe overrides File.Probe.Target for this path (host:port): a chain
+	// probes its own exit's probe sink end to end.
+	Probe     string `json:"probe,omitempty"`
+	Transport string `json:"transport"` // transport profile id; the fixture ids (Tr*) are checked against Outbound
+	PriorMS   int    `json:"prior_ms"`
+	UDP       bool   `json:"udp"`
+	Warm      bool   `json:"warm,omitempty"`
 	// Outbound is the sing-box outbound of the hop; tag and detour are
 	// set by the engine.
 	Outbound json.RawMessage `json:"outbound"`
@@ -79,6 +88,8 @@ func (f *File) Validate() error {
 			return fmt.Errorf("path %q: duplicate id", p.ID)
 		case p.Entry == "":
 			return fmt.Errorf("path %q: empty entry", p.ID)
+		case p.Probe != "" && !validHostPort(p.Probe):
+			return fmt.Errorf("path %q: probe must be host:port", p.ID)
 		case p.PriorMS < 0:
 			return fmt.Errorf("path %q: negative prior", p.ID)
 		case !json.Valid(p.Outbound) || len(p.Outbound) == 0 || p.Outbound[0] != '{':
@@ -140,10 +151,14 @@ func checkTransport(profile string, outbound json.RawMessage) error {
 func (f *File) Candidates() []path.Candidate {
 	out := make([]path.Candidate, len(f.Paths))
 	for i, p := range f.Paths {
+		hops := []path.Hop{{Node: p.Entry, Transport: p.Transport}}
+		if p.Exit != "" && p.Exit != p.Entry {
+			hops = append(hops, path.Hop{Node: p.Exit})
+		}
 		out[i] = path.Candidate{
 			Spec: path.PathSpec{
 				ID:       p.ID,
-				Hops:     []path.Hop{{Node: p.Entry, Transport: p.Transport}},
+				Hops:     hops,
 				CarryUDP: p.UDP,
 				Warm:     p.Warm,
 				Domain:   DomainOf(p.Outbound),
@@ -190,7 +205,24 @@ func DomainOf(outbound json.RawMessage) path.Domain {
 	return d
 }
 
-// Resolve is an engine.HopResolver over the file.
+// ProbeTargetOf returns the probe target of path id: its own Probe, or
+// File.Probe.Target. It is an engine.Config.ProbeTargetFor.
+func (f *File) ProbeTargetOf(id path.PathID) string {
+	for _, p := range f.Paths {
+		if p.ID == id && p.Probe != "" {
+			return p.Probe
+		}
+	}
+	return f.Probe.Target
+}
+
+func validHostPort(s string) bool {
+	h, port, err := net.SplitHostPort(s)
+	return err == nil && h != "" && port != "" && port != "0"
+}
+
+// Resolve is an engine.HopResolver over the file. A chain has one outbound
+// too: the exit hop is taken by the entry, not by this device.
 func (f *File) Resolve(spec path.PathSpec) ([]json.RawMessage, error) {
 	for _, p := range f.Paths {
 		if p.ID == spec.ID {

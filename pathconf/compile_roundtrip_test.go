@@ -233,8 +233,14 @@ func TestCompileToPathconfRoundTrip(t *testing.T) {
 	var gotIDs []string
 	byID := map[string]Entry{}
 	for _, p := range cfg.Paths {
-		gotIDs = append(gotIDs, string(p.ID))
-		byID[string(p.ID)] = p
+		// The fixture view issues the chain E→X (path-ex): every entry of E
+		// is a two-hop path to X.
+		id, ok := strings.CutSuffix(string(p.ID), "@path-ex")
+		if !ok || p.Exit == "" || p.Exit == p.Entry {
+			t.Fatalf("path %q is not the issued chain: %+v", p.ID, p)
+		}
+		gotIDs = append(gotIDs, id)
+		byID[id] = p
 	}
 	wantIDs := []string{"e-hy2", "e-vision", "e-xhttp-packet", "e-xhttp-stream"}
 	if !slices.Equal(gotIDs, wantIDs) {

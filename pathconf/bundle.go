@@ -1,6 +1,7 @@
 package pathconf
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -21,8 +22,16 @@ import (
 // pathconf.File at nowHLC, filtering expired soft state via bundle.Effective
 // and bundle.EffectiveCreds (spec/bundle/README.md §7).
 //
-// Gap note: pathconf.File currently represents single-hop entry paths (v0),
-// and AWG entries are skipped because client/engine only builds sing-box
+// Two-hop chains: an issued CandidatePath whose Exit differs from its Entry
+// (Hops = [Exit], spec/bundle §4.2) means the entry node sends all egress of
+// its endpoints on to the exit over the node overlay (compile.ChainPaths,
+// issue #7). Every endpoint of such an entry becomes a two-hop path
+// (Exit set, id "<endpoint ref>@<path id>") whose end-to-end probe targets
+// the exit's overlay probe sink; the entry is then not offered as a
+// single-hop path, because its egress is the exit. Paths with transit hops
+// or opaque tokens are not supported yet and are ignored.
+//
+// Gap note: AWG entries are skipped because client/engine only builds sing-box
 // outbounds (WireGuard/AWG requires endpoint support and with_wireguard/with_awg
 // build tags). Leaf-cert SHA-256 pinning (pin) without spki is also rejected
 // because sing-box outbounds only pin SPKI via certificate_public_key_sha256.
@@ -42,7 +51,13 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 	}
 
 	priorByEntry := make(map[string]int, len(eff.Paths))
+	chainByEntry := map[string]bundle.CandidatePath{}
 	for _, p := range eff.Paths {
+		if isChain(p) {
+			if _, ok := chainByEntry[string(p.Entry)]; !ok { // eff.Paths is sorted by id
+				chainByEntry[string(p.Entry)] = p
+			}
+		}
 		if p.Estimate == nil {
 			continue
 		}
@@ -79,7 +94,7 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 		if p, ok := priorByEntry[string(ep.Node)]; ok {
 			prior = p
 		}
-		f.Paths = append(f.Paths, Entry{
+		e := Entry{
 			ID:        path.PathID(formatRef(ep.Ref)),
 			Entry:     formatRef(ep.Node),
 			Transport: profile,
@@ -87,7 +102,17 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 			UDP:       udp,
 			Warm:      eff.Tactics.WarmStandby,
 			Outbound:  rawOb,
-		})
+			Probe:     probeOverride(eff, ep.Node),
+		}
+		if c, ok := chainByEntry[string(ep.Node)]; ok {
+			e.ID = path.PathID(formatRef(ep.Ref) + "@" + formatRef(c.ID))
+			e.Exit = formatRef(c.Exit)
+			e.Probe = probeOverride(eff, c.Exit)
+			if c.Estimate != nil {
+				e.PriorMS = int(c.Estimate.RTTp50)
+			}
+		}
+		f.Paths = append(f.Paths, e)
 	}
 	if len(f.Paths) == 0 {
 		if firstErr != nil {
@@ -99,6 +124,35 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 		return nil, fmt.Errorf("pathconf: compiled bundle view: %w", err)
 	}
 	return f, nil
+}
+
+// isChain reports whether p is a two-hop entry→exit chain the client can
+// use: no opaque token, and no transit hop.
+func isChain(p bundle.CandidatePath) bool {
+	if bytes.Equal(p.Entry, p.Exit) || len(p.Token) > 0 {
+		return false
+	}
+	return len(p.Hops) == 0 || len(p.Hops) == 1 && bytes.Equal(p.Hops[0], p.Exit)
+}
+
+// probeOverride returns the per-path probe target of a path that exits at
+// node exit: the exit's overlay address and the probe-sink port, when the
+// view's probe sink has no fixed address and exit is an exit node. Else ""
+// (File.Probe.Target applies).
+func probeOverride(v *bundle.ClientView, exit []byte) string {
+	ps := v.ProbeSink
+	if ps == nil || len(ps.Address) > 0 {
+		return ""
+	}
+	for _, n := range v.Nodes {
+		if !bytes.Equal(n.Ref, exit) || n.Caps&4 == 0 {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(n.Overlay); ok {
+			return net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(int(ps.Port)))
+		}
+	}
+	return ""
 }
 
 func probeFromView(v *bundle.ClientView) Probe {
