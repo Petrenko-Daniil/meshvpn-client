@@ -73,6 +73,20 @@ type Config struct {
 	EventBuffer int
 	// LogLevel is the sing-box log level. Default "warn".
 	LogLevel string
+	// Control, if set, adds the control proxy: a loopback HTTP CONNECT /
+	// SOCKS5 inbound with credentials whose connections are always routed
+	// to the mesh outbound, before any other route rule (TUN DNS hijack,
+	// geo-split). The client reaches its authorities through it when they
+	// are not reachable directly (issue #19); see Engine.ControlAddr.
+	Control *ControlConfig
+}
+
+// ControlConfig is the control proxy inbound.
+type ControlConfig struct {
+	// Listen is a loopback host:port; port 0 picks a free port.
+	Listen   string
+	Username string
+	Password string
 }
 
 // TUNConfig is the TUN inbound. The engine creates the device and assigns
@@ -146,10 +160,11 @@ func (c *Config) setDefaults() {
 
 // Engine is one embedded engine instance. It implements path.Dataplane.
 type Engine struct {
-	cfg   Config
-	box   *boxInstance
-	mesh  *meshOutbound
-	proxy string
+	cfg     Config
+	box     *boxInstance
+	mesh    *meshOutbound
+	proxy   string
+	control string
 
 	ids    atomic.Uint64 // conn, socket and probe ids share one counter
 	evMu   sync.RWMutex
@@ -182,7 +197,24 @@ func New(cfg Config) (*Engine, error) {
 			return nil, err
 		}
 	}
-	e := &Engine{cfg: cfg, proxy: listen, events: make(chan path.Event, cfg.EventBuffer)}
+	control := ""
+	if c := cfg.Control; c != nil {
+		if c.Username == "" || c.Password == "" {
+			return nil, errors.New("engine: control proxy needs credentials")
+		}
+		var err error
+		if control, err = resolveListen(c.Listen); err != nil {
+			return nil, err
+		}
+		host, _, _ := net.SplitHostPort(control)
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("engine: control proxy %q must listen on a loopback address", c.Listen)
+		}
+		cc := *c
+		cc.Listen = control
+		cfg.Control = &cc
+	}
+	e := &Engine{cfg: cfg, proxy: listen, control: control, events: make(chan path.Event, cfg.EventBuffer)}
 	b, m, err := newBox(e, listen)
 	if err != nil {
 		return nil, err
@@ -237,6 +269,9 @@ func resolveListen(addr string) (string, error) {
 // ProxyAddr is the address of the local mixed (SOCKS5/HTTP) inbound, or ""
 // if there is none.
 func (e *Engine) ProxyAddr() string { return e.proxy }
+
+// ControlAddr is the address of the control proxy, or "" if there is none.
+func (e *Engine) ControlAddr() string { return e.control }
 
 // Start starts the box and the sampling loop.
 func (e *Engine) Start() error {

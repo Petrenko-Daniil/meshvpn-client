@@ -87,7 +87,41 @@ func boxConfig(c *Config, listen string) (map[string]any, error) {
 	if t := c.TUN; t != nil {
 		addTUN(cfg, route, t)
 	}
+	if ctl := c.Control; ctl != nil {
+		if err := addControl(cfg, route, ctl); err != nil {
+			return nil, err
+		}
+	}
 	return cfg, nil
+}
+
+// controlTag is the tag of the control proxy inbound.
+const controlTag = "control"
+
+// addControl adds the control proxy inbound and, as the very first route
+// rule, sends everything entering it to the mesh outbound: no sniffing,
+// no DNS hijack and no geo-split rule can move it to a direct outbound,
+// so authority traffic sent into the tunnel never leaves outside it.
+// Destinations are passed to the exit as given (domains are resolved
+// there, not by a local resolver).
+func addControl(cfg, route map[string]any, ctl *ControlConfig) error {
+	host, portStr, err := net.SplitHostPort(ctl.Listen)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return fmt.Errorf("engine: control port: %w", err)
+	}
+	cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
+		"type": "mixed", "tag": controlTag, "listen": host, "listen_port": port,
+		"users": []any{map[string]any{"username": ctl.Username, "password": ctl.Password}},
+	})
+	rules, _ := route["rules"].([]any)
+	route["rules"] = append([]any{map[string]any{
+		"inbound": []string{controlTag}, "action": "route", "outbound": meshTag,
+	}}, rules...)
+	return nil
 }
 
 // addTUN adds the TUN inbound (system stack, no auto_route: the caller owns
