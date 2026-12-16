@@ -60,6 +60,16 @@ func (t *authorityTunnel) withdraw(log *slog.Logger) {
 	}
 }
 
+// channel is the in-process tunnel channel of the background updater
+// (nil when the engine has no control proxy).
+func (t *authorityTunnel) channel() *enroll.Channel {
+	if t == nil || t.info.Proxy == "" {
+		return nil
+	}
+	ch := t.info.Channel()
+	return &ch
+}
+
 // tunnelFallback returns the fallback channels of `bundle update`: the
 // tunnel of a running engine, if one is advertised in stateDir.
 func tunnelFallback(stateDir string, log *slog.Logger) []enroll.Channel {

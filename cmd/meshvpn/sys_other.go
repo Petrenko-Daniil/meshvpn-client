@@ -97,6 +97,11 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		lockAttrs: lockAttrs,
 		dnsMode:   func() string { return s.DNSMode.String() },
 		geo:       geo,
+		allowEndpoints: func(ctx context.Context, eps []pathconf.Endpoint) error {
+			ctx, cancel := context.WithTimeout(ctx, sysTimeout)
+			defer cancel()
+			return killswitch.KillSwitch{Runner: s.Runner}.Update(ctx, scfg.KillSwitch().Table, killswitchEndpoints(eps))
+		},
 	}, nil
 }
 

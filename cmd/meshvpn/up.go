@@ -45,6 +45,10 @@ type upSystem struct {
 	// geo is the running geo-split, nil when disabled (always on Windows
 	// for now).
 	geo *geoSplit
+	// allowEndpoints replaces the entry endpoints the kill switch lets
+	// out while it is installed (a bundle update); nil where the kill
+	// switch is fixed at Lock (Windows for now).
+	allowEndpoints func(ctx context.Context, eps []pathconf.Endpoint) error
 }
 
 // cmdUp is the system-wide mode (docs/CLIENT.md §12): kill switch → TUN →
@@ -82,11 +86,14 @@ func cmdUp(args []string, stderr io.Writer) error {
 		return err
 	}
 	log := newLogger(stderr, *kf.logLevel)
+	stateDirPath := resolveStateDir(*stateDir)
+	fromBundle := !pathsExplicit && (*bundleFile != "" || enroll.NewStore(stateDirPath).HasActiveBundle())
+	startSeq := activeSeq(stateDirPath)
 	cfg, err := loadUpConfig(upConfigOptions{
 		BundleFile:    *bundleFile,
 		PathsFile:     *pathsFile,
 		PathsExplicit: pathsExplicit,
-		StateDir:      resolveStateDir(*stateDir),
+		StateDir:      stateDirPath,
 		NetworkID:     *networkID,
 		DeviceID:      *deviceID,
 	}, log)
@@ -137,13 +144,14 @@ func cmdUp(args []string, stderr io.Writer) error {
 		}
 	}
 	a := kf.agent(log, cfg, telCfg)
-	at := newAuthorityTunnel(resolveStateDir(*stateDir), log)
+	at := newAuthorityTunnel(stateDirPath, log)
+	live := newLiveConfig(cfg)
 	eng, err := engine.New(engine.Config{
 		Control:        at.engineConfig(),
 		Decider:        a.Decider(),
-		Resolver:       cfg.MarkedResolver(s.mark),
+		Resolver:       live.resolver(s.mark),
 		ProbeTarget:    cfg.Probe.Target,
-		ProbeTargetFor: cfg.ProbeTargetOf,
+		ProbeTargetFor: live.probeTargetFor,
 		ProbeLightPath: cfg.Probe.LightPath,
 		ProbeDeepPath:  cfg.Probe.DeepPath,
 		DialTimeout:    kf.config().DialTimeout,
@@ -179,6 +187,16 @@ func cmdUp(args []string, stderr io.Writer) error {
 		return failClosed(err)
 	}
 	at.publish(eng, log)
+	applier := &bundleApplier{live: live, agent: a, log: log}
+	if s.allowEndpoints != nil {
+		applier.allow = s.allowEndpoints
+	} else {
+		applier.fixed = eps
+	}
+	stopUpdates := startBundleUpdater(bundleUpdaterSetup{
+		stateDir: stateDirPath, enabled: fromBundle, seq: startSeq,
+		tunnel: at, applier: applier, log: log,
+	})
 	log.Info("up", "tun", s.tun, "address", s.tunAddr.String(), "dns", s.dnsMode(), "paths", len(cfg.Paths))
 	notify(log, "READY=1\nSTATUS=up")
 
@@ -194,6 +212,7 @@ func cmdUp(args []string, stderr io.Writer) error {
 
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
+	stopUpdates()
 	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
 	dumpSnapshot(log, a, *kf.explainLog)

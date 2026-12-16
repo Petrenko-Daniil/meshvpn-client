@@ -36,6 +36,7 @@ import (
 
 	"meshvpn.local/client/agent"
 	"meshvpn.local/client/engine"
+	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
 	"meshvpn.local/client/telemetry"
 	"meshvpn.local/core/path"
@@ -245,6 +246,9 @@ func cmdRun(args []string, stderr io.Writer) error {
 		return errors.New("no positional arguments")
 	}
 	log := newLogger(stderr, *kf.logLevel)
+	stateDir := resolveStateDir(*cf.stateDir)
+	fromBundle := *cf.paths == "" && (*cf.bundle != "" || enroll.NewStore(stateDir).HasActiveBundle())
+	startSeq := activeSeq(stateDir)
 	cfg, err := cf.load(log)
 	if err != nil {
 		return err
@@ -255,14 +259,15 @@ func cmdRun(args []string, stderr io.Writer) error {
 		telCfg = &agent.TelemetryConfig{Recorder: rec, Mode: "proxy"}
 	}
 	a := kf.agent(log, cfg, telCfg)
-	at := newAuthorityTunnel(resolveStateDir(*cf.stateDir), log)
+	at := newAuthorityTunnel(stateDir, log)
+	live := newLiveConfig(cfg)
 	eng, err := engine.New(engine.Config{
 		Control:        at.engineConfig(),
 		Listen:         *listen,
 		Decider:        a.Decider(),
-		Resolver:       cfg.Resolve,
+		Resolver:       live.resolver(0),
 		ProbeTarget:    cfg.Probe.Target,
-		ProbeTargetFor: cfg.ProbeTargetOf,
+		ProbeTargetFor: live.probeTargetFor,
 		ProbeLightPath: cfg.Probe.LightPath,
 		ProbeDeepPath:  cfg.Probe.DeepPath,
 		DialTimeout:    kf.config().DialTimeout,
@@ -281,9 +286,14 @@ func cmdRun(args []string, stderr io.Writer) error {
 		return err
 	}
 	at.publish(eng, log)
+	stopUpdates := startBundleUpdater(bundleUpdaterSetup{
+		stateDir: stateDir, enabled: fromBundle, seq: startSeq, tunnel: at,
+		applier: &bundleApplier{live: live, agent: a, log: log}, log: log,
+	})
 	log.Info("started", "listen", eng.ProxyAddr(), "paths", len(cfg.Paths))
 	sig := waitForSignal(log, a, *kf.explainLog, nil)
 	log.Info("stopping", "signal", signalDetail(sig))
+	stopUpdates()
 	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
 	dumpSnapshot(log, a, *kf.explainLog)
