@@ -205,6 +205,7 @@ type Agent struct {
 	ready           bool // the paths exist on the dataplane: Route may pick them
 	lastTickDropped atomic.Uint64
 
+	setMu  sync.Mutex // serializes SetPaths
 	dp     path.Dataplane
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
