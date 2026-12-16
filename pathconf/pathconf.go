@@ -41,8 +41,8 @@ type Entry struct {
 	PriorMS   int         `json:"prior_ms"`
 	UDP       bool        `json:"udp"`
 	Warm      bool        `json:"warm,omitempty"`
-	// Outbound is the sing-box outbound of the hop; tag and detour are
-	// set by the engine.
+	// Outbound is the sing-box outbound of the hop (or, for TrAWG, a
+	// userspace WireGuard endpoint); tag and detour are set by the engine.
 	Outbound json.RawMessage `json:"outbound"`
 }
 
@@ -95,6 +95,7 @@ func (f *File) Validate() error {
 // hopShape is the part of a sing-box outbound that decides its transport.
 type hopShape struct {
 	Type      string `json:"type"`
+	System    bool   `json:"system"`
 	Flow      string `json:"flow"`
 	Transport *struct {
 		Type string `json:"type"`
@@ -131,6 +132,10 @@ func checkTransport(profile string, outbound json.RawMessage) error {
 		if h.Type != "hysteria2" {
 			return fmt.Errorf("transport %s needs a hysteria2 outbound", profile)
 		}
+	case TrAWG:
+		if h.Type != "wireguard" || h.System {
+			return fmt.Errorf("transport %s needs a userspace wireguard endpoint (system=false)", profile)
+		}
 	}
 	return nil
 }
@@ -158,12 +163,16 @@ func (f *File) Candidates() []path.Candidate {
 // its sing-box outbound: the server address, the outer L4 protocol, the
 // transport family (the V2Ray transport if any, else "reality" for a
 // Reality handshake, else the outbound type) and the TLS server name.
-// Fields it cannot find stay empty (unknown, never shared).
+// Fields it cannot find stay empty (unknown, never shared). A WireGuard
+// endpoint's server is the address of its first peer.
 func DomainOf(outbound json.RawMessage) path.Domain {
 	var ob struct {
 		Type   string `json:"type"`
 		Server string `json:"server"`
-		TLS    struct {
+		Peers  []struct {
+			Address string `json:"address"`
+		} `json:"peers"`
+		TLS struct {
 			ServerName string `json:"server_name"`
 			Reality    struct {
 				Enabled bool `json:"enabled"`
@@ -175,6 +184,9 @@ func DomainOf(outbound json.RawMessage) path.Domain {
 	}
 	if json.Unmarshal(outbound, &ob) != nil {
 		return path.Domain{}
+	}
+	if ob.Server == "" && len(ob.Peers) > 0 {
+		ob.Server = ob.Peers[0].Address
 	}
 	d := path.Domain{Endpoint: ob.Server, L4: path.NetTCP, Family: ob.Type, SNI: ob.TLS.ServerName}
 	switch ob.Type {

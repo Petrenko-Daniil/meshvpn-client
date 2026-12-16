@@ -365,7 +365,7 @@ func TestFromBundleRejectsInvalidParamsAndDropsLegacyAliases(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:  "awg skipped with clear reason",
+			name:  "awg without tunnel address",
 			proto: "awg",
 			params: map[string]bundle.Scalar{
 				"pbk": bundle.Bytes(bytes.Repeat([]byte{0x66}, 32)),
