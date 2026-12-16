@@ -130,7 +130,7 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 			ge := e
 			ge.ID = path.PathID(formatRef(ep.Ref) + "@" + formatRef(g.path.ID))
 			ge.Exit = formatRef(g.path.Exit)
-			ge.Probe = probeOverride(eff, g.path.Exit)
+			ge.Probe = gatewayProbe(eff, g.path.Exit)
 			ge.Inner = g.inner
 			ge.PriorMS = 100 + 50*i
 			if g.path.Estimate != nil {
@@ -222,6 +222,24 @@ func probeOverride(v *bundle.ClientView, exit []byte, l3 bool) string {
 		}
 		if addr, ok := netip.AddrFromSlice(n.Overlay); ok {
 			return net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(int(ps.Port)))
+		}
+	}
+	return ""
+}
+
+// gatewayProbe returns the probe target of a gateway logical exit: its
+// synthetic address and the probe-sink port (spec/bundle §4.2.3), whatever
+// ProbeSink.Address says, since the probe leaves through the provider.
+func gatewayProbe(v *bundle.ClientView, exit []byte) string {
+	if v.ProbeSink == nil {
+		return ""
+	}
+	for _, n := range v.Nodes {
+		if !bytes.Equal(n.Ref, exit) {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(n.Overlay); ok {
+			return net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(int(v.ProbeSink.Port)))
 		}
 	}
 	return ""
