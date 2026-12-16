@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/netip"
 	"slices"
-	"strings"
 	"testing"
 
 	"meshvpn.local/core/bundle"
@@ -228,8 +227,8 @@ func TestCompileToPathconfRoundTrip(t *testing.T) {
 		t.Fatalf("FromBundle: %v", err)
 	}
 
-	// AWG is skipped because client/engine only builds outbounds; all 4 sing-box
-	// transports must survive round-trip.
+	// All 4 sing-box outbound transports must survive round-trip; the AWG
+	// entry becomes an endpoint hop only in a client built with the AWG tags.
 	var gotIDs []string
 	byID := map[string]Entry{}
 	for _, p := range cfg.Paths {
@@ -237,6 +236,9 @@ func TestCompileToPathconfRoundTrip(t *testing.T) {
 		byID[string(p.ID)] = p
 	}
 	wantIDs := []string{"e-hy2", "e-vision", "e-xhttp-packet", "e-xhttp-stream"}
+	if awgSupported {
+		wantIDs = append([]string{"e-awg"}, wantIDs...)
+	}
 	if !slices.Equal(gotIDs, wantIDs) {
 		t.Fatalf("paths = %v, want %v", gotIDs, wantIDs)
 	}
@@ -309,33 +311,11 @@ func TestCompileToPathconfRoundTrip(t *testing.T) {
 
 	// Endpoints, Candidates, MarkedResolver all succeed.
 	eps, err := cfg.Endpoints()
-	if err != nil || len(eps) != 4 {
-		t.Fatalf("Endpoints() = %v, %v (want 4 endpoints)", eps, err)
+	if err != nil || len(eps) != len(wantIDs) {
+		t.Fatalf("Endpoints() = %v, %v (want %d endpoints)", eps, err, len(wantIDs))
 	}
-	if cands := cfg.Candidates(); len(cands) != 4 {
-		t.Fatalf("Candidates() = %d, want 4", len(cands))
-	}
-}
-
-func TestCompileToPathconfAWGOnlySkippedWithReason(t *testing.T) {
-	st, sec, devID, viewIn, nowSec := buildCompileFixture(t, false, nil)
-	view, devCreds, err := compile.DeviceBundle(st, sec, devID, viewIn, nowSec)
-	if err != nil {
-		t.Fatalf("compile.DeviceBundle: %v", err)
-	}
-	if len(view.Entries) != 1 || view.Entries[0].Transport.Protocol != compile.ProtoAWG {
-		t.Fatalf("unexpected view entries: %+v", view.Entries)
-	}
-	if len(devCreds.Creds) != 1 || len(devCreds.Creds[0].Secret) != 32 || len(devCreds.Creds[0].Addr4) != 4 || len(devCreds.Creds[0].Addr6) != 16 {
-		t.Fatalf("unexpected awg cred: %+v", devCreds.Creds)
-	}
-
-	_, err = FromBundle(view, devCreds, hlc.New(nowSec*1000, 0).Uint64())
-	if err == nil {
-		t.Fatal("expected error for AWG-only bundle")
-	}
-	if !strings.Contains(err.Error(), "awg is not supported by client/engine") {
-		t.Fatalf("unexpected error: %v", err)
+	if cands := cfg.Candidates(); len(cands) != len(wantIDs) {
+		t.Fatalf("Candidates() = %d, want %d", len(cands), len(wantIDs))
 	}
 }
 
@@ -354,7 +334,11 @@ func TestCompileToPathconfHysteria2WithoutSPKISkipped(t *testing.T) {
 			t.Fatalf("hysteria2 without spki must be skipped, got %+v", p)
 		}
 	}
-	if len(cfg.Paths) != 3 {
-		t.Fatalf("paths = %d, want 3 (vision + 2 xhttp)", len(cfg.Paths))
+	want := 3 // vision + 2 xhttp
+	if awgSupported {
+		want++ // + awg
+	}
+	if len(cfg.Paths) != want {
+		t.Fatalf("paths = %d, want %d", len(cfg.Paths), want)
 	}
 }

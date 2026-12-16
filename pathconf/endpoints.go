@@ -23,7 +23,12 @@ type hopAddr struct {
 	Server      string   `json:"server"`
 	ServerPort  uint16   `json:"server_port"`
 	ServerPorts []string `json:"server_ports"`
-	Transport   *struct {
+	// Peers are the remote peers of a WireGuard endpoint hop.
+	Peers []struct {
+		Address string `json:"address"`
+		Port    uint16 `json:"port"`
+	} `json:"peers"`
+	Transport *struct {
 		Type string `json:"type"`
 	} `json:"transport"`
 }
@@ -53,6 +58,12 @@ func (f *File) Endpoints() ([]Endpoint, error) {
 		var h hopAddr
 		if err := json.Unmarshal(p.Outbound, &h); err != nil {
 			return nil, fmt.Errorf("pathconf: path %q: %w", p.ID, err)
+		}
+		if h.Type == "wireguard" {
+			if len(h.Peers) != 1 {
+				return nil, fmt.Errorf("pathconf: path %q: wireguard hop needs exactly one peer", p.ID)
+			}
+			h.Server, h.ServerPort = h.Peers[0].Address, h.Peers[0].Port
 		}
 		addr, err := netip.ParseAddr(h.Server)
 		if err != nil {
