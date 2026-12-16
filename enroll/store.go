@@ -24,6 +24,11 @@ const (
 	// token, and active bundle anti-rollback metadata (mode 0600).
 	StateFileName = "state.json"
 
+	// LockFileName is the lock file that serializes bundle installs
+	// between processes sharing the state directory (a running `meshvpn
+	// up` / `run` and `meshvpn bundle update`).
+	LockFileName = "state.lock"
+
 	// BundleFileName stores the canonical CBOR bytes of the last verified
 	// active NetworkBundle (mode 0600).
 	BundleFileName = "bundle.cbor"
@@ -228,6 +233,30 @@ func (st *Store) StatePath() string { return filepath.Join(st.dir, StateFileName
 
 // BundlePath returns the path to bundle.cbor.
 func (st *Store) BundlePath() string { return filepath.Join(st.dir, BundleFileName) }
+
+// Lock takes the state directory's exclusive install lock, blocking until
+// it is free, and returns its release. Every writer of the active bundle
+// holds it from reading state.json to writing it back, so two processes
+// cannot both pass anti-rollback against the same old state and leave a
+// bundle and a state.json from different updates. The lock is advisory
+// (flock / LockFileEx) and released by the OS if the process dies.
+func (st *Store) Lock() (func(), error) {
+	if err := os.MkdirAll(st.dir, dirPerm); err != nil {
+		return nil, fmt.Errorf("enroll: create state dir: %w", err)
+	}
+	f, err := os.OpenFile(filepath.Join(st.dir, LockFileName), os.O_RDWR|os.O_CREATE, filePerm) //nolint:gosec // fixed name in the state dir
+	if err != nil {
+		return nil, fmt.Errorf("enroll: open state lock: %w", err)
+	}
+	if err := lockFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("enroll: lock state dir: %w", err)
+	}
+	return func() {
+		_ = unlockFile(f)
+		_ = f.Close()
+	}, nil
+}
 
 // HasState reports whether state.json exists.
 func (st *Store) HasState() bool {

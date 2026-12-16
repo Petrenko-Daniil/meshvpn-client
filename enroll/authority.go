@@ -511,7 +511,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 			if isEnroll {
 				// Re-enrolling same device with updated authorities/pins/token
 				// while already holding the latest bundle.
-				if saveErr := m.Store.SaveState(s); saveErr != nil {
+				if saveErr := m.saveStateLocked(s); saveErr != nil {
 					return nil, nil, saveErr
 				}
 			}
@@ -523,7 +523,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				ChainHead:    local.Chain[len(local.Chain)-1],
 			}, nil, nil
 		case csync.BundleOK:
-			inst, vErr := m.Store.VerifyAndInstall(resp.Bundle, s, key, resp.OpsDigest, 0)
+			inst, vErr := m.installLocked(resp.Bundle, s, key, resp.OpsDigest, isEnroll)
 			if vErr != nil {
 				errs = append(errs, fmt.Errorf("authority %s: bundle rejected: %w", auth.URL, vErr))
 				continue
@@ -532,7 +532,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 			if inst.Result == bundle.ResultDuplicate {
 				status = UpdateNotModified
 				if isEnroll {
-					if saveErr := m.Store.SaveState(s); saveErr != nil {
+					if saveErr := m.saveStateLocked(s); saveErr != nil {
 						return nil, nil, saveErr
 					}
 				}
@@ -554,6 +554,42 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 	return nil, errs, nil
 }
 
+// installLocked verifies and installs raw under the state directory lock
+// (Store.Lock). An update verifies against state.json as it is on disk
+// under the lock, not as it was before the network round trip, so a bundle
+// another process installed meanwhile takes part in anti-rollback. An
+// enrollment that keeps the anti-rollback state (s.Bundle set) refreshes
+// it the same way.
+func (m *Manager) installLocked(raw []byte, s *State, key *DeviceKey, opsDigest []byte, isEnroll bool) (*InstallResult, error) {
+	unlock, err := m.Store.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	cur := s
+	if !isEnroll || s.Bundle != nil {
+		if fresh, err := m.Store.LoadState(); err == nil &&
+			strings.EqualFold(fresh.NetworkID, s.NetworkID) && strings.EqualFold(fresh.DeviceID, s.DeviceID) {
+			if isEnroll {
+				cur = s.Clone()
+				cur.Bundle = fresh.Bundle
+			} else {
+				cur = fresh
+			}
+		}
+	}
+	return m.Store.VerifyAndInstall(raw, cur, key, opsDigest, 0)
+}
+
+func (m *Manager) saveStateLocked(s *State) error {
+	unlock, err := m.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return m.Store.SaveState(s)
+}
+
 // ImportFile reads a NetworkBundle delivered by file, runs full core/bundle
 // verification and anti-rollback against the enrolled state, and atomically
 // installs it when newer (ResultOK) or accepts an identical active bundle
@@ -564,6 +600,11 @@ func (m *Manager) ImportFile(bundlePath string) (*InstallResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := m.Store.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	s, err := m.Store.LoadState()
 	if err != nil {
 		return nil, err
@@ -617,6 +658,11 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := m.Store.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
 }
 
