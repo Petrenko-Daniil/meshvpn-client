@@ -50,6 +50,11 @@ type Config struct {
 	// ProbeTarget is host:port of the HTTP endpoint reached through a path
 	// by Probe (in production: the exit's overlay /generate_204 service).
 	ProbeTarget string
+	// ProbeTargetFor, if set, returns the probe target of one path; an
+	// empty result falls back to ProbeTarget. A two-hop path probes its own
+	// exit's overlay probe sink (end-to-end probe, ADR-0022 §3), so paths
+	// to different exits have different targets.
+	ProbeTargetFor func(path.PathID) string
 	// ProbeLightPath is the light probe request path. Default /generate_204.
 	ProbeLightPath string
 	// ProbeDeepPath is a fmt pattern with one %d for the byte count.
@@ -302,7 +307,7 @@ func (e *Engine) Probe(ctx context.Context, id path.PathID, spec path.ProbeSpec)
 	if !e.mesh.hasPath(id) {
 		return 0, fmt.Errorf("engine: unknown path %q", id)
 	}
-	if e.cfg.ProbeTarget == "" {
+	if e.probeTarget(id) == "" {
 		return 0, errors.New("engine: no probe target configured")
 	}
 	// The kernel chooses the probe id and matches results by it (C10).
@@ -312,6 +317,16 @@ func (e *Engine) Probe(ctx context.Context, id path.PathID, spec path.ProbeSpec)
 	}
 	go e.mesh.probe(context.WithoutCancel(ctx), pid, id, spec)
 	return pid, nil
+}
+
+// probeTarget is the probe target of path id.
+func (e *Engine) probeTarget(id path.PathID) string {
+	if f := e.cfg.ProbeTargetFor; f != nil {
+		if t := f(id); t != "" {
+			return t
+		}
+	}
+	return e.cfg.ProbeTarget
 }
 
 // CloseConn implements path.Dataplane: the application side sees the

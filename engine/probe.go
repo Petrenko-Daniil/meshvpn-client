@@ -128,7 +128,7 @@ func (m *meshOutbound) probe(ctx context.Context, pid path.ProbeID, id path.Path
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	target := m.e.cfg.ProbeTarget
+	target := m.e.probeTarget(id)
 	var (
 		rtt time.Duration
 		n   uint32
