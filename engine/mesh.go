@@ -2,10 +2,13 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,11 +47,12 @@ func registerMesh(registry *outbound.Registry, e *Engine, created func(*meshOutb
 // connection and outer socket.
 type meshOutbound struct {
 	outbound.Adapter
-	ctx      context.Context
-	router   adapter.Router
-	logger   log.ContextLogger
-	registry adapter.OutboundRegistry
-	e        *Engine
+	ctx        context.Context
+	router     adapter.Router
+	logger     log.ContextLogger
+	registry   adapter.OutboundRegistry
+	epRegistry adapter.EndpointRegistry
+	e          *Engine
 
 	decMu sync.Mutex // serialises Decider.Route
 
@@ -63,15 +67,16 @@ type meshOutbound struct {
 
 // meshPath is one path and everything mesh owns for it.
 type meshPath struct {
-	id      path.PathID
-	hops    []adapter.Outbound // hops[0] dials through root
-	root    *socketDialer
-	scope   *adapter.Scope // lifecycle of the hops, closed on removal
-	mu      sync.Mutex
-	sockets map[path.SocketID]*socketConn
-	conns   map[path.ConnID]*trackedConn
-	removed bool // guarded by mu; set when EnsurePaths dropped the path
-	warm    bool // the spec asks for a warm connection to the entry
+	id          path.PathID
+	hops        []adapter.Outbound // hops[0] dials through root
+	root        *socketDialer
+	scope       *adapter.Scope // lifecycle of the hops, closed on removal
+	initialized atomic.Bool    // set once hops ran Initialize (they then close via scope)
+	mu          sync.Mutex
+	sockets     map[path.SocketID]*socketConn
+	conns       map[path.ConnID]*trackedConn
+	removed     bool // guarded by mu; set when EnsurePaths dropped the path
+	warm        bool // the spec asks for a warm connection to the entry
 	// probeConn is the pooled probe connection (probe.go); guarded by mu.
 	probeConn *probeConn
 }
@@ -80,14 +85,15 @@ func (p *meshPath) last() adapter.Outbound { return p.hops[len(p.hops)-1] }
 
 func newMesh(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, e *Engine) (*meshOutbound, error) {
 	m := &meshOutbound{
-		Adapter:  outbound.NewAdapter(meshTag, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
-		ctx:      ctx,
-		router:   router,
-		logger:   logger,
-		registry: service.FromContext[adapter.OutboundRegistry](ctx),
-		e:        e,
-		paths:    map[path.PathID]*meshPath{},
-		conns:    map[path.ConnID]*trackedConn{},
+		Adapter:    outbound.NewAdapter(meshTag, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		ctx:        ctx,
+		router:     router,
+		logger:     logger,
+		registry:   service.FromContext[adapter.OutboundRegistry](ctx),
+		epRegistry: service.FromContext[adapter.EndpointRegistry](ctx),
+		e:          e,
+		paths:      map[path.PathID]*meshPath{},
+		conns:      map[path.ConnID]*trackedConn{},
 	}
 	if m.registry == nil {
 		return nil, E.New("mesh: missing outbound registry in context")
@@ -124,6 +130,45 @@ func (m *hopManager) put(o adapter.Outbound) {
 	m.mu.Unlock()
 }
 
+// parseHop decodes one hop. Types known to the endpoint registry (WireGuard /
+// AmneziaWG) become endpoint hops: an endpoint is also an adapter.Outbound,
+// so the rest of the path machinery treats it like any outbound hop. Only
+// userspace endpoints (gVisor netstack) are allowed: a hop must never touch
+// host networking.
+func (m *meshOutbound) parseHop(raw json.RawMessage) (typ string, opts any, isEndpoint bool, err error) {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err = json.Unmarshal(raw, &head); err != nil {
+		return "", nil, false, err
+	}
+	if m.epRegistry != nil && head.Type != "" {
+		if _, ok := m.epRegistry.CreateOptions(head.Type); ok {
+			ep, err := parseEndpoint(m.ctx, raw)
+			if err != nil {
+				return "", nil, false, err
+			}
+			if wg, ok := ep.Options.(*option.WireGuardEndpointOptions); ok && wg.System {
+				return "", nil, false, errors.New("wireguard hop requires userspace (system=false)")
+			}
+			return ep.Type, ep.Options, true, nil
+		}
+	}
+	ob, err := parseOutbound(m.ctx, raw)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return ob.Type, ob.Options, false, nil
+}
+
+func closeHops(hops []adapter.Outbound) {
+	for _, h := range hops {
+		if c, ok := h.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+}
+
 // buildPath resolves and constructs the hops of one path.
 func (m *meshOutbound) buildPath(spec path.PathSpec) (*meshPath, error) {
 	raws, err := m.e.cfg.Resolver(spec)
@@ -146,21 +191,27 @@ func (m *meshOutbound) buildPath(spec path.PathSpec) (*meshPath, error) {
 	hopCtx := service.ContextWith[adapter.OutboundManager](m.ctx, hm)
 	prevTag := ""
 	for i, raw := range raws {
-		hop, err := parseOutbound(m.ctx, raw)
+		hopType, hopOpts, isEndpoint, err := m.parseHop(raw)
 		if err != nil {
+			closeHops(p.hops)
 			return nil, fmt.Errorf("mesh: path %q hop %d: %w", spec.ID, i, err)
 		}
-		wrapper, ok := hop.Options.(option.DialerOptionsWrapper)
+		wrapper, ok := hopOpts.(option.DialerOptionsWrapper)
 		if !ok {
-			return nil, fmt.Errorf("mesh: path %q hop %d: type %s has no dialer options", spec.ID, i, hop.Type)
+			closeHops(p.hops)
+			return nil, fmt.Errorf("mesh: path %q hop %d: type %s has no dialer options", spec.ID, i, hopType)
 		}
 		dopts := wrapper.TakeDialerOptions()
 		if i == 0 {
 			// The root socket keeps the first hop's own dial options
 			// (bind interface, routing mark...), which stock sing-box
 			// would ignore under a detour.
+			if isEndpoint && hopType == "wireguard" && dopts.UDPFragment == nil {
+				dopts.UDPFragmentDefault = true
+			}
 			base, err := dialer.New(m.ctx, dopts, true)
 			if err != nil {
+				closeHops(p.hops)
 				return nil, fmt.Errorf("mesh: root dialer of path %q: %w", spec.ID, err)
 			}
 			p.root = &socketDialer{tag: fmt.Sprintf("%s/%s/socket", m.Tag(), spec.ID), path: p, base: base, e: m.e}
@@ -169,9 +220,15 @@ func (m *meshOutbound) buildPath(spec path.PathSpec) (*meshPath, error) {
 		}
 		dopts.Detour = prevTag
 		wrapper.ReplaceDialerOptions(dopts)
-		tag := fmt.Sprintf("%s/%s/%d-%s", m.Tag(), spec.ID, i, hop.Type)
-		child, err := m.registry.CreateOutbound(hopCtx, m.router, m.logger, tag, hop.Type, hop.Options)
+		tag := fmt.Sprintf("%s/%s/%d-%s", m.Tag(), spec.ID, i, hopType)
+		var child adapter.Outbound
+		if isEndpoint {
+			child, err = m.epRegistry.Create(hopCtx, m.router, m.logger, tag, hopType, hopOpts)
+		} else {
+			child, err = m.registry.CreateOutbound(hopCtx, m.router, m.logger, tag, hopType, hopOpts)
+		}
 		if err != nil {
+			closeHops(p.hops)
 			return nil, fmt.Errorf("mesh: create hop %s: %w", tag, err)
 		}
 		hm.put(child)
@@ -185,6 +242,9 @@ func (m *meshOutbound) buildPath(spec path.PathSpec) (*meshPath, error) {
 // startPathStages runs lifecycle stages on a path's hops.
 func startPathStages(p *meshPath, stages ...adapter.StartStage) error {
 	for _, stage := range stages {
+		if stage == adapter.StartStateInitialize {
+			p.initialized.Store(true)
+		}
 		for _, h := range p.hops {
 			lc, ok := h.(adapter.Lifecycle)
 			if !ok {
@@ -196,6 +256,18 @@ func startPathStages(p *meshPath, stages ...adapter.StartStage) error {
 		}
 	}
 	return nil
+}
+
+// closePathScope closes a path's hops. Hops register their Close on the
+// scope at Initialize; hops built but never initialized (for example an
+// endpoint hop whose path was dropped before the box started) are closed
+// directly so their device and netstack are released.
+func closePathScope(p *meshPath) error {
+	err := p.scope.Close()
+	if !p.initialized.Load() {
+		closeHops(p.hops)
+	}
+	return err
 }
 
 // ensurePaths replaces the path set. Kept IDs keep their hops and
@@ -212,7 +284,7 @@ func (m *meshOutbound) ensurePaths(specs []path.PathSpec) error {
 	var fresh []*meshPath
 	fail := func(err error) error {
 		for _, p := range fresh {
-			_ = p.scope.Close()
+			_ = closePathScope(p)
 		}
 		return err
 	}
@@ -256,7 +328,7 @@ func (m *meshOutbound) ensurePaths(specs []path.PathSpec) error {
 		p.removed = true
 		p.mu.Unlock()
 		m.closePathConns(p, path.ReasonPathsChanged)
-		_ = p.scope.Close()
+		_ = closePathScope(p)
 	}
 	return nil
 }
@@ -305,7 +377,7 @@ func (m *meshOutbound) closeAll() error {
 	var errs []error
 	for _, p := range m.allPaths() {
 		m.closePathConns(p, "shutdown")
-		errs = append(errs, p.scope.Close())
+		errs = append(errs, closePathScope(p))
 	}
 	return errors.Join(errs...)
 }

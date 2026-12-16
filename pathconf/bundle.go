@@ -31,9 +31,9 @@ import (
 // single-hop path, because its egress is the exit. Paths with transit hops
 // or opaque tokens are not supported yet and are ignored.
 //
-// Gap note: AWG entries are skipped because client/engine only builds sing-box
-// outbounds (WireGuard/AWG requires endpoint support and with_wireguard/with_awg
-// build tags). Leaf-cert SHA-256 pinning (pin) without spki is also rejected
+// Gap note: AWG entries become userspace WireGuard endpoint hops (awg.go) and
+// need a client built with with_wireguard,with_awg,with_gvisor. Leaf-cert
+// SHA-256 pinning (pin) without spki is also rejected
 // because sing-box outbounds only pin SPKI via certificate_public_key_sha256.
 func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint64) (*File, error) {
 	if view == nil {
@@ -207,7 +207,7 @@ func entryOutbound(ep bundle.EntryPoint, nc bundle.NodeCred) (map[string]any, st
 	case "trojan":
 		return trojanOutbound(ipStr, ep.Port, nc.Secret, params)
 	case "awg":
-		return nil, "", false, errors.New("awg is not supported by client/engine (requires sing-box endpoint support and with_wireguard,with_awg build tags)")
+		return awgEndpoint(ipStr, ep.Port, nc, params)
 	default:
 		return nil, "", false, fmt.Errorf("unsupported entry protocol %q", ep.Transport.Protocol)
 	}
