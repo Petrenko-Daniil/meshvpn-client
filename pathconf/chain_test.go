@@ -93,3 +93,21 @@ func TestValidateRejectsBadProbe(t *testing.T) {
 		t.Fatal("bad probe accepted")
 	}
 }
+
+// TestProbeOverrideL3Loopback: a loopback ProbeSink.Address is unreachable
+// through an L3 tunnel, so awg paths dial the exit's overlay address
+// (spec/bundle §4.2.1, issue #22); proxy paths keep the fixed address.
+func TestProbeOverrideL3Loopback(t *testing.T) {
+	view, _ := chainView()
+	view.ProbeSink.Address = []byte{127, 0, 0, 1}
+	if got := probeOverride(view, []byte("x1"), false); got != "" {
+		t.Fatalf("proxy path override = %q, want none", got)
+	}
+	if got := probeOverride(view, []byte("x1"), true); got != "100.64.0.2:8080" {
+		t.Fatalf("awg path override = %q, want the exit overlay", got)
+	}
+	view.ProbeSink.Address = []byte{100, 64, 0, 9} // a fixed non-loopback address stays
+	if got := probeOverride(view, []byte("x1"), true); got != "" {
+		t.Fatalf("awg path override with a fixed address = %q, want none", got)
+	}
+}

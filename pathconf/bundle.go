@@ -107,12 +107,12 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 			UDP:       udp,
 			Warm:      eff.Tactics.WarmStandby,
 			Outbound:  rawOb,
-			Probe:     probeOverride(eff, ep.Node),
+			Probe:     probeOverride(eff, ep.Node, profile == TrAWG),
 		}
 		if c, ok := chainByEntry[string(ep.Node)]; ok {
 			e.ID = path.PathID(formatRef(ep.Ref) + "@" + formatRef(c.ID))
 			e.Exit = formatRef(c.Exit)
-			e.Probe = probeOverride(eff, c.Exit)
+			e.Probe = probeOverride(eff, c.Exit, profile == TrAWG)
 			if c.Estimate != nil {
 				e.PriorMS = int(c.Estimate.RTTp50)
 			}
@@ -143,11 +143,19 @@ func isChain(p bundle.CandidatePath) bool {
 // probeOverride returns the per-path probe target of a path that exits at
 // node exit: the exit's overlay address and the probe-sink port, when the
 // view's probe sink has no fixed address and exit is an exit node. Else ""
-// (File.Probe.Target applies).
-func probeOverride(v *bundle.ClientView, exit []byte) string {
+// (File.Probe.Target applies). An l3 path (awg) cannot reach a loopback
+// ProbeSink.Address through the tunnel, so it dials the exit's overlay
+// address in that case too (spec/bundle §4.2.1).
+func probeOverride(v *bundle.ClientView, exit []byte, l3 bool) string {
 	ps := v.ProbeSink
-	if ps == nil || len(ps.Address) > 0 {
+	if ps == nil {
 		return ""
+	}
+	if len(ps.Address) > 0 {
+		a, ok := netip.AddrFromSlice(ps.Address)
+		if !l3 || !ok || !a.IsLoopback() {
+			return ""
+		}
 	}
 	for _, n := range v.Nodes {
 		if !bytes.Equal(n.Ref, exit) || n.Caps&4 == 0 {
