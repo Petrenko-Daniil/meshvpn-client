@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -150,6 +151,13 @@ func (c *AuthorityClient) httpClient(a Authority) (*http.Client, error) {
 		Transport: tr,
 		Timeout:   c.timeout(),
 	}, nil
+}
+
+// withDial returns a copy of c that opens its connections with dial.
+func (c *AuthorityClient) withDial(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *AuthorityClient {
+	cp := *c
+	cp.DialContext = dial
+	return &cp
 }
 
 func endpointURL(base, path string) (string, error) {
@@ -297,6 +305,24 @@ type UpdateResult struct {
 	ChainHead    bundle.Hash
 	TokenUpdated bool
 	Verified     *bundle.Verified
+	// Channel names how the authority was reached: ChannelDirect or the
+	// Name of the Manager.Fallback channel that succeeded.
+	Channel string
+}
+
+// ChannelDirect names the Manager's own AuthorityClient dialer (direct
+// access to the authorities, outside the tunnel).
+const ChannelDirect = "direct"
+
+// Channel is a fallback way to reach the authorities (issue #19), e.g.
+// through the running engine's tunnel. Only the raw connection changes:
+// TLS, pinning, timeouts and bundle verification are the same as for
+// direct access, so a channel needs no trust.
+type Channel struct {
+	// Name is logged and reported in UpdateResult.Channel.
+	Name string
+	// Dial opens the TCP connection to an authority's host:port.
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Manager orchestrates enrollment, authority bundle updates with failover,
@@ -304,6 +330,15 @@ type UpdateResult struct {
 type Manager struct {
 	Store  *Store
 	Client *AuthorityClient
+	// Fallback channels are tried, in order, by Update (an enrolled device)
+	// only after every authority failed over the direct channel (Client's
+	// own dialer). Each channel again tries every authority in order.
+	// Enroll never uses them: first enrollment without a directly
+	// reachable authority is out of scope (issue #19).
+	Fallback []Channel
+	// Log, if set, receives one record per channel that is given up and
+	// the channel that succeeded.
+	Log *slog.Logger
 }
 
 // NewManager creates a Manager using stateDir and default ADR-0031 settings.
@@ -353,7 +388,7 @@ func (m *Manager) Enroll(ctx context.Context, inv *Invite, force bool) (*UpdateR
 		}
 	}
 
-	return m.fetchAndInstall(ctx, s, key, true)
+	return m.fetchAndInstall(ctx, s, key, true, nil)
 }
 
 // Update fetches a newer bundle from the stored authorities with failover,
@@ -372,10 +407,16 @@ func (m *Manager) Update(ctx context.Context) (*UpdateResult, error) {
 	if len(s.Authorities) == 0 {
 		return nil, errors.New("enroll: no authorities configured in state")
 	}
-	return m.fetchAndInstall(ctx, s, key, false)
+	return m.fetchAndInstall(ctx, s, key, false, m.Fallback)
 }
 
-func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey, isEnroll bool) (*UpdateResult, error) {
+// fetchAndInstall tries every authority over the direct channel, then, if
+// none produced a bundle, every authority again over each fallback channel
+// in order. Any failure on the direct channel (unreachable, HTTP error,
+// stale or rejected bundle) moves on to the fallbacks: a censor can make
+// an authority look broken as well as unreachable, and bundles fetched
+// through a fallback are verified exactly like direct ones.
+func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey, isEnroll bool, fallback []Channel) (*UpdateResult, error) {
 	netID, err := s.NetworkIDBytes()
 	if err != nil {
 		return nil, err
@@ -413,9 +454,47 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 		}
 	}
 
+	// The direct channel is m.Client itself (its own DialContext).
+	channels := append([]Channel{{Name: ChannelDirect}}, fallback...)
 	var errs []error
+	for i, ch := range channels {
+		if i > 0 && ctx.Err() != nil {
+			errs = append(errs, fmt.Errorf("channel %s: %w", ch.Name, ctx.Err()))
+			break
+		}
+		client := m.Client
+		if i > 0 {
+			client = m.Client.withDial(ch.Dial)
+		}
+		res, chErrs, fatal := m.tryAuthorities(ctx, client, s, req, local, key, isEnroll)
+		if fatal != nil {
+			return nil, fatal
+		}
+		if res != nil {
+			res.Channel = ch.Name
+			if m.Log != nil {
+				m.Log.Info("authority reached", "channel", ch.Name, "authority", res.AuthorityURL, "status", string(res.Status), "seq", res.Seq)
+			}
+			return res, nil
+		}
+		joined := errors.Join(chErrs...)
+		if m.Log != nil && len(channels) > 1 {
+			m.Log.Warn("no authority usable over channel", "channel", ch.Name, "err", joined)
+		}
+		errs = append(errs, fmt.Errorf("channel %s: %w", ch.Name, joined))
+	}
+	if len(channels) == 1 {
+		return nil, fmt.Errorf("enroll: all %d authorities failed: %w", len(s.Authorities), errors.Unwrap(errs[0]))
+	}
+	return nil, fmt.Errorf("enroll: all %d authorities failed over %d channels: %w", len(s.Authorities), len(channels), errors.Join(errs...))
+}
+
+// tryAuthorities is one pass over s.Authorities with client. It returns
+// the result of the first usable authority, or the errors of all of them.
+// A local failure (saving state) is returned as fatal and ends the update.
+func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s *State, req *csync.GetBundleRequest, local *bundle.Local, key *DeviceKey, isEnroll bool) (res *UpdateResult, errs []error, fatal error) {
 	for _, auth := range s.Authorities {
-		resp, err := m.Client.GetBundle(ctx, auth, req, s.BundleToken)
+		resp, err := client.GetBundle(ctx, auth, req, s.BundleToken)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -433,7 +512,7 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 				// Re-enrolling same device with updated authorities/pins/token
 				// while already holding the latest bundle.
 				if saveErr := m.Store.SaveState(s); saveErr != nil {
-					return nil, saveErr
+					return nil, nil, saveErr
 				}
 			}
 			return &UpdateResult{
@@ -442,7 +521,7 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 				Seq:          local.Seq,
 				BundleHash:   local.BundleHash,
 				ChainHead:    local.Chain[len(local.Chain)-1],
-			}, nil
+			}, nil, nil
 		case csync.BundleOK:
 			inst, vErr := m.Store.VerifyAndInstall(resp.Bundle, s, key, resp.OpsDigest, 0)
 			if vErr != nil {
@@ -454,7 +533,7 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 				status = UpdateNotModified
 				if isEnroll {
 					if saveErr := m.Store.SaveState(s); saveErr != nil {
-						return nil, saveErr
+						return nil, nil, saveErr
 					}
 				}
 			}
@@ -466,13 +545,13 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 				ChainHead:    inst.ChainHead,
 				TokenUpdated: inst.TokenUpdated,
 				Verified:     inst.Verified,
-			}, nil
+			}, nil, nil
 		default:
 			errs = append(errs, fmt.Errorf("authority %s: unexpected GetBundle status %d", auth.URL, resp.Status))
 			continue
 		}
 	}
-	return nil, fmt.Errorf("enroll: all %d authorities failed: %w", len(s.Authorities), errors.Join(errs...))
+	return nil, errs, nil
 }
 
 // ImportFile reads a NetworkBundle delivered by file, runs full core/bundle
