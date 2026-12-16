@@ -57,7 +57,12 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 
 	priorByEntry := make(map[string]int, len(eff.Paths))
 	chainByEntry := map[string]bundle.CandidatePath{}
+	gatewayByEntry := map[string][]gatewayExit{}
 	for _, p := range eff.Paths {
+		if g, ok := gatewayPath(eff, p); ok {
+			gatewayByEntry[string(p.Entry)] = append(gatewayByEntry[string(p.Entry)], g)
+			continue // a gateway exit is no node-side chain of its entry
+		}
 		if isChain(p) {
 			if _, ok := chainByEntry[string(p.Entry)]; !ok { // eff.Paths is sorted by id
 				chainByEntry[string(p.Entry)] = p
@@ -118,6 +123,21 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 			}
 		}
 		f.Paths = append(f.Paths, e)
+		// Gateway logical exits behind this entry (spec/bundle §4.2.3): the
+		// same outer hop plus the inner SOCKS5 hop to the seat's exit. They
+		// are ordinary exits for selection (ADR-0032 §10: no penalty).
+		for _, g := range gatewayByEntry[string(ep.Node)] {
+			ge := e
+			ge.ID = path.PathID(formatRef(ep.Ref) + "@" + formatRef(g.path.ID))
+			ge.Exit = formatRef(g.path.Exit)
+			ge.Probe = probeOverride(eff, g.path.Exit)
+			ge.Inner = g.inner
+			ge.PriorMS = 100 + 50*i
+			if g.path.Estimate != nil {
+				ge.PriorMS = int(g.path.Estimate.RTTp50)
+			}
+			f.Paths = append(f.Paths, ge)
+		}
 	}
 	if len(f.Paths) == 0 {
 		if firstErr != nil {
@@ -129,6 +149,45 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 		return nil, fmt.Errorf("pathconf: compiled bundle view: %w", err)
 	}
 	return f, nil
+}
+
+// gatewayExit is a gateway logical exit reachable behind an entry node.
+type gatewayExit struct {
+	path  bundle.CandidatePath
+	inner json.RawMessage // the inner SOCKS5 hop to the exit
+}
+
+// gatewayPath reports whether p leads to a gateway logical exit (spec/bundle
+// §4.2.3): Hops = [Exit], the exit node carries a "socks" inbound and an
+// overlay address. It returns the inner hop's outbound.
+func gatewayPath(v *bundle.ClientView, p bundle.CandidatePath) (gatewayExit, bool) {
+	if len(p.Token) > 0 || len(p.Hops) != 1 || !bytes.Equal(p.Hops[0], p.Exit) || bytes.Equal(p.Entry, p.Exit) {
+		return gatewayExit{}, false
+	}
+	for _, n := range v.Nodes {
+		if !bytes.Equal(n.Ref, p.Exit) {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(n.Overlay)
+		if !ok {
+			return gatewayExit{}, false
+		}
+		for _, in := range n.Inbounds {
+			if in.Transport.Protocol != "socks" || in.Port == 0 {
+				continue
+			}
+			raw, err := json.Marshal(map[string]any{
+				"type": "socks", "version": "5", "server": addr.Unmap().String(), "server_port": in.Port,
+				"udp_over_tcp": map[string]any{"enabled": true, "version": 2},
+			})
+			if err != nil {
+				return gatewayExit{}, false
+			}
+			return gatewayExit{path: p, inner: raw}, true
+		}
+		return gatewayExit{}, false
+	}
+	return gatewayExit{}, false
 }
 
 // isChain reports whether p is a two-hop entry→exit chain the client can
