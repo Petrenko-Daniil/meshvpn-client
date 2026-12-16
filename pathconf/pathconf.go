@@ -53,6 +53,9 @@ type Entry struct {
 	// Outbound is the sing-box outbound of the hop (or, for TrAWG, a
 	// userspace WireGuard endpoint); tag and detour are set by the engine.
 	Outbound json.RawMessage `json:"outbound"`
+	// Inner is the optional second hop dialled through Outbound: the SOCKS5
+	// hop to a gateway logical exit (spec/bundle §4.2.3).
+	Inner json.RawMessage `json:"inner,omitempty"`
 }
 
 // Load reads and validates a config file.
@@ -94,6 +97,10 @@ func (f *File) Validate() error {
 			return fmt.Errorf("path %q: negative prior", p.ID)
 		case !json.Valid(p.Outbound) || len(p.Outbound) == 0 || p.Outbound[0] != '{':
 			return fmt.Errorf("path %q: outbound must be a JSON object", p.ID)
+		case len(p.Inner) > 0 && (!json.Valid(p.Inner) || p.Inner[0] != '{'):
+			return fmt.Errorf("path %q: inner must be a JSON object", p.ID)
+		case len(p.Inner) > 0 && (p.Exit == "" || p.Exit == p.Entry):
+			return fmt.Errorf("path %q: inner hop without an exit", p.ID)
 		}
 		if err := checkTransport(p.Transport, p.Outbound); err != nil {
 			return fmt.Errorf("path %q: %w", p.ID, err)
@@ -238,6 +245,9 @@ func validHostPort(s string) bool {
 func (f *File) Resolve(spec path.PathSpec) ([]json.RawMessage, error) {
 	for _, p := range f.Paths {
 		if p.ID == spec.ID {
+			if len(p.Inner) > 0 {
+				return []json.RawMessage{p.Outbound, p.Inner}, nil
+			}
 			return []json.RawMessage{p.Outbound}, nil
 		}
 	}
