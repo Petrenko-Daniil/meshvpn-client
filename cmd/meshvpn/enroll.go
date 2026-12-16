@@ -126,13 +126,19 @@ func cmdBundleUpdate(args []string, stdout, stderr io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("no positional arguments")
 	}
-	mgr := enroll.NewManager(resolveStateDir(*stateDir))
+	dir := resolveStateDir(*stateDir)
+	mgr := enroll.NewManager(dir)
 	mgr.Client.Timeout = *timeout
 	st, err := mgr.Store.LoadState()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout*time.Duration(max(1, len(st.Authorities))))
+	// Direct first; if no authority is usable directly, the tunnel of a
+	// running `up` / `run` (issue #19).
+	mgr.Log = newLogger(stderr, "info")
+	mgr.Fallback = tunnelFallback(dir, mgr.Log)
+	budget := *timeout * time.Duration(max(1, len(st.Authorities))*(1+len(mgr.Fallback)))
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 
 	res, err := mgr.Update(ctx)
@@ -146,6 +152,7 @@ func cmdBundleUpdate(args []string, stdout, stderr io.Writer) error {
 			BundleHash   string `json:"bundle_hash"`
 			ChainHead    string `json:"chain_head"`
 			Authority    string `json:"authority"`
+			Channel      string `json:"channel"`
 			TokenUpdated bool   `json:"token_updated"`
 		}{
 			Status:       string(res.Status),
@@ -153,13 +160,14 @@ func cmdBundleUpdate(args []string, stdout, stderr io.Writer) error {
 			BundleHash:   hex.EncodeToString(res.BundleHash[:]),
 			ChainHead:    hex.EncodeToString(res.ChainHead[:]),
 			Authority:    res.AuthorityURL,
+			Channel:      res.Channel,
 			TokenUpdated: res.TokenUpdated,
 		})
 	}
 	if res.Status == enroll.UpdateNotModified {
-		_, err = fmt.Fprintf(stdout, "bundle up to date seq=%d authority=%s\n", res.Seq, res.AuthorityURL)
+		_, err = fmt.Fprintf(stdout, "bundle up to date seq=%d authority=%s channel=%s\n", res.Seq, res.AuthorityURL, res.Channel)
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "bundle updated seq=%d hash=%x authority=%s\n", res.Seq, res.BundleHash, res.AuthorityURL)
+	_, err = fmt.Fprintf(stdout, "bundle updated seq=%d hash=%x authority=%s channel=%s\n", res.Seq, res.BundleHash, res.AuthorityURL, res.Channel)
 	return err
 }

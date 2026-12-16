@@ -137,7 +137,9 @@ func cmdUp(args []string, stderr io.Writer) error {
 		}
 	}
 	a := kf.agent(log, cfg, telCfg)
+	at := newAuthorityTunnel(resolveStateDir(*stateDir), log)
 	eng, err := engine.New(engine.Config{
+		Control:        at.engineConfig(),
 		Decider:        a.Decider(),
 		Resolver:       cfg.MarkedResolver(s.mark),
 		ProbeTarget:    cfg.Probe.Target,
@@ -176,6 +178,7 @@ func cmdUp(args []string, stderr io.Writer) error {
 		_ = eng.Shutdown()
 		return failClosed(err)
 	}
+	at.publish(eng, log)
 	log.Info("up", "tun", s.tun, "address", s.tunAddr.String(), "dns", s.dnsMode(), "paths", len(cfg.Paths))
 	notify(log, "READY=1\nSTATUS=up")
 
@@ -191,6 +194,7 @@ func cmdUp(args []string, stderr io.Writer) error {
 
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
+	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
 	dumpSnapshot(log, a, *kf.explainLog)
 	// Routing first: until the kill switch goes, nothing can leave

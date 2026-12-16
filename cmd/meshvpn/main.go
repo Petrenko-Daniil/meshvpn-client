@@ -255,7 +255,9 @@ func cmdRun(args []string, stderr io.Writer) error {
 		telCfg = &agent.TelemetryConfig{Recorder: rec, Mode: "proxy"}
 	}
 	a := kf.agent(log, cfg, telCfg)
+	at := newAuthorityTunnel(resolveStateDir(*cf.stateDir), log)
 	eng, err := engine.New(engine.Config{
+		Control:        at.engineConfig(),
 		Listen:         *listen,
 		Decider:        a.Decider(),
 		Resolver:       cfg.Resolve,
@@ -278,9 +280,11 @@ func cmdRun(args []string, stderr io.Writer) error {
 		_ = eng.Shutdown()
 		return err
 	}
+	at.publish(eng, log)
 	log.Info("started", "listen", eng.ProxyAddr(), "paths", len(cfg.Paths))
 	sig := waitForSignal(log, a, *kf.explainLog, nil)
 	log.Info("stopping", "signal", signalDetail(sig))
+	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
 	dumpSnapshot(log, a, *kf.explainLog)
 	err = eng.Shutdown()
