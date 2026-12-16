@@ -10,6 +10,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/option"
+	sjson "github.com/sagernet/sing/common/json"
 
 	"meshvpn.local/engine/meshbox"
 )
@@ -180,8 +181,14 @@ func (b *boxInstance) close() error {
 	return b.box.Close()
 }
 
-// parseOutbound decodes one hop with the box's registries (hop options are
-// typed by the outbound registry, as in box.New).
+// parseOutbound decodes one outbound hop with the box's registries (hop
+// options are typed by the outbound registry, as in box.New).
 func parseOutbound(ctx context.Context, raw json.RawMessage) (option.Outbound, error) {
 	return meshbox.ParseOutbound(ctx, raw)
+}
+
+// parseEndpoint decodes one endpoint hop with the box's endpoint options
+// registry (meshbox does not currently export a ParseEndpoint wrapper).
+func parseEndpoint(ctx context.Context, raw json.RawMessage) (option.Endpoint, error) {
+	return sjson.UnmarshalExtendedContext[option.Endpoint](ctx, raw)
 }
