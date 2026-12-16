@@ -6,7 +6,8 @@
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
 //	meshvpn down
 //	meshvpn service install|uninstall|start|stop   (Windows)
-//	meshvpn run --paths paths.json [--listen 127.0.0.1:1080] [--explain-log FILE]
+//	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--explain-log FILE]
+//	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
 //	meshvpn timeline [--since 1h] [--session ID] [--json]
 //	meshvpn fixture-config <client.json> [--sni NAME]... [--server ADDR]... [--transports LIST] > paths.json
 //	meshvpn explain FILE
@@ -61,7 +62,8 @@ usage:
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
   meshvpn down
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
-  meshvpn run --paths FILE [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
+  meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
+  meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
   meshvpn timeline [--since 1h] [--session ID] [--json] [--dir DIR]
   meshvpn fixture-config CLIENT_JSON [--sni NAME]... [--server ADDR]... [--transports LIST]
   meshvpn explain FILE
@@ -83,6 +85,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		err = cmdBundle(args[1:], stdout, stderr)
 	case "run":
 		err = cmdRun(args[1:], stderr)
+	case "paths":
+		err = cmdPaths(args[1:], stdout, stderr)
 	case "up":
 		err = cmdUp(args[1:], stderr)
 	case "down":
@@ -231,20 +235,20 @@ func (k *kernelFlags) agent(log *slog.Logger, cfg *pathconf.File, tel *agent.Tel
 func cmdRun(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	pathsFile := fs.String("paths", "", "path config v0 (JSON)")
+	cf := addConfigFlags(fs)
 	listen := fs.String("listen", "127.0.0.1:1080", "local mixed SOCKS5/HTTP inbound")
 	kf := addKernelFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *pathsFile == "" || fs.NArg() != 0 {
-		return errors.New("need --paths FILE and no positional arguments")
+	if fs.NArg() != 0 {
+		return errors.New("no positional arguments")
 	}
-	cfg, err := pathconf.Load(*pathsFile)
+	log := newLogger(stderr, *kf.logLevel)
+	cfg, err := cf.load(log)
 	if err != nil {
 		return err
 	}
-	log := newLogger(stderr, *kf.logLevel)
 	var telCfg *agent.TelemetryConfig
 	if rec := openTelemetry(log, *kf.telemetryDir); rec != nil {
 		defer func() { _ = rec.Close() }()
