@@ -18,6 +18,11 @@ import (
 	"meshvpn.local/core/path"
 )
 
+// ErrNoCredentials is FromBundle's error for a valid bundle that grants
+// this device no entry: no effective credentials (revoked or expired)
+// rather than entries it cannot compile.
+var ErrNoCredentials = errors.New("pathconf: bundle has no effective entries with credentials")
+
 // FromBundle converts a verified ClientView and its opened DeviceCreds into a
 // pathconf.File at nowHLC, filtering expired soft state via bundle.Effective
 // and bundle.EffectiveCreds (spec/bundle/README.md §7).
@@ -118,7 +123,7 @@ func FromBundle(view *bundle.ClientView, creds *bundle.DeviceCreds, nowHLC uint6
 		if firstErr != nil {
 			return nil, fmt.Errorf("pathconf: no usable entries in bundle (%w)", firstErr)
 		}
-		return nil, errors.New("pathconf: bundle has no effective entries with credentials")
+		return nil, ErrNoCredentials
 	}
 	if err := f.Validate(); err != nil {
 		return nil, fmt.Errorf("pathconf: compiled bundle view: %w", err)

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -178,8 +179,19 @@ func TestFromBundleNoUsableEntries(t *testing.T) {
 		Tactics:  bundle.Tactics{Switching: bundle.Switching{MaxHops: 3}},
 	}
 	creds := &bundle.DeviceCreds{Version: 1, DeviceID: []byte("dev-1")}
-	if _, err := FromBundle(view, creds, 1<<16); err == nil {
-		t.Fatal("expected error for empty entries")
+	if _, err := FromBundle(view, creds, 1<<16); !errors.Is(err, ErrNoCredentials) {
+		t.Fatalf("empty entries: err = %v, want ErrNoCredentials", err)
+	}
+	// An entry without our credentials (a revoked device) is the same.
+	view, creds = singleEntryBundle("vless", nil, []byte("secret"))
+	creds.Creds = nil
+	if _, err := FromBundle(view, creds, 1<<16); !errors.Is(err, ErrNoCredentials) {
+		t.Fatalf("no credentials: err = %v, want ErrNoCredentials", err)
+	}
+	// An entry we cannot compile is not.
+	view, creds = singleEntryBundle("no-such-protocol", nil, []byte("secret"))
+	if _, err := FromBundle(view, creds, 1<<16); err == nil || errors.Is(err, ErrNoCredentials) {
+		t.Fatalf("uncompilable entry: err = %v", err)
 	}
 }
 
