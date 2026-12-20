@@ -21,6 +21,8 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/pop"
 	csync "meshvpn.local/core/sync"
 )
 
@@ -209,12 +211,77 @@ func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.Healt
 	return out, nil
 }
 
+// GetBundleChallenge calls POST /v1/bundle/challenge on authority a to obtain
+// a single-use X25519 PoP challenge (ADR-0036, spec/proto/authority/README.md §4.4a).
+func (c *AuthorityClient) GetBundleChallenge(ctx context.Context, a Authority, req *csync.GetBundleChallengeRequest, bearerToken string) (*csync.GetBundleChallengeResponse, error) {
+	if req == nil {
+		return nil, errors.New("enroll: nil GetBundleChallengeRequest")
+	}
+	hc, err := c.httpClient(a)
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+	return c.postChallenge(ctx, hc, a, req, bearerToken)
+}
+
+func (c *AuthorityClient) postChallenge(ctx context.Context, hc *http.Client, a Authority, req *csync.GetBundleChallengeRequest, bearerToken string) (*csync.GetBundleChallengeResponse, error) {
+	reqBytes, err := req.Encode()
+	if err != nil {
+		return nil, fmt.Errorf("enroll: encode GetBundleChallengeRequest: %w", err)
+	}
+	if len(reqBytes) > csync.MaxGetBundleChallengeRequestBytes {
+		return nil, fmt.Errorf("enroll: GetBundleChallengeRequest exceeds %d bytes", csync.MaxGetBundleChallengeRequestBytes)
+	}
+	target, err := endpointURL(a.URL, csync.PathGetBundleChallenge)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", cborContentType)
+	httpReq.Header.Set("Accept", cborContentType)
+	if bearerToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s challenge: %w", a.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readBounded(resp.Body, csync.MaxGetBundleChallengeResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s challenge: %w", a.URL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+	}
+	out, err := csync.DecodeGetBundleChallengeResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s decode GetBundleChallengeResponse: %w", a.URL, err)
+	}
+	return out, nil
+}
+
 // GetBundle calls POST /v1/bundle on authority a with canonical CBOR and
 // Bearer bundle_token authentication (spec/proto/authority/README.md §4.4, §5.4).
 func (c *AuthorityClient) GetBundle(ctx context.Context, a Authority, req *csync.GetBundleRequest, bearerToken string) (*csync.GetBundleResponse, error) {
 	if req == nil {
 		return nil, errors.New("enroll: nil GetBundleRequest")
 	}
+	hc, err := c.httpClient(a)
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+	return c.postBundle(ctx, hc, a, req, bearerToken)
+}
+
+func (c *AuthorityClient) postBundle(ctx context.Context, hc *http.Client, a Authority, req *csync.GetBundleRequest, bearerToken string) (*csync.GetBundleResponse, error) {
 	reqBytes, err := req.Encode()
 	if err != nil {
 		return nil, fmt.Errorf("enroll: encode GetBundleRequest: %w", err)
@@ -222,11 +289,6 @@ func (c *AuthorityClient) GetBundle(ctx context.Context, a Authority, req *csync
 	if len(reqBytes) > csync.MaxGetBundleRequestBytes {
 		return nil, fmt.Errorf("enroll: GetBundleRequest exceeds %d bytes", csync.MaxGetBundleRequestBytes)
 	}
-	hc, err := c.httpClient(a)
-	if err != nil {
-		return nil, err
-	}
-	defer hc.CloseIdleConnections()
 
 	target, err := endpointURL(a.URL, csync.PathGetBundle)
 	if err != nil {
@@ -260,6 +322,67 @@ func (c *AuthorityClient) GetBundle(ctx context.Context, a Authority, req *csync
 		return nil, fmt.Errorf("authority %s decode GetBundleResponse: %w", a.URL, err)
 	}
 	return out, nil
+}
+
+// GetBundleWithPoP runs the ADR-0036 device two-step exchange over a single
+// TLS 1.3 connection to authority a: POST /v1/bundle/challenge, open the
+// sealed nonce with deviceSK, compute the request-bound HMAC proof, and
+// POST /v1/bundle with Pop. On 401 pop_expired it retries once with a fresh
+// challenge per spec/proto/authority/README.md §4.4.
+func (c *AuthorityClient) GetBundleWithPoP(ctx context.Context, a Authority, req *csync.GetBundleRequest, bearerToken string, deviceSK []byte) (*csync.GetBundleResponse, error) {
+	if req == nil {
+		return nil, errors.New("enroll: nil GetBundleRequest")
+	}
+	if len(deviceSK) != crypto.BoxKeySize {
+		return nil, fmt.Errorf("enroll: %w", crypto.ErrBoxKeySize)
+	}
+	hc, err := c.httpClient(a)
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+
+	chReq := &csync.GetBundleChallengeRequest{
+		Version:   csync.ProtocolVersion,
+		NetworkID: req.NetworkID,
+		DeviceID:  req.Audience.ID,
+	}
+	binding := pop.RequestBinding{
+		NetworkID:       req.NetworkID,
+		AudienceKind:    req.Audience.Kind,
+		AudienceID:      req.Audience.ID,
+		KnownSeq:        req.KnownSeq,
+		KnownBundleHash: req.KnownBundleHash,
+		KnownChainHead:  req.KnownChainHead,
+		KnownOpsDigest:  req.KnownOpsDigest,
+		KnownOpCount:    req.KnownOpCount,
+	}
+
+	for attempt := range 2 {
+		chResp, err := c.postChallenge(ctx, hc, a, chReq, bearerToken)
+		if err != nil {
+			return nil, err
+		}
+		proof, err := pop.BuildProof(deviceSK, chResp.Box, chResp.ChallengeID, chResp.ExpiresAt, binding)
+		if err != nil {
+			return nil, fmt.Errorf("authority %s pop challenge open/prove: %w", a.URL, err)
+		}
+		reqWithPop := *req
+		reqWithPop.Pop = &csync.BundlePop{
+			ChallengeID: chResp.ChallengeID,
+			Proof:       proof[:],
+		}
+		resp, err := c.postBundle(ctx, hc, a, &reqWithPop, bearerToken)
+		if err == nil {
+			return resp, nil
+		}
+		var ae *AuthorityError
+		if attempt == 0 && errors.As(err, &ae) && ae.HTTPStatus == http.StatusUnauthorized && ae.Code == csync.CodePopExpired {
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("enroll: pop retry exhausted")
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
@@ -494,7 +617,7 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 // A local failure (saving state) is returned as fatal and ends the update.
 func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s *State, req *csync.GetBundleRequest, local *bundle.Local, key *DeviceKey, isEnroll bool) (res *UpdateResult, errs []error, fatal error) {
 	for _, auth := range s.Authorities {
-		resp, err := client.GetBundle(ctx, auth, req, s.BundleToken)
+		resp, err := client.GetBundleWithPoP(ctx, auth, req, s.BundleToken, key.Private[:])
 		if err != nil {
 			errs = append(errs, err)
 			continue

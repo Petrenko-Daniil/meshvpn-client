@@ -62,8 +62,8 @@ func enrolledTwoAuthorities(t *testing.T) (*Manager, *testWorld, crypto.BoxPubli
 		t.Fatal(err)
 	}
 	_, tok := w.bundleToken(t, 0)
-	a1 := newTestAuthorityStub(t, w, tok)
-	a2 := newTestAuthorityStub(t, w, tok)
+	a1 := newTestAuthorityStub(t, w, tok, pub)
+	a2 := newTestAuthorityStub(t, w, tok, pub)
 	b1 := w.makeBundle(t, bundleOpts{seq: 1, devicePub: pub, entryIPByte: 11})
 	a1.setBundle(b1, 1, 0x01)
 	a2.setBundle(b1, 1, 0x01)
@@ -182,7 +182,7 @@ func TestEnrollIgnoresFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, tok := w.bundleToken(t, 0)
-	a := newTestAuthorityStub(t, w, tok)
+	a := newTestAuthorityStub(t, w, tok, pub)
 	a.setBundle(w.makeBundle(t, bundleOpts{seq: 1, devicePub: pub, entryIPByte: 11}), 1, 0x01)
 	addr := strings.TrimPrefix(a.srv.URL, "https://")
 	mgr := NewManager(dir)

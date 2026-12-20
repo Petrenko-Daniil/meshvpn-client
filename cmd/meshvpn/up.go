@@ -300,7 +300,7 @@ func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error
 		if log != nil {
 			log.Info("bundle verified", "seq", res.Seq, "result", res.Result)
 		}
-		return pathconf.FromBundle(res.Verified.Bundle.View, res.Verified.Creds, nowHLC)
+		return pathconf.FromBundle(res.Verified.View, res.Verified.Creds, nowHLC)
 	}
 	if !opts.PathsExplicit {
 		st := enroll.NewStore(opts.StateDir).WithClock(nowFn)
@@ -313,7 +313,7 @@ func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error
 				log.Warn("active bundle is past soft expiry; run 'meshvpn bundle update' when online",
 					"seq", active.Verified.Bundle.Seq)
 			}
-			return pathconf.FromBundle(active.Verified.Bundle.View, active.Verified.Creds, active.NowHLC)
+			return pathconf.FromBundle(active.Verified.View, active.Verified.Creds, active.NowHLC)
 		}
 	}
 	return pathconf.Load(opts.PathsFile)

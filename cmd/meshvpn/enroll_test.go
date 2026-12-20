@@ -25,7 +25,9 @@ import (
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/pop"
 	csync "meshvpn.local/core/sync"
 )
 
@@ -148,6 +150,10 @@ func (f *cliTestFixture) makeBundle(t *testing.T, devPub crypto.BoxPublicKey, se
 		Creds:       []bundle.NodeCred{{Target: []byte("entry-1/reality"), Secret: bytes.Repeat([]byte{0x66}, 16)}},
 		BundleToken: tokRaw,
 	}
+	sealedView, err := bundle.SealDeviceView(rand.Reader, devPub, f.netID[:], seq, view)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sealed, err := bundle.SealDeviceCreds(rand.Reader, devPub, f.netID[:], seq, dc)
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +167,7 @@ func (f *cliTestFixture) makeBundle(t *testing.T, devPub crypto.BoxPublicKey, se
 		NotAfter:    hlc.New(now.Add(24*time.Hour).UnixMilli(), 0).Uint64(),
 		Chain:       f.aums,
 		ChainHead:   bytes.Clone(f.chainHead[:]),
-		View:        view,
+		SealedView:  sealedView,
 		DeviceCreds: sealed,
 	}
 	if err := b.Sign(f.issuer); err != nil {
@@ -177,7 +183,16 @@ func (f *cliTestFixture) makeBundle(t *testing.T, devPub crypto.BoxPublicKey, se
 	return raw
 }
 
-func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string) (*httptest.Server, enroll.Authority, func(raw []byte, seq uint64)) {
+type cliRealClock struct{}
+
+func (cliRealClock) Now() int64                        { return time.Now().UnixMilli() }
+func (cliRealClock) AfterFunc(int64, func()) env.Timer { return cliNoopTimer{} }
+
+type cliNoopTimer struct{}
+
+func (cliNoopTimer) Stop() bool { return false }
+
+func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub crypto.BoxPublicKey) (*httptest.Server, enroll.Authority, func(raw []byte, seq uint64)) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -212,10 +227,24 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string) (*httptes
 		AuthorityID: authID,
 		Store:       st,
 	})
+	popStore, err := pop.NewStore(pop.StoreConfig{
+		Clock: cliRealClock{},
+		Rand:  rand.Reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var mu sync.Mutex
 	var curRaw []byte
 	var curSeq uint64
+
+	writeErr := func(w http.ResponseWriter, status int, code string) {
+		er := &csync.ErrorResponse{Version: 1, Code: code}
+		b, _ := er.Encode()
+		w.WriteHeader(status)
+		_, _ = w.Write(b)
+	}
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/cbor")
@@ -225,20 +254,70 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string) (*httptes
 			_, _ = w.Write(body)
 			return
 		}
+		if r.URL.Path == csync.PathGetBundleChallenge {
+			if r.Header.Get("Authorization") != "Bearer "+tok {
+				writeErr(w, http.StatusUnauthorized, csync.CodeUnauthorized)
+				return
+			}
+			reqRaw, _ := io.ReadAll(io.LimitReader(r.Body, csync.MaxGetBundleChallengeRequestBytes+1))
+			chReq, err := csync.DecodeGetBundleChallengeRequest(reqRaw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, csync.Code(err))
+				return
+			}
+			if !bytes.Equal(chReq.NetworkID, f.netID[:]) {
+				writeErr(w, http.StatusBadRequest, csync.CodeWrongNetwork)
+				return
+			}
+			if !bytes.Equal(chReq.DeviceID, f.deviceID) {
+				writeErr(w, http.StatusForbidden, csync.CodeForbidden)
+				return
+			}
+			ch, err := popStore.Issue(f.netID[:], f.deviceID, devPub)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, csync.CodeUnavailable)
+				return
+			}
+			resp := &csync.GetBundleChallengeResponse{
+				Version:     1,
+				ChallengeID: bytes.Clone(ch.ChallengeID[:]),
+				Box:         ch.Box,
+				ExpiresAt:   ch.ExpiresAt,
+			}
+			b, _ := resp.Encode()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+			return
+		}
 		if r.URL.Path != csync.PathGetBundle {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		if r.Header.Get("Authorization") != "Bearer "+tok {
-			er := &csync.ErrorResponse{Version: 1, Code: csync.CodeUnauthorized}
-			b, _ := er.Encode()
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write(b)
+			writeErr(w, http.StatusUnauthorized, csync.CodeUnauthorized)
 			return
 		}
 		reqRaw, _ := io.ReadAll(io.LimitReader(r.Body, csync.MaxGetBundleRequestBytes+1))
-		if _, err := csync.DecodeGetBundleRequest(reqRaw); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		req, err := csync.DecodeGetBundleRequest(reqRaw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, csync.Code(err))
+			return
+		}
+		if req.Pop == nil {
+			writeErr(w, http.StatusUnauthorized, csync.CodePopRequired)
+			return
+		}
+		if err := popStore.Verify(req.Pop.ChallengeID, req.Pop.Proof, pop.RequestBinding{
+			NetworkID:       req.NetworkID,
+			AudienceKind:    req.Audience.Kind,
+			AudienceID:      req.Audience.ID,
+			KnownSeq:        req.KnownSeq,
+			KnownBundleHash: req.KnownBundleHash,
+			KnownChainHead:  req.KnownChainHead,
+			KnownOpsDigest:  req.KnownOpsDigest,
+			KnownOpCount:    req.KnownOpCount,
+		}); err != nil {
+			writeErr(w, http.StatusUnauthorized, csync.CodePopInvalid)
 			return
 		}
 		mu.Lock()
@@ -297,7 +376,7 @@ func TestCLIEndToEndKeygenEnrollUpdateAndUpBundle(t *testing.T) {
 
 	// 2. meshvpn enroll <invite>: stores pins + fetches bundle seq=1, never prints token.
 	_, tok := f.token(t)
-	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok)
+	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok, key.Public)
 	b1 := f.makeBundle(t, key.Public, 1, 10, false)
 	setBundle(b1, 1)
 

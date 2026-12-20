@@ -33,6 +33,7 @@ import (
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/pop"
 	csync "meshvpn.local/core/sync"
 )
 
@@ -280,6 +281,10 @@ func (w *testWorld) makeBundle(t testing.TB, opts bundleOpts) []byte {
 		},
 		BundleToken: tokRaw,
 	}
+	sealedView, err := bundle.SealDeviceView(rand.Reader, opts.devicePub, netID, opts.seq, view)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sealed, err := bundle.SealDeviceCreds(rand.Reader, opts.devicePub, netID, opts.seq, dc)
 	if err != nil {
 		t.Fatal(err)
@@ -293,7 +298,7 @@ func (w *testWorld) makeBundle(t testing.TB, opts bundleOpts) []byte {
 		NotAfter:    hlc.New(opts.notAfter.UnixMilli(), 0).Uint64(),
 		Chain:       aums,
 		ChainHead:   bytes.Clone(head),
-		View:        view,
+		SealedView:  sealedView,
 		DeviceCreds: sealed,
 	}
 	if err := b.Sign(signer); err != nil {
@@ -312,28 +317,46 @@ func (w *testWorld) makeBundle(t testing.TB, opts bundleOpts) []byte {
 // testAuthorityStub wraps core/sync.Authority behind an httptest TLS 1.3
 // Ed25519 server and adds POST /v1/bundle for device bundle tests.
 type testAuthorityStub struct {
-	t      testing.TB
-	world  *testWorld
-	auth   *csync.Authority
-	srv    *httptest.Server
-	pubKey ed25519.PublicKey
-	nodeID []byte
+	t        testing.TB
+	world    *testWorld
+	auth     *csync.Authority
+	srv      *httptest.Server
+	pubKey   ed25519.PublicKey
+	nodeID   []byte
+	popClock *stubClock
+	popStore *pop.Store
 
-	mu            sync.Mutex
-	mode          string // "ok", "not_modified", "stale", "http_500", "http_401"
-	bundleRaw     []byte
-	bundleSeq     uint64
-	opsDigest     [32]byte
-	acceptedToks  []string
-	reqCount      int
-	lastReq       *csync.GetBundleRequest
-	lastAuthToken string
+	mu             sync.Mutex
+	mode           string // "ok", "not_modified", "stale", "http_500", "http_401", "expire_once"
+	devicePub      crypto.BoxPublicKey
+	bundleRaw      []byte
+	bundleSeq      uint64
+	opsDigest      [32]byte
+	acceptedToks   []string
+	challengeCount int
+	reqCount       int
+	lastReq        *csync.GetBundleRequest
+	lastAuthToken  string
 }
 
-type fakeClock struct{ now time.Time }
+type stubClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (f fakeClock) Now() int64                        { return f.now.UnixMilli() }
-func (f fakeClock) AfterFunc(int64, func()) env.Timer { return noopTimer{} }
+func (c *stubClock) Now() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now.UnixMilli()
+}
+
+func (c *stubClock) AfterFunc(int64, func()) env.Timer { return noopTimer{} }
+
+func (c *stubClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
 
 type noopTimer struct{}
 
@@ -360,7 +383,7 @@ func newEd25519TLS(t testing.TB) (tls.Certificate, ed25519.PublicKey) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, pub
 }
 
-func newTestAuthorityStub(t testing.TB, w *testWorld, tok string) *testAuthorityStub {
+func newTestAuthorityStub(t testing.TB, w *testWorld, tok string, devPub crypto.BoxPublicKey) *testAuthorityStub {
 	t.Helper()
 	st := csync.NewMemStore()
 	for _, a := range w.aums {
@@ -375,19 +398,30 @@ func newTestAuthorityStub(t testing.TB, w *testWorld, tok string) *testAuthority
 	}
 	var authID [32]byte
 	copy(authID[:], nid)
+	clk := &stubClock{now: w.baseTime}
 	auth := csync.NewAuthority(csync.AuthorityConfig{
 		NetworkID:   w.netID,
 		AuthorityID: authID,
 		Store:       st,
-		Clock:       fakeClock{now: w.baseTime},
+		Clock:       clk,
 	})
+	popStore, err := pop.NewStore(pop.StoreConfig{
+		Clock: clk,
+		Rand:  rand.Reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	stub := &testAuthorityStub{
 		t:            t,
 		world:        w,
 		auth:         auth,
 		pubKey:       pub,
 		nodeID:       nid,
+		popClock:     clk,
+		popStore:     popStore,
 		mode:         "ok",
+		devicePub:    devPub,
 		acceptedToks: []string{tok},
 	}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(stub.serveHTTP))
@@ -447,6 +481,84 @@ func (s *testAuthorityStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 		return
 
+	case csync.PathGetBundleChallenge:
+		if r.Method != http.MethodPost {
+			s.writeErr(w, http.StatusMethodNotAllowed, csync.CodeBadFormat)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), cborContentType) {
+			s.writeErr(w, http.StatusUnsupportedMediaType, csync.CodeUnsupportedMediaType)
+			return
+		}
+		authz := r.Header.Get("Authorization")
+		tok, ok := strings.CutPrefix(authz, "Bearer ")
+
+		s.mu.Lock()
+		s.challengeCount++
+		mode := s.mode
+		devPub := s.devicePub
+		toks := append([]string(nil), s.acceptedToks...)
+		s.mu.Unlock()
+
+		if mode == "http_500" {
+			s.writeErr(w, http.StatusInternalServerError, csync.CodeUnavailable)
+			return
+		}
+		if mode == "http_401" {
+			s.writeErr(w, http.StatusUnauthorized, csync.CodeUnauthorized)
+			return
+		}
+		authed := false
+		if ok {
+			for _, want := range toks {
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(want)) == 1 {
+					authed = true
+					break
+				}
+			}
+		}
+		if !authed {
+			s.writeErr(w, http.StatusUnauthorized, csync.CodeUnauthorized)
+			return
+		}
+		rawReq, err := io.ReadAll(io.LimitReader(r.Body, csync.MaxGetBundleChallengeRequestBytes+1))
+		if err != nil || len(rawReq) > csync.MaxGetBundleChallengeRequestBytes {
+			s.writeErr(w, http.StatusRequestEntityTooLarge, csync.CodePayloadTooLarge)
+			return
+		}
+		req, err := csync.DecodeGetBundleChallengeRequest(rawReq)
+		if err != nil {
+			s.writeErr(w, http.StatusBadRequest, csync.Code(err))
+			return
+		}
+		if !bytes.Equal(req.NetworkID, s.world.netID[:]) {
+			s.writeErr(w, http.StatusBadRequest, csync.CodeWrongNetwork)
+			return
+		}
+		if !bytes.Equal(req.DeviceID, s.world.deviceID) {
+			s.writeErr(w, http.StatusForbidden, csync.CodeForbidden)
+			return
+		}
+		ch, err := s.popStore.Issue(s.world.netID[:], s.world.deviceID, devPub)
+		if err != nil {
+			s.writeErr(w, http.StatusInternalServerError, csync.CodeUnavailable)
+			return
+		}
+		resp := &csync.GetBundleChallengeResponse{
+			Version:     csync.ProtocolVersion,
+			ChallengeID: bytes.Clone(ch.ChallengeID[:]),
+			Box:         ch.Box,
+			ExpiresAt:   ch.ExpiresAt,
+		}
+		body, err := resp.Encode()
+		if err != nil {
+			s.writeErr(w, http.StatusInternalServerError, csync.CodeUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+
 	case csync.PathGetBundle:
 		if r.Method != http.MethodPost {
 			s.writeErr(w, http.StatusMethodNotAllowed, csync.CodeBadFormat)
@@ -474,6 +586,9 @@ func (s *testAuthorityStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.lastReq = req
 		s.lastAuthToken = tok
 		mode := s.mode
+		if mode == "expire_once" {
+			s.mode = "ok"
+		}
 		bRaw := bytes.Clone(s.bundleRaw)
 		bSeq := s.bundleSeq
 		opsDig := s.opsDigest
@@ -507,6 +622,31 @@ func (s *testAuthorityStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Audience.Kind != csync.AudienceDevice || !bytes.Equal(req.Audience.ID, s.world.deviceID) {
 			s.writeErr(w, http.StatusForbidden, csync.CodeForbidden)
+			return
+		}
+		if req.Pop == nil {
+			s.writeErr(w, http.StatusUnauthorized, csync.CodePopRequired)
+			return
+		}
+		if mode == "expire_once" {
+			s.popClock.Advance(61 * time.Second)
+		}
+		err = s.popStore.Verify(req.Pop.ChallengeID, req.Pop.Proof, pop.RequestBinding{
+			NetworkID:       req.NetworkID,
+			AudienceKind:    req.Audience.Kind,
+			AudienceID:      req.Audience.ID,
+			KnownSeq:        req.KnownSeq,
+			KnownBundleHash: req.KnownBundleHash,
+			KnownChainHead:  req.KnownChainHead,
+			KnownOpsDigest:  req.KnownOpsDigest,
+			KnownOpCount:    req.KnownOpCount,
+		})
+		if err != nil {
+			if errors.Is(err, pop.ErrPopExpired) {
+				s.writeErr(w, http.StatusUnauthorized, csync.CodePopExpired)
+				return
+			}
+			s.writeErr(w, http.StatusUnauthorized, csync.CodePopInvalid)
 			return
 		}
 		head, _ := s.auth.Store().ChainHead()
@@ -668,7 +808,7 @@ func TestInviteParseValidateAndRedact(t *testing.T) {
 func TestAuthorityDialContextHook(t *testing.T) {
 	w := newTestWorld(t)
 	_, tok := w.bundleToken(t, 0)
-	stub := newTestAuthorityStub(t, w, tok)
+	stub := newTestAuthorityStub(t, w, tok, crypto.BoxPublicKey{})
 	srvAddr := strings.TrimPrefix(stub.srv.URL, "https://")
 	var mu sync.Mutex
 	var dialed []string
@@ -714,7 +854,7 @@ func TestAuthorityDialContextHook(t *testing.T) {
 func TestTLS13PinningAndHealth(t *testing.T) {
 	w := newTestWorld(t)
 	_, tok := w.bundleToken(t, 0)
-	stub := newTestAuthorityStub(t, w, tok)
+	stub := newTestAuthorityStub(t, w, tok, crypto.BoxPublicKey{})
 	client := NewAuthorityClient()
 	ctx := context.Background()
 
@@ -783,7 +923,7 @@ func TestEnrollUpdateAndTokenRotation(t *testing.T) {
 	_, tok0 := w.bundleToken(t, 0)
 	_, tok1 := w.bundleToken(t, 1)
 
-	stub := newTestAuthorityStub(t, w, tok0)
+	stub := newTestAuthorityStub(t, w, tok0, pub)
 	b1 := w.makeBundle(t, bundleOpts{seq: 1, devicePub: pub, tokenGen: 0})
 	stub.setBundle(b1, 1, 0x01)
 
@@ -871,7 +1011,7 @@ func TestBundleUpdateRejectsBadAndOldBundles(t *testing.T) {
 	}
 	_, tok := w.bundleToken(t, 0)
 
-	stub := newTestAuthorityStub(t, w, tok)
+	stub := newTestAuthorityStub(t, w, tok, pub)
 	goodB2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, tokenGen: 0, entryIPByte: 10})
 	stub.setBundle(goodB2, 2, 0x02)
 
@@ -943,7 +1083,7 @@ func TestBundleUpdateRejectsBadAndOldBundles(t *testing.T) {
 			name:     "wrong_device_box_key",
 			raw:      w.makeBundle(t, bundleOpts{seq: 3, devicePub: otherPub}),
 			seq:      3,
-			wantCode: bundle.CodeCredsOpenFailed,
+			wantCode: bundle.CodeViewOpenFailed,
 		},
 		{
 			name:     "corrupt_cbor",
@@ -992,21 +1132,21 @@ func TestAuthorityFailoverOnEnrollAndUpdate(t *testing.T) {
 	_, tok := w.bundleToken(t, 0)
 
 	// Authority 1: down (closed server).
-	a1 := newTestAuthorityStub(t, w, tok)
+	a1 := newTestAuthorityStub(t, w, tok, pub)
 	a1Auth := a1.authorityWithPinKey()
 	a1.srv.Close()
 
 	// Authority 2: stale.
-	a2 := newTestAuthorityStub(t, w, tok)
+	a2 := newTestAuthorityStub(t, w, tok, pub)
 	a2.setMode("stale")
 
 	// Authority 3: serves tampered bundle (bad signature).
-	a3 := newTestAuthorityStub(t, w, tok)
+	a3 := newTestAuthorityStub(t, w, tok, pub)
 	badB := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, corruptSig: true})
 	a3.setBundle(badB, 2, 0xaa)
 
 	// Authority 4: healthy authority with PinID.
-	a4 := newTestAuthorityStub(t, w, tok)
+	a4 := newTestAuthorityStub(t, w, tok, pub)
 	b1 := w.makeBundle(t, bundleOpts{seq: 1, devicePub: pub, entryIPByte: 11})
 	a4.setBundle(b1, 1, 0x01)
 
@@ -1056,7 +1196,7 @@ func TestOfflineOperationWithLastGoodBundle(t *testing.T) {
 	}
 	_, tok := w.bundleToken(t, 0)
 
-	stub := newTestAuthorityStub(t, w, tok)
+	stub := newTestAuthorityStub(t, w, tok, pub)
 	b1 := w.makeBundle(t, bundleOpts{
 		seq:       1,
 		devicePub: pub,
