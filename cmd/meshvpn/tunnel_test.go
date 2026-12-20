@@ -102,7 +102,7 @@ func TestBundleUpdateThroughTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, tok := f.token(t)
-	srv, authCfg, setBundle := startCLITLSAuthority(t, f, tok)
+	srv, authCfg, setBundle := startCLITLSAuthority(t, f, tok, key.Public)
 	setBundle(f.makeBundle(t, key.Public, 1, 10, false), 1)
 	inv := &enroll.Invite{
 		Version: enroll.InviteVersion, NetworkID: hex.EncodeToString(f.netID[:]), DeviceID: hex.EncodeToString(f.deviceID),

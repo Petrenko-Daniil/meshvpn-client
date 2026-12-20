@@ -170,7 +170,7 @@ func TestBackgroundUpdateEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, tok := f.token(t)
-	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok)
+	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok, key.Public)
 	setBundle(f.makeBundle(t, key.Public, 1, 10, false), 1)
 	inv, _ := json.Marshal(&enroll.Invite{
 		Version: enroll.InviteVersion, NetworkID: hex.EncodeToString(f.netID[:]),

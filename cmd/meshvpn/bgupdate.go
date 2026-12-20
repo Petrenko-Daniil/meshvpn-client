@@ -62,7 +62,7 @@ type bundleApplier struct {
 }
 
 func compileActive(b *enroll.ActiveBundle) (*pathconf.File, error) {
-	return pathconf.FromBundle(b.Verified.Bundle.View, b.Verified.Creds, b.NowHLC)
+	return pathconf.FromBundle(b.Verified.View, b.Verified.Creds, b.NowHLC)
 }
 
 // apply is the Updater's Apply.

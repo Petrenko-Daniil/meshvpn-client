@@ -527,10 +527,10 @@ func (st *Store) LoadActiveVerified() (*ActiveBundle, error) {
 		return nil, fmt.Errorf("enroll: verify active bundle: %w", err)
 	}
 	softExpired := nowHLC > decoded.NotAfter
-	if !softExpired && verified.Bundle.View != nil && verified.Bundle.View.Tactics.SoftExpiryMs > 0 {
+	if !softExpired && verified.View != nil && verified.View.Tactics.SoftExpiryMs > 0 {
 		nowMs := hlc.FromUint64(nowHLC).Physical()
 		createdMs := hlc.FromUint64(decoded.Created).Physical()
-		if ageMs := nowMs - createdMs; ageMs > 0 && uint64(ageMs) > verified.Bundle.View.Tactics.SoftExpiryMs { //nolint:gosec // G115: ageMs > 0
+		if ageMs := nowMs - createdMs; ageMs > 0 && uint64(ageMs) > verified.View.Tactics.SoftExpiryMs { //nolint:gosec // G115: ageMs > 0
 			softExpired = true
 		}
 	}
