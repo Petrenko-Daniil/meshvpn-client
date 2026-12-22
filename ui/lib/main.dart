@@ -1,29 +1,66 @@
 import 'package:flutter/widgets.dart';
+import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/fake_vpn_client.dart';
 import 'package:meshvpn_ui/status_screen.dart';
 import 'package:meshvpn_ui/vpn_client.dart';
 
-void main() {
-  runApp(const MeshVpnApp());
+const bool _defaultUseFake = bool.fromEnvironment('MESHVPN_USE_FAKE');
+const String _defaultBinaryPath = String.fromEnvironment(
+  'MESHVPN_BIN',
+  defaultValue: CliVpnClient.defaultBinaryPath,
+);
+
+void main(List<String> args) {
+  var useFake = _defaultUseFake;
+  var binaryPath = _defaultBinaryPath;
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
+    if (arg == '--fake') {
+      useFake = true;
+    } else if (arg.startsWith('--meshvpn-bin=')) {
+      final value = arg.substring('--meshvpn-bin='.length);
+      if (value.isNotEmpty) {
+        binaryPath = value;
+      }
+    } else if (arg == '--meshvpn-bin' && i + 1 < args.length) {
+      final value = args[++i];
+      if (value.isNotEmpty) {
+        binaryPath = value;
+      }
+    }
+  }
+  runApp(MeshVpnApp(useFake: useFake, binaryPath: binaryPath));
 }
 
 /// Root widget for the MeshVPN desktop UI.
 ///
-/// Uses [FakeVpnClient] by default until IPC wiring to the local `meshvpn`
-/// service/CLI is implemented.
+/// Uses the read-only [CliVpnClient] by default to poll `meshvpn status --json`.
+/// Pass [useFake] (or `--fake` / `--dart-define=MESHVPN_USE_FAKE=true`) to run
+/// with [FakeVpnClient] for demos.
 class MeshVpnApp extends StatefulWidget {
-  const MeshVpnApp({super.key, this.client});
+  const MeshVpnApp({
+    super.key,
+    this.client,
+    this.useFake = _defaultUseFake,
+    this.binaryPath = _defaultBinaryPath,
+  });
 
   final VpnClient? client;
+  final bool useFake;
+  final String binaryPath;
 
   @override
   State<MeshVpnApp> createState() => _MeshVpnAppState();
 }
 
 class _MeshVpnAppState extends State<MeshVpnApp> {
-  FakeVpnClient? _ownedClient;
+  VpnClient? _ownedClient;
 
-  VpnClient get _client => widget.client ?? (_ownedClient ??= FakeVpnClient());
+  VpnClient get _client =>
+      widget.client ??
+      (_ownedClient ??= widget.useFake
+          ? FakeVpnClient()
+          : CliVpnClient(binaryPath: widget.binaryPath));
 
   @override
   void dispose() {

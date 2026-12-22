@@ -276,6 +276,12 @@ abstract class VpnClient {
   /// Broadcast stream of status updates.
   Stream<VpnStatus> get statusStream;
 
+  /// Whether [connect] and [disconnect] are supported by this client.
+  bool get canControl;
+
+  /// Short user-facing explanation shown when [canControl] is false.
+  String? get controlDisabledReason;
+
   /// Starts or reconnects the VPN client.
   Future<void> connect();
 

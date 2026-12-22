@@ -58,7 +58,9 @@ class _StatusScreenState extends State<StatusScreen> {
   }
 
   Future<void> _toggleConnection() async {
-    if (_actionInFlight || _status.vpnState == VpnState.stopping) {
+    if (!widget.client.canControl ||
+        _actionInFlight ||
+        _status.vpnState == VpnState.stopping) {
       return;
     }
     final shouldDisconnect = _status.vpnState.isActive;
@@ -97,8 +99,10 @@ class _StatusScreenState extends State<StatusScreen> {
     final lastErrorDisplay = _actionError ??
         (_status.lastError.isNotEmpty ? _status.lastError : 'None');
     final hasError = lastErrorDisplay != 'None';
+    final canControl = widget.client.canControl;
+    final disabledReason = widget.client.controlDisabledReason;
     final isStopping = vpnState == VpnState.stopping;
-    final buttonDisabled = _actionInFlight || isStopping;
+    final buttonDisabled = !canControl || _actionInFlight || isStopping;
     final buttonLabel = isStopping
         ? 'Stopping...'
         : vpnState.isActive
@@ -197,6 +201,20 @@ class _StatusScreenState extends State<StatusScreen> {
                     unawaited(_toggleConnection());
                   },
                 ),
+                if (!canControl &&
+                    disabledReason != null &&
+                    disabledReason.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    disabledReason,
+                    key: const Key('control_disabled_reason'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: _Palette.muted,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

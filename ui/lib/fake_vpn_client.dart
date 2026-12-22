@@ -51,6 +51,12 @@ class FakeVpnClient implements VpnClient {
   @override
   Stream<VpnStatus> get statusStream => _controller.stream;
 
+  @override
+  bool get canControl => true;
+
+  @override
+  String? get controlDisabledReason => null;
+
   /// Emits an arbitrary status snapshot to listeners.
   void emit(VpnStatus status) {
     _status = status;
