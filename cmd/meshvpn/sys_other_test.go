@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"meshvpn.local/client/engine/geosplit"
@@ -105,4 +108,96 @@ func TestWriteAndRemoveBootKillSwitch(t *testing.T) {
 	if err := removeBootKillSwitch(path); err != nil {
 		t.Fatalf("second removeBootKillSwitch should be idempotent: %v", err)
 	}
+}
+
+func TestWrapPreLockError(t *testing.T) {
+	baseErr := errors.New("broken config")
+
+	t.Run("no boot kill switch leaves error untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		got := wrapPreLockError(dir, baseErr, log)
+		if !errors.Is(got, baseErr) || got.Error() != baseErr.Error() {
+			t.Fatalf("got %v, want unwrapped baseErr", got)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("unexpected log: %s", buf.String())
+		}
+	})
+
+	t.Run("empty boot kill switch leaves error untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := writeBootKillSwitch(bootKillSwitchPath(dir), ""); err != nil {
+			t.Fatal(err)
+		}
+		got := wrapPreLockError(dir, baseErr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if !errors.Is(got, baseErr) || got.Error() != baseErr.Error() {
+			t.Fatalf("got %v, want unwrapped baseErr", got)
+		}
+	})
+
+	t.Run("armed boot kill switch stays on disk and error explains recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		ksPath := bootKillSwitchPath(dir)
+		if err := writeBootKillSwitch(ksPath, "table inet meshvpn_client {}\n"); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		got := wrapPreLockError(dir, baseErr, log)
+		if !errors.Is(got, baseErr) {
+			t.Fatalf("wrapped error lost baseErr: %v", got)
+		}
+		wantRecover := "sudo meshvpn down --state-dir " + dir
+		wantFallback := "sudo nft delete table inet meshvpn_client && sudo rm -f " + ksPath
+		for _, want := range []string{ksPath, wantRecover, wantFallback} {
+			if !strings.Contains(got.Error(), want) {
+				t.Fatalf("error missing %q: %v", want, got)
+			}
+			if !strings.Contains(buf.String(), want) {
+				t.Fatalf("log missing %q: %s", want, buf.String())
+			}
+		}
+		if !strings.Contains(buf.String(), "level=ERROR") {
+			t.Fatalf("expected ERROR log level, got: %s", buf.String())
+		}
+		if _, err := os.Stat(ksPath); err != nil {
+			t.Fatalf("boot kill switch file must remain armed on disk: %v", err)
+		}
+	})
+
+	t.Run("cmdUp broken paths keeps boot kill switch and records recovery in status", func(t *testing.T) {
+		dir := t.TempDir()
+		ksPath := bootKillSwitchPath(dir)
+		if err := writeBootKillSwitch(ksPath, "table inet meshvpn_client {}\n"); err != nil {
+			t.Fatal(err)
+		}
+		badPaths := filepath.Join(dir, "paths.json")
+		if err := os.WriteFile(badPaths, []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		err := cmdUp([]string{"--paths", badPaths, "--state-dir", dir}, &stderr)
+		if err == nil {
+			t.Fatal("expected cmdUp to fail on broken paths.json")
+		}
+		wantRecover := "sudo meshvpn down --state-dir " + dir
+		if !strings.Contains(err.Error(), wantRecover) {
+			t.Fatalf("cmdUp error missing %q: %v", wantRecover, err)
+		}
+		if !strings.Contains(stderr.String(), wantRecover) {
+			t.Fatalf("cmdUp stderr missing %q: %s", wantRecover, stderr.String())
+		}
+		statusBytes, rerr := os.ReadFile(statusFilePath(dir))
+		if rerr != nil {
+			t.Fatalf("read status file: %v", rerr)
+		}
+		if !strings.Contains(string(statusBytes), wantRecover) {
+			t.Fatalf("status.json missing %q: %s", wantRecover, statusBytes)
+		}
+		if _, serr := os.Stat(ksPath); serr != nil {
+			t.Fatalf("boot kill switch file must not be removed on pre-lock failure: %v", serr)
+		}
+	})
 }

@@ -130,6 +130,8 @@ func (f *sysFlags) down(ctx context.Context) error {
 	return winsession.Down(ctx, sysexec.Exec{}, wfp.Firewall{}, *f.state)
 }
 
+func bootKillSwitchRecovery(string) (string, string, bool) { return "", "", false }
+
 func cleanupBootState(string) error { return nil }
 
 func isSystemStopping(context.Context) bool { return false }

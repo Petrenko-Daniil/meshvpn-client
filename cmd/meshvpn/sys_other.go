@@ -73,6 +73,15 @@ func removeBootKillSwitch(path string) error {
 	return nil
 }
 
+func bootKillSwitchRecovery(stateDir string) (path, fallback string, armed bool) {
+	p := bootKillSwitchPath(stateDir)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() || st.Size() == 0 {
+		return "", "", false
+	}
+	return p, fmt.Sprintf("sudo nft delete table inet %s && sudo rm -f %s", killswitch.DefaultTable, p), true
+}
+
 func cleanupBootState(stateDir string) error {
 	return removeBootKillSwitch(bootKillSwitchPath(stateDir))
 }

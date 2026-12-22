@@ -16,6 +16,9 @@
 #   - /etc/meshvpn/no-boot-lock does NOT exist (recovery escape hatch)
 #   - meshvpn.service is enabled (multi-user.target.wants symlink exists)
 # Has no ExecStop so shutdown leaves the table armed until power-off.
+# If `meshvpn up` fails before locking (e.g. broken or rejected config/bundle),
+# this block intentionally stays armed (fail-closed, no silent leak) and `up`
+# logs the exact recovery command.
 #
 # Recovery if stuck offline:
 #   sudo meshvpn down

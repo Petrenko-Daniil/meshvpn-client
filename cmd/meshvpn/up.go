@@ -95,15 +95,18 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 			pathsExplicit = true
 		}
 	})
+	log := newLogger(stderr, *kf.logLevel)
+	stateDirPath := resolveStateDir(*stateDir)
+	preLockFail := func(err error) error {
+		return wrapPreLockError(stateDirPath, err, log)
+	}
 	if err := sf.validate(); err != nil {
-		return err
+		return preLockFail(err)
 	}
 	overrideRules, err := loadRulesFile(*rulesFile)
 	if err != nil {
-		return err
+		return preLockFail(err)
 	}
-	log := newLogger(stderr, *kf.logLevel)
-	stateDirPath := resolveStateDir(*stateDir)
 	fromBundle := !pathsExplicit && (*bundleFile != "" || enroll.NewStore(stateDirPath).HasActiveBundle())
 	startSeq := activeSeq(stateDirPath)
 	cfg, cfgSeq, softExpiryAt, err := loadUpConfigMeta(upConfigOptions{
@@ -115,6 +118,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		DeviceID:      *deviceID,
 	}, log)
 	if err != nil {
+		err = preLockFail(err)
 		newStatusWriter(stateDirPath, "tun", nil, startSeq, log).finish(err)
 		return err
 	}
@@ -126,18 +130,18 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	}
 	eps, err := cfg.Endpoints()
 	if err != nil {
-		return err
+		return preLockFail(err)
 	}
 	lanPrefixes, err := parseLAN(*lan, sf.tunName())
 	if err != nil {
-		return err
+		return preLockFail(err)
 	}
 	// Geo-split lists are read here, before anything changes on the host:
 	// a broken list fails the start instead of leaving a half-configured
 	// session.
 	s, err := sf.newSystem(eps, lanPrefixes, *inbound, log)
 	if err != nil {
-		return err
+		return preLockFail(err)
 	}
 	geo := s.geo
 	tunCfg := &engine.TUNConfig{
@@ -148,7 +152,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		GeoSplit:  geo.engine(),
 	}
 	if err := engine.ValidateLocalRules(tunCfg, overrideRules); err != nil {
-		return err
+		return preLockFail(err)
 	}
 	sys := func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), sysTimeout)
@@ -164,7 +168,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	err = s.Lock(ctx)
 	cancel()
 	if err != nil {
-		return err
+		return preLockFail(err)
 	}
 	if s.saveBootKillSwitch != nil {
 		if berr := s.saveBootKillSwitch(stateDirPath); berr != nil {
@@ -286,6 +290,35 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	}
 	log.Info("down", "dropped_events", eng.Dropped(), "kill_switch_kept", keepKillSwitch)
 	return nil
+}
+
+// wrapPreLockError keeps the early-boot kill switch armed (fail-closed) when
+// `meshvpn up` fails before Lock (for example on a broken or rejected config
+// or bundle): removing it automatically would leak traffic silently. When a
+// non-empty boot kill switch file exists in stateDir, it logs the condition at
+// error level and wraps err with exact recovery commands.
+func wrapPreLockError(stateDir string, err error, log *slog.Logger) error {
+	if err == nil {
+		return nil
+	}
+	bootPath, fallbackCmd, armed := bootKillSwitchRecovery(stateDir)
+	if !armed {
+		return err
+	}
+	recoverCmd := "sudo meshvpn down"
+	if stateDir != enroll.DefaultStateDir() {
+		recoverCmd = fmt.Sprintf("sudo meshvpn down --state-dir %s", stateDir)
+	}
+	if log != nil {
+		log.Error("startup failed before lock; early-boot kill switch stays armed (fail-closed, host remains offline)",
+			"err", err.Error(),
+			"boot_killswitch", bootPath,
+			"recover", recoverCmd,
+			"fallback", fallbackCmd,
+		)
+	}
+	return fmt.Errorf("%w (early-boot kill switch %s stays armed to avoid silent leaks; host remains offline until fixed or you run '%s'; fallback: '%s')",
+		err, bootPath, recoverCmd, fallbackCmd)
 }
 
 // systemStoppingCheck reports whether the OS is currently shutting down or

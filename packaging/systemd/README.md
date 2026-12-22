@@ -21,11 +21,15 @@ will still remove `inet meshvpn_client`.
 
 ## No network after reboot (recovery)
 
-If the machine comes up offline (for example after a broken config, manual `meshvpn up`
-crash, or downgrade):
+If the machine comes up offline (for example after a broken or rejected config/bundle,
+manual `meshvpn up` crash, or downgrade), this is intentional fail-closed behaviour:
+`meshvpn up` never silently drops an armed early-boot kill switch on startup failure,
+because doing so would leak traffic. Instead it logs an `ERROR` with the exact recovery
+command (including `--state-dir` when non-default) and records it in `meshvpn status`:
 
 ```sh
 # 1. Preferred: remove the kill switch, routes, DNS rules, and killswitch.nft
+#    (add --state-dir DIR if the service uses a custom --state-dir)
 sudo meshvpn down
 
 # 2. If the meshvpn binary is unavailable or broken:
