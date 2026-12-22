@@ -83,9 +83,10 @@ func (h *recoverySocksHop) startAcceptLocked(ln net.Listener) {
 			}
 			h.mu.Lock()
 			if h.closed || h.killed {
+				closed := h.closed
 				h.mu.Unlock()
 				resetTCP(c)
-				if h.closed {
+				if closed {
 					return
 				}
 				continue
@@ -546,9 +547,10 @@ func (g *tcpToggleGate) startLocked(ln net.Listener) {
 			}
 			g.mu.Lock()
 			if g.closed || g.paused {
+				closed := g.closed
 				g.mu.Unlock()
 				resetTCP(c)
-				if g.closed {
+				if closed {
 					return
 				}
 				continue

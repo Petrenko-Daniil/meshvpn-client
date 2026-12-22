@@ -412,6 +412,9 @@ func newAgent(log *slog.Logger, cfg *pathconf.File, kcfg path.Config, tel *agent
 			sw.noteTransition(t)
 			sw.refresh()
 		},
+		OnVerified: func(path.PathID) {
+			sw.refresh()
+		},
 		OnTrace: func(recs []path.TraceRecord, dropped uint64) {
 			if !log.Enabled(context.Background(), slog.LevelDebug) {
 				return

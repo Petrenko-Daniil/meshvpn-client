@@ -82,6 +82,10 @@ type Config struct {
 	// It lets an embedding measurement service (issue #9) record the same
 	// probes the client uses for path selection.
 	OnProbe func(ProbeEvent)
+	// OnVerified, if set, is called (outside the kernel lock, from the event
+	// goroutine) when a path transitions from unverified to verified (via
+	// ConnOpened or a successful probe). It must not block.
+	OnVerified func(path.PathID)
 }
 
 // ProbeClass is the coarse outcome of one probe.
@@ -391,10 +395,20 @@ func (a *Agent) Primary(key string) path.PathID {
 	return p.Primary(key)
 }
 
+func (a *Agent) pathVerifiedLocked(id path.PathID) bool {
+	for _, info := range a.k.Status() {
+		if info.Path == id {
+			return info.Verified
+		}
+	}
+	return false
+}
+
 func (a *Agent) observe(ev path.Event) {
 	now := a.clock.Now()
 	ev.At = time.UnixMilli(now).UTC()
 	var probe *ProbeEvent
+	var verified path.PathID
 	a.mu.Lock()
 	switch {
 	case ev.ConnOpened != nil:
@@ -412,8 +426,27 @@ func (a *Agent) observe(ev path.Event) {
 			probe.Duration = time.Duration(max(now-start, 0)) * time.Millisecond
 		}
 	}
+	var verifyPath path.PathID
+	var wasVerified bool
+	if a.cfg.OnVerified != nil {
+		switch {
+		case ev.ConnOpened != nil:
+			verifyPath = ev.ConnOpened.Path
+		case ev.ProbeResult != nil && ev.ProbeResult.OK:
+			verifyPath = ev.ProbeResult.Path
+		}
+		if verifyPath != "" {
+			wasVerified = a.pathVerifiedLocked(verifyPath)
+		}
+	}
 	a.k.Observe(ev)
+	if verifyPath != "" && !wasVerified && a.pathVerifiedLocked(verifyPath) {
+		verified = verifyPath
+	}
 	a.mu.Unlock()
+	if verified != "" {
+		a.cfg.OnVerified(verified)
+	}
 	if probe != nil {
 		a.cfg.OnProbe(*probe)
 	}
