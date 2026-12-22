@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -628,5 +629,90 @@ func TestDoctorLocalRules(t *testing.T) {
 	}
 	if got := doctorCheckByName(t, cliRep, "local_rules"); got.Status != doctorFail {
 		t.Fatalf("cli local_rules=%+v, want fail", got)
+	}
+}
+
+func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
+	dir, f, auth, tok := setupDoctorEnrolledDir(t, 42)
+	key, err := enroll.LoadKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind and immediately close a loopback port so default doctor probes fail
+	// fast offline (ECONNREFUSED) without touching any external network.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	store := enroll.NewStore(dir)
+	st, err := store.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.URL = "https://" + closedAddr + "/v1?token=should-never-appear"
+	st.Authorities = []enroll.Authority{auth}
+	if err := store.SaveState(st); err != nil {
+		t.Fatal(err)
+	}
+
+	rulesPath := filepath.Join(t.TempDir(), "secret-cli-rules.json")
+	if err := os.WriteFile(rulesPath, []byte(`{
+		"version": 1,
+		"rules": [
+			{"id": "cli-secret-rule", "domain_suffix": ["private.secret.example"], "ip_cidr": ["192.0.2.0/24"], "action": "direct"}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var docOut, docErr bytes.Buffer
+	_ = dispatch([]string{"doctor", "--state-dir", dir, "--rules", rulesPath, "--timeout", "200ms", "--json"}, &docOut, &docErr)
+	var docRep doctorReport
+	if err := json.Unmarshal(docOut.Bytes(), &docRep); err != nil {
+		t.Fatalf("invalid doctor --json output %q: %v", docOut.String(), err)
+	}
+
+	var statOut, statErr bytes.Buffer
+	if code := dispatch([]string{"status", "--state-dir", dir, "--json"}, &statOut, &statErr); code != 0 {
+		t.Fatalf("status --json exit %d: %s", code, statErr.String())
+	}
+	var statRep statusReport
+	if err := json.Unmarshal(statOut.Bytes(), &statRep); err != nil {
+		t.Fatalf("invalid status --json output %q: %v", statOut.String(), err)
+	}
+
+	forbidden := []string{
+		tok,
+		hex.EncodeToString(key.Private[:]),
+		hex.EncodeToString(key.Public[:]),
+		hex.EncodeToString(f.netID[:]),
+		hex.EncodeToString(f.deviceID),
+		auth.URL,
+		auth.PinKey,
+		auth.PinID,
+		closedAddr,
+		"127.0.0.1",
+		"198.51.100.42",
+		"www.example.com",
+		"should-never-appear",
+		"cli-secret-rule",
+		"private.secret.example",
+		"192.0.2.0/24",
+		rulesPath,
+		"secret-cli-rules.json",
+	}
+	for label, out := range map[string]string{
+		"doctor --json": docOut.String(),
+		"status --json": statOut.String(),
+	} {
+		for _, s := range forbidden {
+			if strings.Contains(out, s) {
+				t.Fatalf("%s leaked forbidden value %q:\n%s", label, s, out)
+			}
+		}
 	}
 }
