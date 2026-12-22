@@ -334,11 +334,11 @@ func (a *Agent) Start(dp path.Dataplane) error {
 	if a.tel != nil {
 		initInfos = a.k.Status()
 	}
+	a.wg.Add(2)
 	a.mu.Unlock()
 	if a.tel != nil {
 		a.recordStart(specs, initInfos)
 	}
-	a.wg.Add(2)
 	go a.eventLoop(ctx)
 	go a.tickLoop(ctx)
 	return nil

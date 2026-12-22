@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"meshvpn.local/client/telemetry"
 	"meshvpn.local/core/path"
 )
 
@@ -71,5 +73,81 @@ func TestProbeStartsExpireAfterBackwardClockJump(t *testing.T) {
 	a.execute(ctx, path.Action{Kind: path.ActProbe, Path: "A", Probe: path.ProbeSpec{ID: 2}})
 	if _, ok := a.probeStarts[1]; ok || len(a.probeStarts) != 1 {
 		t.Fatalf("stale probe start survived backward clock jump: %v", a.probeStarts)
+	}
+}
+
+type blockingMonoClock struct {
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingMonoClock) Now() time.Time { return time.Now().UTC().Round(0) }
+func (c *blockingMonoClock) Mono() time.Duration {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return 0
+}
+
+// TestStopWaitsForStartTelemetryAndLoops reproduces the race where Stop
+// returns before Start calls a.wg.Add(2) and launches eventLoop/tickLoop
+// (while Start is inside recordStart after releasing a.mu with a.ready=true).
+func TestStopWaitsForStartTelemetryAndLoops(t *testing.T) {
+	clk := &blockingMonoClock{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	rec, err := telemetry.Open(telemetry.Config{
+		Dir:   t.TempDir(),
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+
+	a := New(Config{
+		TickInterval: 5 * time.Millisecond,
+		Telemetry: &TelemetryConfig{
+			Recorder:          rec,
+			Mode:              "proxy",
+			DisableNetMonitor: true,
+		},
+	}, cands())
+	dp := newFakeDP()
+	defer dp.shutdown()
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- a.Start(dp)
+	}()
+	select {
+	case <-clk.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not enter recordStart")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		close(clk.release)
+		<-startDone
+		t.Fatal("Stop returned while Start was still in recordStart before launching eventLoop/tickLoop")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(clk.release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after recordStart finished")
+	}
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 }
