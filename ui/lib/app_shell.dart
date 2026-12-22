@@ -80,6 +80,16 @@ class AppShell extends StatelessWidget {
                         const SizedBox(width: 6),
                         Expanded(
                           child: _NavTab(
+                            key: const Key('nav_rules_tab'),
+                            label: s.navRules,
+                            glyphKind: NavGlyphKind.diagnostics,
+                            selected: activePage == AppPage.rules,
+                            onPressed: () => onPageSelected(AppPage.rules),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _NavTab(
                             key: const Key('nav_settings_tab'),
                             label: s.navSettings,
                             glyphKind: NavGlyphKind.settings,

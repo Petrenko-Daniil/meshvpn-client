@@ -151,6 +151,60 @@ class AppStrings {
       ? 'Путь к файлу от --explain-log для вызова meshvpn explain --json.'
       : 'Path written by --explain-log passed to meshvpn explain --json.';
   String get explainLogPlaceholder => '/path/to/explain.json';
+
+  String get navRules => isRussian ? 'Правила' : 'Rules';
+  String get rulesTitle => isRussian ? 'Локальные правила' : 'Local rules';
+  String get rulesSubtitle => isRussian
+      ? 'Проверка файла локальных правил без запуска клиента.'
+      : 'Check a local rules file without starting the client.';
+  String get rulesPathLabel =>
+      isRussian ? 'Путь к файлу правил' : 'Rules file path';
+  String get rulesPathHint => isRussian
+      ? 'Например: /path/to/rules.json'
+      : 'For example: /path/to/rules.json';
+  String get rulesQueryLabel => isRussian
+      ? 'Проверить домен или IP (необязательно)'
+      : 'Test a domain or IP (optional)';
+  String get rulesQueryHint => isRussian
+      ? 'Например: example.com или 192.0.2.10'
+      : 'For example: example.com or 192.0.2.10';
+  String get rulesCheckAction => isRussian ? 'Проверить' : 'Check';
+  String get rulesChecking => isRussian ? 'Проверка…' : 'Checking…';
+  String get rulesEmptyHint => isRussian
+      ? 'Введите путь к файлу правил и нажмите «Проверить».'
+      : 'Enter a rules file path and press Check.';
+  String get rulesConnectDisabled => isRussian
+      ? 'Подключение на этом экране отключено: выполняется только проверка правил.'
+      : 'Connect is disabled on this screen: only rules are checked.';
+  String get rulesValidTitle =>
+      isRussian ? 'Файл правил корректен' : 'Rules file is valid';
+  String get rulesErrorTitle =>
+      isRussian ? 'Проверка не пройдена' : 'Rules check failed';
+  String get rulesErrorHint => isRussian
+      ? 'Файл не принят. Исправьте ошибки ниже и проверьте снова.'
+      : 'The file was not accepted. Fix the errors below and check again.';
+  String get rulesVersionLabel => isRussian ? 'Версия' : 'Version';
+  String get rulesCountLabel => isRussian ? 'Правил' : 'Rules';
+  String get rulesDirectLabel => isRussian ? 'Напрямую' : 'Direct';
+  String get rulesTunnelLabel => isRussian ? 'Через туннель' : 'Tunnel';
+  String get rulesDomainsLabel =>
+      isRussian ? 'Суффиксы доменов' : 'Domain suffixes';
+  String get rulesCidrsLabel => isRussian ? 'Диапазоны CIDR' : 'CIDR ranges';
+  String get rulesTestTitle => isRussian ? 'Результат проверки' : 'Test result';
+  String get rulesNoMatch => isRussian
+      ? 'Ни одно правило не подошло: действует маршрутизация по умолчанию.'
+      : 'No rule matches: default routing applies.';
+  String get rulesQueryLabelRow => isRussian ? 'Проверено' : 'Tested';
+  String get rulesRuleLabel => isRussian ? 'Правило' : 'Rule';
+  String get rulesRuleIdLabel => isRussian ? 'ID правила' : 'Rule ID';
+  String get rulesActionLabel => isRussian ? 'Действие' : 'Action';
+  String get rulesMatchKindLabel => isRussian ? 'Тип совпадения' : 'Match kind';
+  String get rulesSourceLabel => isRussian ? 'Источник' : 'Source';
+  String rulesActionName(String action) => switch (action) {
+        'direct' => isRussian ? 'напрямую' : 'direct',
+        'tunnel' => isRussian ? 'через туннель' : 'tunnel',
+        _ => action,
+      };
   String get diagnosticsRefreshAction => isRussian ? 'Обновить' : 'Refresh';
   String get diagnosticsLoading =>
       isRussian ? 'Загрузка снимка...' : 'Loading snapshot...';

@@ -6,6 +6,7 @@ enum AppPage {
   status,
   diagnostics,
   importBundle,
+  rules,
   settings,
 }
 

@@ -5,6 +5,8 @@ import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/diagnostics_screen.dart';
 import 'package:meshvpn_ui/enroll_client.dart';
+import 'package:meshvpn_ui/rules_client.dart';
+import 'package:meshvpn_ui/rules_screen.dart';
 import 'package:meshvpn_ui/explain_client.dart';
 import 'package:meshvpn_ui/fake_vpn_client.dart';
 import 'package:meshvpn_ui/import_bundle_screen.dart';
@@ -243,6 +245,9 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
         ),
       AppPage.importBundle => ImportBundleScreen(
           enrollClient: _enrollClient,
+        ),
+      AppPage.rules => RulesScreen(
+          client: RulesClient(binaryPath: _settings.binaryPath),
         ),
       AppPage.settings => SettingsScreen(
           settings: _settings,
