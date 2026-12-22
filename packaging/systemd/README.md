@@ -3,7 +3,7 @@
 This archive contains:
 
 - `meshvpn` — MeshVPN client binary (`linux/amd64`)
-- `meshvpn.service` — hardened `systemd` unit (`Type=notify`, `CAP_NET_ADMIN` only)
+- `meshvpn.service` — hardened `systemd` unit (`Type=notify`, `CAP_NET_ADMIN` + `CAP_NET_RAW`)
 - `install.sh` — idempotent installer (supports `DESTDIR` and `--dry-run`)
 - `uninstall.sh` — idempotent uninstaller that removes routes, nftables, TUN, and DNS state
 - `README.md` — this guide

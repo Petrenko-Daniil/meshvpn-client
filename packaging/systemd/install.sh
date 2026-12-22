@@ -39,7 +39,7 @@ usage() {
 Usage:
   install.sh [options]
 
-Installs the meshvpn binary, hardened systemd unit (CAP_NET_ADMIN only),
+Installs the meshvpn binary, hardened systemd unit (CAP_NET_ADMIN + CAP_NET_RAW),
 config/state directories, and optional ExecStart drop-in based on real
 `meshvpn up` flags. Safe to re-run (idempotent).
 

@@ -40,11 +40,13 @@ RuntimeDirectory=meshvpn
 RuntimeDirectoryMode=0750
 ConfigurationDirectory=meshvpn
 
-# Hardening. Only CAP_NET_ADMIN is needed (TUN /dev/net/tun, nftables netlink,
-# policy routing/routes, and SO_MARK). No raw sockets or privileged port binds
-# are used (port-53 DNS is hijacked inside the TUN).
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+# Hardening. CAP_NET_ADMIN covers TUN (/dev/net/tun), nftables netlink,
+# policy routing/routes, and SO_MARK. CAP_NET_RAW is kept for default
+# geo-split ICMP echo forwarding (sing-tun/ping opens SOCK_RAW IPPROTO_ICMP;
+# its SOCK_DGRAM fallback fails when net.ipv4.ping_group_range excludes gid 0).
+# CAP_NET_BIND_SERVICE is not needed (port-53 DNS is hijacked inside the TUN).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
