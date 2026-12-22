@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -160,11 +162,15 @@ func (c *Config) setDefaults() {
 
 // Engine is one embedded engine instance. It implements path.Dataplane.
 type Engine struct {
-	cfg     Config
-	box     *boxInstance
-	mesh    *meshOutbound
-	proxy   string
-	control string
+	cfg         Config
+	box         *boxInstance
+	mesh        *meshOutbound
+	proxy       string
+	control     string
+	listenSpec  string
+	controlSpec string
+	autoListen  bool
+	autoControl bool
 
 	ids    atomic.Uint64 // conn, socket and probe ids share one counter
 	evMu   sync.RWMutex
@@ -174,6 +180,8 @@ type Engine struct {
 	dropped atomic.Uint64
 
 	lifeMu       sync.Mutex
+	started      bool
+	pendingSpecs []path.PathSpec
 	shuttingDown bool
 	probeCtx     context.Context
 	stopProbes   context.CancelFunc
@@ -196,19 +204,23 @@ func New(cfg Config) (*Engine, error) {
 		}
 	}
 	listen := ""
+	autoListen := false
 	if cfg.Listen != "" {
 		var err error
-		if listen, err = resolveListen(cfg.Listen); err != nil {
+		if listen, autoListen, err = resolveListen(cfg.Listen); err != nil {
 			return nil, err
 		}
 	}
 	control := ""
+	controlSpec := ""
+	autoControl := false
 	if c := cfg.Control; c != nil {
 		if c.Username == "" || c.Password == "" {
 			return nil, errors.New("engine: control proxy needs credentials")
 		}
+		controlSpec = c.Listen
 		var err error
-		if control, err = resolveListen(c.Listen); err != nil {
+		if control, autoControl, err = resolveListen(c.Listen); err != nil {
 			return nil, err
 		}
 		host, _, _ := net.SplitHostPort(control)
@@ -221,12 +233,16 @@ func New(cfg Config) (*Engine, error) {
 	}
 	probeCtx, stopProbes := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:        cfg,
-		proxy:      listen,
-		control:    control,
-		events:     make(chan path.Event, cfg.EventBuffer),
-		probeCtx:   probeCtx,
-		stopProbes: stopProbes,
+		cfg:         cfg,
+		proxy:       listen,
+		control:     control,
+		listenSpec:  cfg.Listen,
+		controlSpec: controlSpec,
+		autoListen:  autoListen,
+		autoControl: autoControl,
+		events:      make(chan path.Event, cfg.EventBuffer),
+		probeCtx:    probeCtx,
+		stopProbes:  stopProbes,
 	}
 	b, m, err := newBox(e, listen)
 	if err != nil {
@@ -260,23 +276,29 @@ func (t *TUNConfig) validate() error {
 	return nil
 }
 
+const listenBindAttempts = 8
+
+func isAddrInUse(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "address already in use")
+}
+
 // resolveListen replaces port 0 with a free port so that the address is
-// known before sing-box binds it.
-func resolveListen(addr string) (string, error) {
+// known before sing-box binds it. auto reports whether port 0 was requested.
+func resolveListen(addr string) (resolved string, auto bool, err error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", fmt.Errorf("engine: listen %q: %w", addr, err)
+		return "", false, fmt.Errorf("engine: listen %q: %w", addr, err)
 	}
 	if port != "0" {
-		return addr, nil
+		return addr, false, nil
 	}
 	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
-		return "", fmt.Errorf("engine: pick listen port: %w", err)
+		return "", false, fmt.Errorf("engine: pick listen port: %w", err)
 	}
 	a := l.Addr().String()
 	_ = l.Close()
-	return a, nil
+	return a, true, nil
 }
 
 // ProxyAddr is the address of the local mixed (SOCKS5/HTTP) inbound, or ""
@@ -286,9 +308,12 @@ func (e *Engine) ProxyAddr() string { return e.proxy }
 // ControlAddr is the address of the control proxy, or "" if there is none.
 func (e *Engine) ControlAddr() string { return e.control }
 
-// Start starts the box and the sampling loop.
+// Start starts the box and the sampling loop. If an auto-picked (port 0)
+// mixed or control inbound port was claimed before sing-box bound it, Start
+// picks a fresh free port and rebuilds the box up to listenBindAttempts times.
+// An explicit non-zero port fails immediately.
 func (e *Engine) Start() error {
-	if err := e.box.start(); err != nil {
+	if err := e.startBox(); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -306,6 +331,65 @@ func (e *Engine) Start() error {
 		defer close(done)
 		e.mesh.monitor(ctx, e.cfg.SampleInterval)
 	}()
+	return nil
+}
+
+func (e *Engine) startBox() error {
+	for attempt := range listenBindAttempts {
+		err := e.box.start()
+		if err == nil {
+			e.lifeMu.Lock()
+			e.started = true
+			e.pendingSpecs = nil
+			e.lifeMu.Unlock()
+			return nil
+		}
+		if !isAddrInUse(err) || attempt+1 == listenBindAttempts {
+			return err
+		}
+		msg := err.Error()
+		retryListen := e.autoListen && strings.Contains(msg, "inbound/mixed["+mixedTag+"]")
+		retryControl := e.autoControl && strings.Contains(msg, "inbound/mixed["+controlTag+"]")
+		if !retryListen && !retryControl {
+			return err
+		}
+		_ = e.box.close()
+		listen := e.proxy
+		if retryListen {
+			p, _, pErr := resolveListen(e.listenSpec)
+			if pErr != nil {
+				return pErr
+			}
+			listen = p
+		}
+		control := e.control
+		if retryControl {
+			p, _, pErr := resolveListen(e.controlSpec)
+			if pErr != nil {
+				return pErr
+			}
+			control = p
+			cc := *e.cfg.Control
+			cc.Listen = control
+			e.cfg.Control = &cc
+		}
+		b, m, bErr := newBox(e, listen)
+		if bErr != nil {
+			return bErr
+		}
+		e.lifeMu.Lock()
+		pending := e.pendingSpecs
+		e.lifeMu.Unlock()
+		if len(pending) > 0 {
+			if pErr := m.ensurePaths(pending); pErr != nil {
+				_ = b.close()
+				return pErr
+			}
+		}
+		e.box, e.mesh = b, m
+		e.proxy = listen
+		e.control = control
+	}
 	return nil
 }
 
@@ -367,7 +451,15 @@ func (e *Engine) Events() <-chan path.Event { return e.events }
 
 // EnsurePaths implements path.Dataplane.
 func (e *Engine) EnsurePaths(_ context.Context, specs []path.PathSpec) error {
-	return e.mesh.ensurePaths(specs)
+	if err := e.mesh.ensurePaths(specs); err != nil {
+		return err
+	}
+	e.lifeMu.Lock()
+	if !e.started {
+		e.pendingSpecs = slices.Clone(specs)
+	}
+	e.lifeMu.Unlock()
+	return nil
 }
 
 // Probe implements path.Dataplane. The result arrives as a ProbeResult event.

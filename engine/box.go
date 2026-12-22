@@ -25,6 +25,9 @@ type boxInstance struct {
 	box *meshbox.Box
 }
 
+// mixedTag is the tag of the optional mixed (SOCKS5/HTTP) inbound.
+const mixedTag = "in"
+
 // tunTag is the tag of the optional TUN inbound.
 const tunTag = "tun"
 
@@ -71,7 +74,7 @@ func boxConfig(c *Config, listen string) (map[string]any, error) {
 			return nil, fmt.Errorf("engine: listen port: %w", err)
 		}
 		inbounds = append(inbounds, map[string]any{
-			"type": "mixed", "tag": "in", "listen": host, "listen_port": port,
+			"type": "mixed", "tag": mixedTag, "listen": host, "listen_port": port,
 		})
 	}
 	route := map[string]any{"final": meshTag}
