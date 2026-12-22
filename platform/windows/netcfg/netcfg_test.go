@@ -24,6 +24,13 @@ func TestDefaultGateway(t *testing.T) {
 	if _, err := DefaultGateway(ifs[:3], "mvtun0"); err == nil {
 		t.Fatal("no gateway accepted")
 	}
+	cg := CurrentGateway(ifs, "mvtun0")
+	if !cg.Present || cg.IfIndex != 7 || cg.Iface != "Wi-Fi" || cg.NextHop != gw || cg.Metric != 35 {
+		t.Fatalf("CurrentGateway: %+v", cg)
+	}
+	if CurrentGateway(ifs[:3], "mvtun0").Present {
+		t.Fatal("expected Present=false when no gateway exists")
+	}
 	if i, err := Find(ifs, "Ethernet"); err != nil || i.Index != 5 {
 		t.Fatalf("find: %+v %v", i, err)
 	}

@@ -115,6 +115,132 @@ func TestNetnsSessionSIGKILLRecovery(t *testing.T) {
 	assertCleanState(ctx, t, r, k)
 }
 
+const sessionWAN2 = "mvwan1"
+
+// TestNetnsSessionGatewaySwitchAndRecover simulates a Wi-Fi switch (default
+// gateway moving from mvwan0 to mvwan1) and wiped policy rules / routing table
+// (as NetworkManager or suspend/resume can do) inside an unprivileged user+net
+// namespace. It verifies that:
+//   - CurrentGateway detects the change (interface and gateway IP),
+//   - Recover restores policy rules and table 19798 without touching or
+//     recreating the nftables kill switch table (same handle, fail-closed),
+//   - unmarked traffic routes via mvtun0 and fwmark-tagged traffic routes via
+//     the new gateway mvwan1.
+func TestNetnsSessionGatewaySwitchAndRecover(t *testing.T) {
+	if os.Getenv(envSessionNetns) == "" {
+		runSessionInNetns(t, "^TestNetnsSessionGatewaySwitchAndRecover$")
+		return
+	}
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(sessionReadyTok)
+
+	for _, args := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"link", "add", sessionWAN, "type", "dummy"},
+		{"addr", "add", "192.0.2.2/24", "dev", sessionWAN},
+		{"link", "set", sessionWAN, "up"},
+		{"route", "add", "default", "via", "192.0.2.1", "dev", sessionWAN, "metric", "100"},
+		{"link", "add", sessionWAN2, "type", "dummy"},
+		{"addr", "add", "198.51.100.2/24", "dev", sessionWAN2},
+		{"link", "set", sessionWAN2, "up"},
+		{"link", "add", sessionTUN, "type", "dummy"},
+		{"addr", "add", "198.18.0.1/29", "dev", sessionTUN},
+		{"link", "set", sessionTUN, "up"},
+	} {
+		if _, err := r.Run(ctx, "", "ip", args...); err != nil {
+			t.Fatalf("ip %v: %v", args, err)
+		}
+	}
+
+	s := &Session{Runner: r, Config: netnsSessionConfig()}
+	if err := s.Lock(ctx); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = Down(ctx, r, Config{TUN: sessionTUN, Mark: sessionMark}) })
+
+	// Capture kill switch table handle so we can prove Recover never replaced or deleted it.
+	handleBefore, err := r.Run(ctx, "", "nft", "-a", "list", "table", "inet", killswitch.DefaultTable)
+	if err != nil {
+		t.Fatalf("nft list table: %v", err)
+	}
+	if !strings.Contains(handleBefore, "policy drop") {
+		t.Fatalf("kill switch missing policy drop:\n%s", handleBefore)
+	}
+	tableHandle := ""
+	for _, line := range strings.Split(handleBefore, "\n") {
+		if strings.Contains(line, "table inet "+killswitch.DefaultTable) {
+			tableHandle = strings.TrimSpace(line)
+			break
+		}
+	}
+	if tableHandle == "" {
+		t.Fatalf("could not extract table handle from:\n%s", handleBefore)
+	}
+
+	gw1, err := s.CurrentGateway()
+	if err != nil {
+		t.Fatalf("CurrentGateway initial: %v", err)
+	}
+	if !gw1.Present || gw1.Iface != sessionWAN || gw1.NextHop != netip.MustParseAddr("192.0.2.1") {
+		t.Fatalf("unexpected initial gateway: %+v", gw1)
+	}
+
+	// Simulate Wi-Fi switch: default route moves to mvwan1 (198.51.100.1).
+	if _, err := r.Run(ctx, "", "ip", "route", "del", "default", "dev", sessionWAN); err != nil {
+		t.Fatalf("del old default: %v", err)
+	}
+	if _, err := r.Run(ctx, "", "ip", "route", "add", "default", "via", "198.51.100.1", "dev", sessionWAN2, "metric", "50"); err != nil {
+		t.Fatalf("add new default: %v", err)
+	}
+	gw2, err := s.CurrentGateway()
+	if err != nil {
+		t.Fatalf("CurrentGateway after switch: %v", err)
+	}
+	if !gw2.Present || gw2.Iface != sessionWAN2 || gw2.NextHop != netip.MustParseAddr("198.51.100.1") || gw2 == gw1 {
+		t.Fatalf("gateway switch not detected: before=%+v after=%+v", gw1, gw2)
+	}
+
+	// Simulate wiped policy rules and table (e.g. NetworkManager / sleep-resume reset).
+	if err := (routes.Routes{Runner: r}).Remove(ctx, s.Config.Routes()); err != nil {
+		t.Fatalf("simulate rule wipe: %v", err)
+	}
+
+	// Recover must restore policy rules and table without deleting or recreating nft table.
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	handleAfter, err := r.Run(ctx, "", "nft", "-a", "list", "table", "inet", killswitch.DefaultTable)
+	if err != nil {
+		t.Fatalf("nft list table after Recover: %v", err)
+	}
+	if !strings.Contains(handleAfter, tableHandle) {
+		t.Fatalf("kill switch table changed during Recover:\nbefore: %s\nafter:\n%s", tableHandle, handleAfter)
+	}
+	assertRulesPresent(ctx, t, r, routes.DefaultPriority, routes.DefaultPriority-1, routes.DefaultPriority-2)
+
+	// Unmarked traffic must route via mvtun0.
+	unmarked, err := r.Run(ctx, "", "ip", "route", "get", "203.0.113.99")
+	if err != nil {
+		t.Fatalf("ip route get unmarked: %v", err)
+	}
+	if !strings.Contains(unmarked, "dev "+sessionTUN) {
+		t.Fatalf("unmarked traffic did not route via %s: %s", sessionTUN, unmarked)
+	}
+
+	// Marked outer socket traffic must bypass TUN and use the new gateway mvwan1.
+	marked, err := r.Run(ctx, "", "ip", "route", "get", "203.0.113.10", "mark", strconv.FormatUint(sessionMark, 10))
+	if err != nil {
+		t.Fatalf("ip route get marked: %v", err)
+	}
+	if !strings.Contains(marked, "dev "+sessionWAN2) || !strings.Contains(marked, "198.51.100.1") {
+		t.Fatalf("marked traffic did not route via new gateway %s (198.51.100.1): %s", sessionWAN2, marked)
+	}
+}
+
 func TestNetnsSessionHelper(t *testing.T) {
 	if os.Getenv(envSessionHelper) == "" {
 		t.Skip("helper process only")

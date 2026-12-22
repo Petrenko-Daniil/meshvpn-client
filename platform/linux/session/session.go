@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"meshvpn.local/client/platform"
@@ -132,8 +133,16 @@ func (c Config) Routes() routes.Config {
 type Session struct {
 	Runner sysexec.Runner
 	Config Config
-	// DNSMode is set by Attach.
+	// DNSMode is set by Attach and Recover.
 	DNSMode dns.Mode
+
+	mu sync.Mutex // serializes Attach, Recover, and Detach
+}
+
+// CurrentGateway returns the active physical IPv4 default gateway outside
+// s.Config.TUN.
+func (s *Session) CurrentGateway() (platform.Gateway, error) {
+	return routes.CurrentDefaultGateway(s.Config.TUN)
 }
 
 // Lock installs (or atomically replaces) the kill switch.
@@ -148,6 +157,8 @@ func (s *Session) Lock(ctx context.Context) error {
 // system resolver at it. If DNS setup fails, the routes are rolled back so
 // no orphaned policy rules remain.
 func (s *Session) Attach(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := (routes.Routes{Runner: s.Runner}).Apply(ctx, s.Config.Routes()); err != nil {
 		return err
 	}
@@ -165,9 +176,29 @@ func (s *Session) Attach(ctx context.Context) error {
 	return nil
 }
 
+// Recover re-installs the policy routing rules (including fwmark server
+// bypass) and DNS settings after a default gateway change or sleep/resume.
+// The kill switch table is never removed or overwritten (preserving live
+// bundle endpoint updates and keeping the host fail-closed throughout).
+// Unlike Attach, a transient DNS failure does not roll back the routes:
+// nftables DNAT keeps DNS fail-closed inside the tunnel until a retry
+// succeeds.
+func (s *Session) Recover(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := (routes.Routes{Runner: s.Runner}).Apply(ctx, s.Config.Routes()); err != nil {
+		return err
+	}
+	mode, err := dns.Setup(ctx, s.Runner, s.Config.TUN, []netip.Addr{s.Config.DNSAddr})
+	s.DNSMode = mode
+	return err
+}
+
 // Detach removes the resolver settings and the routing. The kill switch
 // stays: until Unlock nothing leaves outside the tunnel.
 func (s *Session) Detach(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var errs []error
 	if s.DNSMode == dns.ModeResolved {
 		errs = append(errs, dns.Resolved{Runner: s.Runner}.Revert(ctx, s.Config.TUN))

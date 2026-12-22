@@ -104,6 +104,8 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 			defer cancel()
 			return killswitch.KillSwitch{Runner: s.Runner}.Update(ctx, scfg.KillSwitch().Table, killswitchEndpoints(eps))
 		},
+		recover:     s.Recover,
+		pollGateway: s.CurrentGateway,
 	}, nil
 }
 

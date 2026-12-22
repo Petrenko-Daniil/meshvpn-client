@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -432,4 +433,110 @@ func TestAttachRollbackSurvivesCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecoverReinstallsRoutesAndDNSWithoutTouchingKillSwitch(t *testing.T) {
+	ctx := context.Background()
+	f := fakeHost(true, true, true)
+	s := &Session{Runner: f, Config: testConfig()}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if s.DNSMode != dns.ModeResolved {
+		t.Fatalf("DNSMode = %v, want resolved", s.DNSMode)
+	}
+	for _, line := range f.Lines() {
+		if strings.HasPrefix(line, "nft ") {
+			t.Fatalf("Recover must never touch nftables kill switch, got: %s", line)
+		}
+	}
+	want := []string{
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+		"ip -4 -batch -",
+		"resolvectl --no-pager status",
+		"resolvectl dns mvtun0 198.18.0.3",
+		"resolvectl domain mvtun0 ~.",
+		"resolvectl default-route mvtun0 yes",
+		"resolvectl llmnr mvtun0 no",
+		"resolvectl mdns mvtun0 no",
+		"resolvectl dnsovertls mvtun0 no",
+	}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+}
+
+func TestRecoverKeepsRoutesOnDNSFailure(t *testing.T) {
+	dnsErr := &sysexec.ExitError{Cmd: "resolvectl domain", Code: 1, Stderr: "failed"}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Name == "resolvectl" && len(c.Args) > 0 && c.Args[0] == "domain" {
+			return "", dnsErr
+		}
+		return "", nil
+	}}
+	s := &Session{Runner: f, Config: testConfig()}
+	err := s.Recover(context.Background())
+	if !errors.Is(err, dnsErr) {
+		t.Fatalf("want dns error %v, got %v", dnsErr, err)
+	}
+	// Routes must NOT be rolled back when DNS temporarily fails during recovery:
+	// nftables DNAT keeps DNS fail-closed inside the tunnel.
+	want := []string{
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+		"ip -4 -batch -",
+		"resolvectl --no-pager status",
+		"resolvectl dns mvtun0 198.18.0.3",
+		"resolvectl domain mvtun0 ~.",
+		"resolvectl revert mvtun0",
+	}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+}
+
+func TestRecoverRouteFailureLeavesKillSwitchArmed(t *testing.T) {
+	routeErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Network is down\n"}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip -4 -batch -" {
+			return "", routeErr
+		}
+		return "", nil
+	}}
+	s := &Session{Runner: f, Config: testConfig()}
+	err := s.Recover(context.Background())
+	if !errors.Is(err, routeErr) {
+		t.Fatalf("want route error %v, got %v", routeErr, err)
+	}
+	for _, line := range f.Lines() {
+		if strings.HasPrefix(line, "nft ") || strings.HasPrefix(line, "resolvectl ") {
+			t.Fatalf("unexpected call after route failure: %s", line)
+		}
+	}
+}
+
+func TestRecoverConcurrentWithDetach(_ *testing.T) {
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Name == "resolvectl" && len(c.Args) > 0 && c.Args[0] == "--no-pager" {
+			return "", &sysexec.ExitError{Cmd: c.String(), Code: 1}
+		}
+		return "", nil
+	}}
+	s := &Session{Runner: f, Config: testConfig()}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_ = s.Recover(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_ = s.Detach(context.Background())
+		}
+	}()
+	wg.Wait()
 }

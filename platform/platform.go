@@ -4,7 +4,20 @@
 // client/platform/windows (WFP, host routes, interface DNS, a service).
 package platform
 
-import "context"
+import (
+	"context"
+	"net/netip"
+)
+
+// Gateway identifies the active physical IPv4 default gateway outside the
+// TUN (used to detect network switches such as Wi-Fi roam or DHCP renewal).
+type Gateway struct {
+	IfIndex int
+	Iface   string
+	NextHop netip.Addr
+	Metric  uint32
+	Present bool
+}
 
 // Session is the leak-proof system state of one `meshvpn up`, applied in
 // this order:

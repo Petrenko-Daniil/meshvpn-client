@@ -48,6 +48,12 @@ type upSystem struct {
 	// out while it is installed (a bundle update); nil where the kill
 	// switch is fixed at Lock (Windows for now).
 	allowEndpoints func(ctx context.Context, eps []pathconf.Endpoint) error
+	// recover re-installs server bypass routes and DNS after a default
+	// gateway change or sleep/resume while keeping the kill switch armed.
+	recover func(ctx context.Context) error
+	// pollGateway returns the active physical IPv4 default gateway outside
+	// the TUN (nil where unsupported).
+	pollGateway func() (platform.Gateway, error)
 }
 
 // cmdUp is the system-wide mode (docs/CLIENT.md §12): kill switch → TUN →
@@ -208,6 +214,10 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		stateDir: stateDirPath, enabled: fromBundle, seq: startSeq,
 		tunnel: at, applier: applier, log: log,
 	})
+	stopRecover := startNetRecoverer(netRecovererSetup{
+		poll: s.pollGateway, recover: s.recover,
+		timeout: sysTimeout, status: sw, log: log,
+	})
 	// Register signal handlers before notifying systemd READY=1 so a
 	// reload/stop sent immediately after startup cannot hit the default
 	// SIGHUP disposition and kill the daemon while the kill switch is armed.
@@ -232,6 +242,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	sw.setState(statusStopping)
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
+	stopRecover()
 	stopUpdates()
 	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))

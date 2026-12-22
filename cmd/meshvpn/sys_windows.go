@@ -115,12 +115,14 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		lockAttrs = append(lockAttrs, "monitor_app", cfg.MonitorApp)
 	}
 	return &upSystem{
-		Session:   s,
-		tun:       cfg.TUN,
-		tunAddr:   cfg.TUNAddr,
-		ipv4Only:  !cfg.IPv6Tunnel,
-		lockAttrs: lockAttrs,
-		dnsMode:   func() string { return "interface " + cfg.DNSAddr.String() },
+		Session:     s,
+		tun:         cfg.TUN,
+		tunAddr:     cfg.TUNAddr,
+		ipv4Only:    !cfg.IPv6Tunnel,
+		lockAttrs:   lockAttrs,
+		dnsMode:     func() string { return "interface " + cfg.DNSAddr.String() },
+		recover:     s.Recover,
+		pollGateway: s.CurrentGateway,
 	}, nil
 }
 

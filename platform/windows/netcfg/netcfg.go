@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/sysexec"
 )
 
@@ -153,6 +154,22 @@ func DefaultGateway(ifs []Interface, tun string) (Interface, error) {
 		return Interface{}, errors.New("netcfg: no IPv4 default gateway outside the TUN")
 	}
 	return best, nil
+}
+
+// CurrentGateway returns the active IPv4 default gateway outside tun as a
+// platform.Gateway (Present is false when none is available).
+func CurrentGateway(ifs []Interface, tun string) platform.Gateway {
+	gw, err := DefaultGateway(ifs, tun)
+	if err != nil {
+		return platform.Gateway{}
+	}
+	return platform.Gateway{
+		IfIndex: gw.Index,
+		Iface:   gw.Name,
+		NextHop: gw.Gateway,
+		Metric:  gw.Metric,
+		Present: true,
+	}
 }
 
 // Find returns the adapter with the given friendly name.

@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/sysexec"
@@ -136,14 +137,29 @@ type Session struct {
 	Interfaces Interfaces
 	Config     Config
 
-	tun    netcfg.Interface // set by Attach
-	routes []netcfg.Route   // added by Attach, in order
+	mu     sync.Mutex       // serializes Attach, Recover, and Detach
+	tun    netcfg.Interface // set by Attach / Recover
+	routes []netcfg.Route   // added by Attach / Recover, in order
 }
 
 var _ platform.Session = (*Session)(nil)
 
 // TUNInterface is the TUN adapter found by Attach.
-func (s *Session) TUNInterface() netcfg.Interface { return s.tun }
+func (s *Session) TUNInterface() netcfg.Interface {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tun
+}
+
+// CurrentGateway returns the active physical IPv4 default gateway outside
+// s.Config.TUN. Present is false (err nil) when no default gateway is up.
+func (s *Session) CurrentGateway() (platform.Gateway, error) {
+	ifs, err := s.Interfaces()
+	if err != nil {
+		return platform.Gateway{}, err
+	}
+	return netcfg.CurrentGateway(ifs, s.Config.TUN), nil
+}
 
 // Lock installs (or atomically takes over) the kill switch.
 func (s *Session) Lock(context.Context) error {
@@ -153,24 +169,10 @@ func (s *Session) Lock(context.Context) error {
 	return s.Firewall.Apply(s.Config.KillSwitch(0))
 }
 
-// Attach opens the TUN in the kill switch, routes everything into it and
-// points the system resolver at it.
-func (s *Session) Attach(ctx context.Context) error {
-	c := s.Config
-	ifs, err := s.Interfaces()
-	if err != nil {
-		return err
-	}
-	tun, err := netcfg.Find(ifs, c.TUN)
-	if err != nil {
-		return err
-	}
-	if tun.Index <= 0 || tun.LUID == 0 {
-		return fmt.Errorf("session: TUN adapter %q has invalid index %d or LUID %#x", tun.Name, tun.Index, tun.LUID)
-	}
+func endpointHostAddrs(eps []wfp.Endpoint) []netip.Addr {
 	var hostAddrs []netip.Addr
 	seen := map[netip.Addr]bool{}
-	for _, e := range c.Endpoints {
+	for _, e := range eps {
 		a := e.Addr.Unmap()
 		if a.IsLoopback() || seen[a] {
 			continue
@@ -178,11 +180,24 @@ func (s *Session) Attach(ctx context.Context) error {
 		seen[a] = true
 		hostAddrs = append(hostAddrs, a)
 	}
+	return hostAddrs
+}
+
+func (s *Session) planRoutes(ifs []netcfg.Interface) (netcfg.Interface, []netcfg.Route, error) {
+	c := s.Config
+	tun, err := netcfg.Find(ifs, c.TUN)
+	if err != nil {
+		return netcfg.Interface{}, nil, err
+	}
+	if tun.Index <= 0 || tun.LUID == 0 {
+		return netcfg.Interface{}, nil, fmt.Errorf("session: TUN adapter %q has invalid index %d or LUID %#x", tun.Name, tun.Index, tun.LUID)
+	}
+	hostAddrs := endpointHostAddrs(c.Endpoints)
 	var routes []netcfg.Route
 	if len(hostAddrs) > 0 {
 		gw, err := netcfg.DefaultGateway(ifs, c.TUN)
 		if err != nil {
-			return err
+			return netcfg.Interface{}, nil, err
 		}
 		for _, a := range hostAddrs {
 			routes = append(routes, netcfg.Route{Prefix: netip.PrefixFrom(a, 32), IfIndex: gw.Index, NextHop: gw.Gateway})
@@ -192,6 +207,23 @@ func (s *Session) Attach(ctx context.Context) error {
 	routes = append(routes,
 		netcfg.Route{Prefix: netip.MustParsePrefix("0.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink},
 		netcfg.Route{Prefix: netip.MustParsePrefix("128.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink})
+	return tun, routes, nil
+}
+
+// Attach opens the TUN in the kill switch, routes everything into it and
+// points the system resolver at it.
+func (s *Session) Attach(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.Config
+	ifs, err := s.Interfaces()
+	if err != nil {
+		return err
+	}
+	tun, routes, err := s.planRoutes(ifs)
+	if err != nil {
+		return err
+	}
 	// Recorded before any is added: a crash half-way still leaves a full
 	// list for Down (including routes kept from an earlier partial Attach).
 	persisted := mergeUniqueRoutes(slices.Clone(s.routes), routes)
@@ -219,9 +251,83 @@ func (s *Session) Attach(ctx context.Context) error {
 	return netcfg.FlushDNS(ctx, s.Runner)
 }
 
+// Recover re-installs server bypass routes, split default routes, TUN metric,
+// and DNS after a default gateway change or sleep/resume without removing or
+// weakening the WFP kill switch.
+//
+// New routes are persisted in a union with prior routes and added BEFORE
+// stale routes are deleted so there is no window without a bypass route (nor
+// lost cleanup state on crash).
+func (s *Session) Recover(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.Config
+	ifs, err := s.Interfaces()
+	if err != nil {
+		return err
+	}
+	tun, newRoutes, err := s.planRoutes(ifs)
+	if err != nil {
+		return err
+	}
+	var stale []netcfg.Route
+	for _, r := range s.routes {
+		if !slices.Contains(newRoutes, r) {
+			stale = append(stale, r)
+		}
+	}
+	// Persist union before making any OS route change so Down can clean up
+	// both old and new routes if the process crashes mid-recovery.
+	persisted := mergeUniqueRoutes(slices.Clone(s.routes), newRoutes)
+	if err := saveState(c.StateFile, state{Routes: persisted}); err != nil {
+		return err
+	}
+	if tun.LUID != s.tun.LUID {
+		if err := s.Firewall.Apply(c.KillSwitch(tun.LUID)); err != nil {
+			return err
+		}
+	}
+	s.tun = tun
+	for _, r := range newRoutes {
+		if err := netcfg.AddRoute(ctx, s.Runner, r); err != nil {
+			return err
+		}
+		if !slices.Contains(s.routes, r) {
+			s.routes = append(s.routes, r)
+		}
+	}
+	var errs []error
+	var stillPresent []netcfg.Route
+	for i := len(stale) - 1; i >= 0; i-- {
+		if err := netcfg.DeleteRoute(ctx, s.Runner, stale[i]); err != nil {
+			errs = append(errs, err)
+			stillPresent = append(stillPresent, stale[i])
+		}
+	}
+	slices.Reverse(stillPresent)
+	s.routes = mergeUniqueRoutes(slices.Clone(newRoutes), stillPresent)
+	if len(stale) > 0 {
+		if err := saveState(c.StateFile, state{Routes: s.routes}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := netcfg.SetMetric(ctx, s.Runner, tun.Index, TUNMetric); err != nil {
+		errs = append(errs, err)
+	}
+	if err := netcfg.SetDNS(ctx, s.Runner, tun.Index, c.DNSAddr); err != nil {
+		errs = append(errs, err)
+	}
+	if err := netcfg.FlushDNS(ctx, s.Runner); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 // Detach removes the resolver setting and the routes. The kill switch
 // stays: until Unlock nothing leaves outside the tunnel.
 func (s *Session) Detach(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var errs []error
 	if s.tun.Index > 0 {
 		errs = append(errs, netcfg.ClearDNS(ctx, s.Runner, s.tun.Index))

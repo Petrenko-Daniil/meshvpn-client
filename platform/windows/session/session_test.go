@@ -456,3 +456,315 @@ func TestAttachSkipsLoopbackEndpoints(t *testing.T) {
 		}
 	})
 }
+
+func TestRecoverGatewaySwitchReplacesRoutesAndDNS(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gw1, err := s.CurrentGateway()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gw1.Present || gw1.IfIndex != 7 || gw1.NextHop != netip.MustParseAddr("192.168.1.1") {
+		t.Fatalf("unexpected initial gateway: %+v", gw1)
+	}
+
+	// Switch Wi-Fi adapter and gateway.
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi-2", Index: 12, LUID: 0x91000000000004, Up: true, Gateway: netip.MustParseAddr("10.20.0.1"), Metric: 25},
+			{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+		}, nil
+	}
+	gw2, err := s.CurrentGateway()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gw2.Present || gw2.IfIndex != 12 || gw2.NextHop != netip.MustParseAddr("10.20.0.1") || gw2 == gw1 {
+		t.Fatalf("unexpected switched gateway: %+v", gw2)
+	}
+
+	w.log = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	// Kill switch must never be removed or unnecessarily replaced.
+	for _, line := range w.log {
+		if strings.HasPrefix(line, "wfp ") {
+			t.Fatalf("Recover touched WFP when TUN LUID was unchanged: %s", line)
+		}
+	}
+	joined := strings.Join(w.log, "\n")
+	addNew1 := strings.Index(joined, "add route prefix=192.0.2.10/32 interface=12 nexthop=10.20.0.1")
+	addNew2 := strings.Index(joined, "add route prefix=198.51.100.20/32 interface=12 nexthop=10.20.0.1")
+	delOld1 := strings.Index(joined, "delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1")
+	delOld2 := strings.Index(joined, "delete route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1")
+	if addNew1 < 0 || addNew2 < 0 || delOld1 < 0 || delOld2 < 0 {
+		t.Fatalf("missing expected add/delete in Recover log:\n%s", joined)
+	}
+	// New bypass routes must be added BEFORE old ones are deleted (no loop window).
+	if addNew1 > delOld1 || addNew2 > delOld2 || addNew1 > delOld2 || addNew2 > delOld1 {
+		t.Fatalf("old bypass routes deleted before new ones were added:\n%s", joined)
+	}
+	for _, want := range []string{
+		"add route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0",
+		"add route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0",
+		"set interface interface=23 metric=1 store=active",
+		"set dnsservers name=23 source=static address=198.18.0.3 register=none validate=no",
+		"ipconfig /flushdns",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in Recover log:\n%s", want, joined)
+		}
+	}
+
+	// Final persisted state must contain only the new active routes (4 total).
+	st, err := loadState(s.Config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Routes) != 4 || len(s.routes) != 4 {
+		t.Fatalf("routes mismatch: state=%+v mem=%+v", st.Routes, s.routes)
+	}
+	for _, r := range st.Routes {
+		if r.NextHop == netip.MustParseAddr("192.168.1.1") {
+			t.Fatalf("stale route remained in state: %+v", st.Routes)
+		}
+	}
+}
+
+func TestRecoverSameAdapterGatewayChange(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same interface index 7, gateway changed by DHCP lease renewal.
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi", Index: 7, LUID: 0x47000000000001, Up: true, Gateway: netip.MustParseAddr("192.168.2.1"), Metric: 35},
+			{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+		}, nil
+	}
+	w.log = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	joined := strings.Join(w.log, "\n")
+	if !strings.Contains(joined, "add route prefix=192.0.2.10/32 interface=7 nexthop=192.168.2.1") {
+		t.Fatalf("missing new DHCP gateway route:\n%s", joined)
+	}
+	if !strings.Contains(joined, "delete route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1") {
+		t.Fatalf("missing old DHCP gateway route delete:\n%s", joined)
+	}
+	if !strings.Contains(joined, "set dnsservers name=23 source=static address=198.18.0.3") {
+		t.Fatalf("DNS not re-applied:\n%s", joined)
+	}
+}
+
+func TestRecoverSameGatewayForcesReinstall(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Sleep/resume with identical gateway: must still re-install routes + DNS.
+	w.log = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	joined := strings.Join(w.log, "\n")
+	for _, want := range []string{
+		"add route prefix=192.0.2.10/32 interface=7 nexthop=192.168.1.1",
+		"add route prefix=198.51.100.20/32 interface=7 nexthop=192.168.1.1",
+		"add route prefix=0.0.0.0/1 interface=23 nexthop=0.0.0.0",
+		"add route prefix=128.0.0.0/1 interface=23 nexthop=0.0.0.0",
+		"set interface interface=23 metric=1 store=active",
+		"set dnsservers name=23 source=static address=198.18.0.3 register=none validate=no",
+		"ipconfig /flushdns",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "wfp ") {
+		t.Fatalf("unexpected WFP call:\n%s", joined)
+	}
+}
+
+func TestRecoverTUNLUIDChangedReappliesWFPAtomically(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi", Index: 7, LUID: 0x47000000000001, Up: true, Gateway: netip.MustParseAddr("192.168.1.1"), Metric: 35},
+			{Name: "mvtun0", Index: 29, LUID: 0x89000000000009, Up: true},
+		}, nil
+	}
+	w.log = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if w.installed == nil || w.installed.TUNLUID != 0x89000000000009 {
+		t.Fatalf("WFP TUN LUID not updated: %+v", w.installed)
+	}
+	joined := strings.Join(w.log, "\n")
+	if strings.Contains(joined, "wfp remove") {
+		t.Fatalf("Recover must never call wfp remove:\n%s", joined)
+	}
+	if !strings.Contains(joined, "wfp apply tun_luid=0x89000000000009") {
+		t.Fatalf("missing atomic wfp apply with new LUID:\n%s", joined)
+	}
+	if !strings.Contains(joined, "set dnsservers name=29 source=static address=198.18.0.3") {
+		t.Fatalf("DNS not applied to new TUN index 29:\n%s", joined)
+	}
+}
+
+func TestRecoverNoGatewayFailsClosed(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi", Index: 7, LUID: 0x47000000000001, Up: false},
+			{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+		}, nil
+	}
+	w.log = nil
+	if err := s.Recover(ctx); err == nil {
+		t.Fatal("expected Recover error when no gateway is available")
+	}
+	if len(w.log) != 0 {
+		t.Fatalf("Recover ran commands without a gateway: %v", w.log)
+	}
+	if w.installed == nil {
+		t.Fatal("kill switch removed when no gateway was available")
+	}
+	if len(s.routes) != 4 {
+		t.Fatalf("existing routes dropped when no gateway was available: %+v", s.routes)
+	}
+}
+
+func TestRecoverAddRouteFailureKeepsStaleRoutesAndUnionState(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi-2", Index: 12, LUID: 0x91000000000004, Up: true, Gateway: netip.MustParseAddr("10.20.0.1"), Metric: 25},
+			{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+		}, nil
+	}
+	w.failCmd = "add route prefix=198.51.100.20/32 interface=12"
+	w.log = nil
+	if err := s.Recover(ctx); err == nil {
+		t.Fatal("expected Recover error on AddRoute failure")
+	}
+	if w.installed == nil {
+		t.Fatal("kill switch removed on AddRoute failure")
+	}
+	joined := strings.Join(w.log, "\n")
+	if strings.Contains(joined, "delete route prefix=192.0.2.10/32 interface=7") ||
+		strings.Contains(joined, "delete route prefix=198.51.100.20/32 interface=7") {
+		t.Fatalf("stale routes deleted despite failed add:\n%s", joined)
+	}
+	st, err := loadState(s.Config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Routes) != 6 {
+		t.Fatalf("persisted state must hold union (6 routes) on crash/failure, got %d: %+v", len(st.Routes), st.Routes)
+	}
+}
+
+func TestRecoverDeleteStaleFailureRetainsInStateAndAppliesDNS(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.Interfaces = func() ([]netcfg.Interface, error) {
+		return []netcfg.Interface{
+			{Name: "Wi-Fi-2", Index: 12, LUID: 0x91000000000004, Up: true, Gateway: netip.MustParseAddr("10.20.0.1"), Metric: 25},
+			{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+		}, nil
+	}
+	w.failCmd = "delete route prefix=192.0.2.10/32 interface=7"
+	w.log = nil
+	if err := s.Recover(ctx); err == nil {
+		t.Fatal("expected Recover error when stale route delete fails")
+	}
+	joined := strings.Join(w.log, "\n")
+	if !strings.Contains(joined, "set dnsservers name=23 source=static address=198.18.0.3") {
+		t.Fatalf("DNS was not re-applied after stale route delete failure:\n%s", joined)
+	}
+	st, err := loadState(s.Config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Routes) != 5 {
+		t.Fatalf("expected 4 new + 1 undeleted stale route (5), got %d: %+v", len(st.Routes), st.Routes)
+	}
+}
+
+func TestRecoverMetricFailureStillAppliesDNS(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.failCmd = "set interface interface=23 metric=1"
+	w.log = nil
+	if err := s.Recover(ctx); err == nil {
+		t.Fatal("expected Recover error on metric failure")
+	}
+	joined := strings.Join(w.log, "\n")
+	if !strings.Contains(joined, "set dnsservers name=23 source=static address=198.18.0.3") ||
+		!strings.Contains(joined, "ipconfig /flushdns") {
+		t.Fatalf("DNS/flush skipped after metric failure:\n%s", joined)
+	}
+}
