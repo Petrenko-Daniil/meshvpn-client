@@ -53,8 +53,8 @@ type bundleApplier struct {
 	// kill switch lets out.
 	allow func(ctx context.Context, eps []pathconf.Endpoint) error
 	// fixed, if set (`up` where the kill switch cannot be changed at run
-	// time: Windows), are the only endpoints paths may use; paths to
-	// other entries wait for a restart.
+	// time), are the only endpoints paths may use; paths to other entries
+	// wait for a restart.
 	fixed  []pathconf.Endpoint
 	status *statusWriter
 	log    *slog.Logger

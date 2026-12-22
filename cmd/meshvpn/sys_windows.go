@@ -93,14 +93,10 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 	if p, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = p
 	}
-	wep := make([]wfp.Endpoint, len(eps))
-	for i, e := range eps {
-		wep[i] = wfp.Endpoint{Addr: e.Addr, Port: e.Port, Proto: e.Proto}
-	}
 	cfg := winsession.Config{
 		TUN:            *f.tun,
 		App:            exe,
-		Endpoints:      wep,
+		Endpoints:      wfpEndpoints(eps),
 		LAN:            lan,
 		InboundReplies: inbound,
 		// The paths carry no IPv6 yet: block it, as on Linux.
@@ -115,15 +111,33 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		lockAttrs = append(lockAttrs, "monitor_app", cfg.MonitorApp)
 	}
 	return &upSystem{
-		Session:     s,
-		tun:         cfg.TUN,
-		tunAddr:     cfg.TUNAddr,
-		ipv4Only:    !cfg.IPv6Tunnel,
-		lockAttrs:   lockAttrs,
-		dnsMode:     func() string { return "interface " + cfg.DNSAddr.String() },
+		Session:   s,
+		tun:       cfg.TUN,
+		tunAddr:   cfg.TUNAddr,
+		ipv4Only:  !cfg.IPv6Tunnel,
+		lockAttrs: lockAttrs,
+		dnsMode:   func() string { return "interface " + cfg.DNSAddr.String() },
+		// A bundle update changes the admitted entries in place
+		// (Session.AllowEndpoints widens, then narrows); a failure leaves
+		// the kill switch on the old or the widened set, never open.
+		allowEndpoints: func(ctx context.Context, eps []pathconf.Endpoint) error {
+			ctx, cancel := context.WithTimeout(ctx, sysTimeout)
+			defer cancel()
+			return s.AllowEndpoints(ctx, wfpEndpoints(eps))
+		},
 		recover:     s.Recover,
 		pollGateway: s.CurrentGateway,
 	}, nil
+}
+
+// wfpEndpoints converts the entry endpoints of a path configuration to the
+// kill switch's endpoint type.
+func wfpEndpoints(eps []pathconf.Endpoint) []wfp.Endpoint {
+	out := make([]wfp.Endpoint, len(eps))
+	for i, e := range eps {
+		out[i] = wfp.Endpoint{Addr: e.Addr, Port: e.Port, Proto: e.Proto}
+	}
+	return out
 }
 
 func (f *sysFlags) down(ctx context.Context) error {

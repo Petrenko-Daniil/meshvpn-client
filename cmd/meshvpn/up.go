@@ -46,7 +46,8 @@ type upSystem struct {
 	geo *geoSplit
 	// allowEndpoints replaces the entry endpoints the kill switch lets
 	// out while it is installed (a bundle update); nil where the kill
-	// switch is fixed at Lock (Windows for now).
+	// switch cannot change at run time (then bundle updates keep to the
+	// fixed entries).
 	allowEndpoints func(ctx context.Context, eps []pathconf.Endpoint) error
 	// recover re-installs server bypass routes and DNS after a default
 	// gateway change or sleep/resume while keeping the kill switch armed.
