@@ -207,7 +207,10 @@ func isAbsentDeviceError(err error) bool {
 		return false
 	}
 	s := strings.ToLower(ee.Stderr)
-	return strings.Contains(s, "does not exist") || strings.Contains(s, "cannot find device")
+	return strings.Contains(s, "does not exist") ||
+		strings.Contains(s, "cannot find device") ||
+		strings.Contains(s, "no such device") ||
+		strings.Contains(s, "no such file or directory")
 }
 
 // privateRanges bound the automatic LAN allow-list: a connected prefix is

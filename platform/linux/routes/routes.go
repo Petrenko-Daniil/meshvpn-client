@@ -205,8 +205,14 @@ func isBenignRemoveError(err error) bool {
 		}
 		switch {
 		case strings.Contains(l, "no such file or directory"),
+			strings.Contains(l, "no such process"),
+			strings.Contains(l, "cannot find device"),
+			strings.Contains(l, "no such device"),
 			strings.Contains(l, "fib table does not exist"),
-			strings.Contains(l, "nothing to flush"):
+			strings.Contains(l, "rule does not exist"),
+			strings.Contains(l, "nothing to flush"),
+			strings.Contains(l, "device ") && strings.Contains(l, "does not exist"),
+			strings.Contains(l, "table ") && strings.Contains(l, "does not exist"):
 			sawAbsent = true
 		case strings.Contains(l, "command failed"),
 			strings.Contains(l, "dump terminated"):

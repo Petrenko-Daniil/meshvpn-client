@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -36,6 +37,8 @@ func (Exec) Run(ctx context.Context, stdin string, name string, args ...string) 
 	// The command name is always one of a fixed set of tools chosen by the
 	// callers in this module; arguments are rendered and validated by them.
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // fixed tool names, validated args
+	// Force C locale so callers matching tool stderr see stable English messages.
+	cmd.Env = withCLocale(os.Environ())
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -51,6 +54,17 @@ func (Exec) Run(ctx context.Context, stdin string, name string, args ...string) 
 		return stdout.String(), fmt.Errorf("%s: %w", name, err)
 	}
 	return stdout.String(), nil
+}
+
+func withCLocale(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LC_ALL=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C")
 }
 
 // Call is one recorded invocation of Fake.

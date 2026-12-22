@@ -320,19 +320,26 @@ func TestInstalledAndRemoveSurfaceNonAbsentErrors(t *testing.T) {
 
 func TestRemoveToleratesConcurrentDisappear(t *testing.T) {
 	ctx := context.Background()
-	absent := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: No such file or directory\n"}
-	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
-		if c.String() == "nft delete table inet meshvpn_client" {
-			return "", absent
-		}
-		return "", nil
-	}}
-	if err := (KillSwitch{Runner: f}).Remove(ctx, ""); err != nil {
-		t.Fatalf("concurrent disappear treated as error: %v", err)
+	for name, stderr := range map[string]string{
+		"enoent":          "Error: No such file or directory\n",
+		"table_not_exist": "Error: table 'meshvpn_client' does not exist\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			absent := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: stderr}
+			f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+				if c.String() == "nft delete table inet meshvpn_client" {
+					return "", absent
+				}
+				return "", nil
+			}}
+			if err := (KillSwitch{Runner: f}).Remove(ctx, ""); err != nil {
+				t.Fatalf("concurrent disappear treated as error: %v", err)
+			}
+		})
 	}
 
 	permErr := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: Operation not permitted\n"}
-	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
 		if c.String() == "nft delete table inet meshvpn_client" {
 			return "", permErr
 		}

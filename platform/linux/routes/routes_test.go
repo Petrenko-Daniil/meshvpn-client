@@ -178,20 +178,38 @@ func TestApplySurfacesCleanupError(t *testing.T) {
 }
 
 func TestRemoveToleratesAbsentAndSurfacesErrors(t *testing.T) {
-	absent := &sysexec.ExitError{
-		Cmd:  "ip",
-		Code: 1,
-		Stderr: "RTNETLINK answers: No such file or directory\n" +
+	for name, stderr := range map[string]string{
+		"enoent_and_fib": "RTNETLINK answers: No such file or directory\n" +
 			"Command failed -:1\n" +
 			"Error: ipv4: FIB table does not exist.\n" +
 			"Dump terminated\n" +
 			"Command failed -:5\n",
+		"esrch":            "RTNETLINK answers: No such process\nCommand failed -:1\n",
+		"cannot_find_dev":  "Cannot find device \"mvtun0\"\nCommand failed -:5\n",
+		"no_such_device":   "RTNETLINK answers: No such device\nCommand failed -:5\n",
+		"rule_missing":     "Error: ipv4: Rule does not exist.\nCommand failed -:1\n",
+		"nothing_to_flush": "Nothing to flush.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			absent := &sysexec.ExitError{Cmd: "ip", Code: 1, Stderr: stderr}
+			f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) {
+				return "", absent
+			}}
+			if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); err != nil {
+				t.Fatalf("absent rules/table treated as error: %v", err)
+			}
+		})
 	}
-	f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) {
-		return "", absent
-	}}
-	if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); err != nil {
-		t.Fatalf("absent rules/table treated as error: %v", err)
+
+	// Mixed absent + real error must still be surfaced.
+	mixed := &sysexec.ExitError{
+		Cmd:    "ip",
+		Code:   2,
+		Stderr: "RTNETLINK answers: No such file or directory\nRTNETLINK answers: Operation not permitted\n",
+	}
+	f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) { return "", mixed }}
+	if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); !errors.Is(err, mixed) {
+		t.Fatalf("mixed error swallowed: %v", err)
 	}
 
 	// Real error on v4 must still run v6 cleanup and be surfaced.

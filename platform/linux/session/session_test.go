@@ -298,14 +298,23 @@ func TestDownSurfacesErrorsAndContinues(t *testing.T) {
 		}
 	}
 
-	// Link disappearing between show and del is not an error.
-	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
-		if c.String() == "ip link del dev mvtun0" {
-			return "", &sysexec.ExitError{Cmd: c.String(), Code: 1, Stderr: "Cannot find device \"mvtun0\"\n"}
-		}
-		return "", nil
-	}}
-	if err := Down(ctx, f, Config{}); err != nil {
-		t.Fatalf("disappeared link treated as error: %v", err)
+	// Link disappearing between show and del is not an error across iproute2 wordings.
+	for name, stderr := range map[string]string{
+		"cannot_find":    "Cannot find device \"mvtun0\"\n",
+		"does_not_exist": "Device \"mvtun0\" does not exist.\n",
+		"no_such_device": "RTNETLINK answers: No such device\n",
+		"enoent":         "RTNETLINK answers: No such file or directory\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+				if c.String() == "ip link del dev mvtun0" {
+					return "", &sysexec.ExitError{Cmd: c.String(), Code: 1, Stderr: stderr}
+				}
+				return "", nil
+			}}
+			if err := Down(ctx, f, Config{}); err != nil {
+				t.Fatalf("disappeared link treated as error: %v", err)
+			}
+		})
 	}
 }

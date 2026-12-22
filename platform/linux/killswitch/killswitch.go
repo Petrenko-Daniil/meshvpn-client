@@ -538,5 +538,7 @@ func isTableAbsent(err error) bool {
 	if !errors.As(err, &ee) {
 		return false
 	}
-	return strings.Contains(strings.ToLower(ee.Stderr), "no such file or directory")
+	s := strings.ToLower(ee.Stderr)
+	return strings.Contains(s, "no such file or directory") ||
+		(strings.Contains(s, "table") && strings.Contains(s, "does not exist"))
 }
