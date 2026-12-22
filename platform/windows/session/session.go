@@ -251,6 +251,96 @@ func (s *Session) Attach(ctx context.Context) error {
 	return netcfg.FlushDNS(ctx, s.Runner)
 }
 
+// AllowEndpoints changes the entry endpoints the kill switch admits while the
+// session runs, so a bundle with new entries needs no restart. It works in
+// two steps, so the tunnel never loses its way to an entry: first the union
+// of the old and new endpoints is admitted, with host routes for the added
+// ones; then the set is narrowed to eps, and the host routes of the removed
+// endpoints are deleted. A failure before the kill switch changes leaves the
+// old endpoints in place. Before Attach only the kill switch is updated (the
+// routes come with Attach).
+func (s *Session) AllowEndpoints(ctx context.Context, eps []wfp.Endpoint) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.applyEndpointsLocked(ctx, unionEndpoints(s.Config.Endpoints, eps)); err != nil {
+		return err
+	}
+	return s.applyEndpointsLocked(ctx, eps)
+}
+
+func unionEndpoints(a, b []wfp.Endpoint) []wfp.Endpoint {
+	out := slices.Clone(a)
+	for _, e := range b {
+		if !slices.Contains(out, e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// applyEndpointsLocked sets the admitted endpoints to eps. s.mu is held.
+func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) error {
+	prev := s.Config.Endpoints
+	s.Config.Endpoints = eps
+	if err := s.Config.Validate(); err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
+	if s.tun.Index == 0 {
+		if err := s.Firewall.Apply(s.Config.KillSwitch(0)); err != nil {
+			s.Config.Endpoints = prev
+			return err
+		}
+		return nil
+	}
+	ifs, err := s.Interfaces()
+	if err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
+	tun, planned, err := s.planRoutes(ifs)
+	if err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
+	// Recorded before anything changes: a crash half-way leaves a list that
+	// covers the old, the added and the not yet deleted routes.
+	if err := saveState(s.Config.StateFile, state{Routes: mergeUniqueRoutes(slices.Clone(s.routes), planned)}); err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
+	if err := s.Firewall.Apply(s.Config.KillSwitch(tun.LUID)); err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
+	// Host routes for new entries go in before anything is removed.
+	for _, r := range planned {
+		if slices.Contains(s.routes, r) {
+			continue
+		}
+		if err := netcfg.AddRoute(ctx, s.Runner, r); err != nil {
+			return err
+		}
+		s.routes = append(s.routes, r)
+	}
+	var errs []error
+	var remaining []netcfg.Route
+	hosts := endpointHostAddrs(eps)
+	for _, r := range s.routes {
+		if r.Prefix.Bits() == 32 && !slices.Contains(hosts, r.Prefix.Addr()) {
+			if err := netcfg.DeleteRoute(ctx, s.Runner, r); err != nil {
+				errs = append(errs, err)
+				remaining = append(remaining, r)
+			}
+			continue
+		}
+		remaining = append(remaining, r)
+	}
+	s.routes = remaining
+	errs = append(errs, saveState(s.Config.StateFile, state{Routes: s.routes}))
+	return errors.Join(errs...)
+}
+
 // Recover re-installs server bypass routes, split default routes, TUN metric,
 // and DNS after a default gateway change or sleep/resume without removing or
 // weakening the WFP kill switch.

@@ -1,0 +1,127 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+
+	"meshvpn.local/client/platform/windows/netcfg"
+	"meshvpn.local/client/platform/windows/wfp"
+)
+
+var (
+	epOld = wfp.Endpoint{Addr: netip.MustParseAddr("192.0.2.10"), Port: 443, Proto: "tcp"}
+	epNew = wfp.Endpoint{Addr: netip.MustParseAddr("203.0.113.5"), Port: 443, Proto: "tcp"}
+)
+
+func hasHostRoute(routes []netcfg.Route, addr string) bool {
+	want := netip.MustParsePrefix(addr + "/32")
+	return slices.ContainsFunc(routes, func(r netcfg.Route) bool { return r.Prefix == want })
+}
+
+func TestAllowEndpointsBeforeAttachUpdatesKillSwitchOnly(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	eps := []wfp.Endpoint{epNew}
+	if err := s.AllowEndpoints(ctx, eps); err != nil {
+		t.Fatal(err)
+	}
+	if w.installed == nil || !slices.Equal(w.installed.Endpoints, eps) {
+		t.Fatalf("kill switch endpoints = %v, want %v", w.installed, eps)
+	}
+	if !slices.Equal(s.Config.Endpoints, eps) {
+		t.Fatalf("config endpoints = %v, want %v", s.Config.Endpoints, eps)
+	}
+	if len(s.routes) != 0 {
+		t.Fatalf("no routes before Attach, got %v", s.routes)
+	}
+}
+
+func TestAllowEndpointsWhileAttachedWidensThenNarrows(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldHost := netip.MustParseAddr("192.0.2.10")
+	if !hasHostRoute(s.routes, oldHost.String()) {
+		t.Fatalf("attach must route the old entry, routes %v", s.routes)
+	}
+
+	// Widen step: the new entry is admitted alongside the old one.
+	union := []wfp.Endpoint{epOld, epNew}
+	if err := s.AllowEndpoints(ctx, union); err != nil {
+		t.Fatal(err)
+	}
+	if !hasHostRoute(s.routes, "203.0.113.5") {
+		t.Fatalf("host route for the added entry missing: %v", s.routes)
+	}
+
+	// Narrow step: the old entry is dropped, its host route goes with it.
+	if err := s.AllowEndpoints(ctx, []wfp.Endpoint{epNew}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(w.installed.Endpoints, []wfp.Endpoint{epNew}) {
+		t.Fatalf("kill switch endpoints after narrow = %v", w.installed.Endpoints)
+	}
+	if hasHostRoute(s.routes, oldHost.String()) {
+		t.Fatalf("removed entry still routed: %v", s.routes)
+	}
+	st, err := loadState(s.Config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasHostRoute(st.Routes, oldHost.String()) || !hasHostRoute(st.Routes, "203.0.113.5") {
+		t.Fatalf("persisted state out of step with routes: %v", st.Routes)
+	}
+	if w.installed.TUNLUID == 0 {
+		t.Fatal("kill switch lost the TUN LUID after AllowEndpoints")
+	}
+}
+
+func TestAllowEndpointsFailureKeepsOldEndpoints(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := slices.Clone(s.Config.Endpoints)
+	installedBefore := w.installed.Endpoints
+	s.Interfaces = func() ([]netcfg.Interface, error) { return nil, errors.New("no adapters") }
+	if err := s.AllowEndpoints(ctx, []wfp.Endpoint{epNew}); err == nil {
+		t.Fatal("expected error when interfaces cannot be read")
+	}
+	if !slices.Equal(s.Config.Endpoints, before) || !slices.Equal(w.installed.Endpoints, installedBefore) {
+		t.Fatalf("endpoints changed on failure: config %v, kill switch %v", s.Config.Endpoints, w.installed.Endpoints)
+	}
+}
+
+func TestAllowEndpointsRejectsIPv6(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bad := wfp.Endpoint{Addr: netip.MustParseAddr("2001:db8::1"), Port: 443, Proto: "tcp"}
+	if err := s.AllowEndpoints(ctx, []wfp.Endpoint{bad}); err == nil {
+		t.Fatal("IPv6 entry accepted")
+	}
+	if slices.Contains(s.Config.Endpoints, bad) {
+		t.Fatal("IPv6 entry stored in config")
+	}
+}
