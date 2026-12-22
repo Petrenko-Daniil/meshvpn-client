@@ -254,6 +254,38 @@ func TestNoteTransitionOmitsDetail(t *testing.T) {
 	}
 }
 
+func TestNoteTransitionRecordsPrevPrimaryAfterFailover(t *testing.T) {
+	dir := t.TempDir()
+	sw := newStatusWriter(dir, "proxy", nil, 0, quietLog())
+	sw.rep.PathID = "p-b"
+	sw.prevPathID = "p-a"
+
+	// Backup failure that was never the previous primary is ignored.
+	sw.noteTransition(path.Transition{Path: "p-c", To: path.Failed, Reason: path.ReasonProbeFailed})
+	if rep, err := readStatus(dir, time.Now().UTC(), func(int) bool { return true }); err != nil || rep.LastError != "" {
+		t.Fatalf("unexpected error for unrelated path: %+v %v", rep, err)
+	}
+
+	// Former primary failing right after switching on Suspect is recorded once.
+	sw.noteTransition(path.Transition{
+		Path:   "p-a",
+		From:   path.Suspect,
+		To:     path.Failed,
+		Reason: path.ReasonDialFailed,
+		Detail: "dial 198.51.100.12:443 refused",
+	})
+	rep, err := readStatus(dir, time.Now().UTC(), func(int) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.LastError != "path p-a failed: "+string(path.ReasonDialFailed) {
+		t.Fatalf("last_error = %q", rep.LastError)
+	}
+	if sw.prevPathID != "" {
+		t.Fatalf("prevPathID not cleared: %q", sw.prevPathID)
+	}
+}
+
 func TestDeriveStatus(t *testing.T) {
 	cases := []struct {
 		name     string

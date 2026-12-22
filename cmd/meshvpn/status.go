@@ -154,10 +154,11 @@ type statusWriter struct {
 	log  *slog.Logger
 	now  func() time.Time
 
-	mu    sync.Mutex
-	rep   statusReport
-	paths map[path.PathID]statusPathMeta
-	agent *agent.Agent
+	mu         sync.Mutex
+	rep        statusReport
+	prevPathID string
+	paths      map[path.PathID]statusPathMeta
+	agent      *agent.Agent
 }
 
 func newStatusWriter(stateDir, mode string, cfg *pathconf.File, bundleSeq uint64, log *slog.Logger) *statusWriter {
@@ -256,7 +257,11 @@ func (sw *statusWriter) noteTransition(t path.Transition) {
 	sw.mu.Lock()
 	// Record only the path ID and reason code; never raw Transition.Detail,
 	// which may contain an address from the underlying dial error.
-	if sw.rep.PathID == "" || string(t.Path) == sw.rep.PathID {
+	id := string(t.Path)
+	if sw.rep.PathID == "" || id == sw.rep.PathID || id == sw.prevPathID {
+		if id == sw.prevPathID {
+			sw.prevPathID = ""
+		}
 		msg := fmt.Sprintf("path %s failed", t.Path)
 		if t.Reason != "" {
 			msg += ": " + string(t.Reason)
@@ -299,6 +304,13 @@ func (sw *statusWriter) updateFromAgent(a *agent.Agent) {
 
 	state, selected := deriveStatus(snap.Paths, primary)
 	sw.rep.State = state
+	nextPathID := ""
+	if selected != nil {
+		nextPathID = string(selected.Path)
+	}
+	if sw.rep.PathID != "" && sw.rep.PathID != nextPathID {
+		sw.prevPathID = sw.rep.PathID
+	}
 	if selected == nil {
 		sw.rep.PathID = ""
 		sw.rep.Server = ""
@@ -306,7 +318,7 @@ func (sw *statusWriter) updateFromAgent(a *agent.Agent) {
 		sw.rep.Transport = ""
 		sw.rep.PathState = ""
 	} else {
-		sw.rep.PathID = string(selected.Path)
+		sw.rep.PathID = nextPathID
 		sw.rep.PathState = selected.State.String()
 		if meta, ok := sw.paths[selected.Path]; ok {
 			sw.rep.Server = meta.entry
