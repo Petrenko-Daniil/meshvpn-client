@@ -336,12 +336,26 @@ func (e *Engine) Start() error {
 
 func (e *Engine) startBox() error {
 	for attempt := range listenBindAttempts {
-		err := e.box.start()
+		e.lifeMu.Lock()
+		if e.shuttingDown {
+			e.lifeMu.Unlock()
+			return errors.New("engine: closed")
+		}
+		curBox := e.box
+		e.lifeMu.Unlock()
+		err := curBox.start()
 		if err == nil {
 			e.lifeMu.Lock()
-			e.started = true
-			e.pendingSpecs = nil
+			shuttingDown := e.shuttingDown
+			if !shuttingDown {
+				e.started = true
+				e.pendingSpecs = nil
+			}
 			e.lifeMu.Unlock()
+			if shuttingDown {
+				_ = curBox.close()
+				return errors.New("engine: closed")
+			}
 			return nil
 		}
 		if !isAddrInUse(err) || attempt+1 == listenBindAttempts {
@@ -353,7 +367,7 @@ func (e *Engine) startBox() error {
 		if !retryListen && !retryControl {
 			return err
 		}
-		_ = e.box.close()
+		_ = curBox.close()
 		listen := e.proxy
 		if retryListen {
 			p, _, pErr := resolveListen(e.listenSpec)
@@ -378,17 +392,29 @@ func (e *Engine) startBox() error {
 			return bErr
 		}
 		e.lifeMu.Lock()
+		shuttingDown := e.shuttingDown
 		pending := e.pendingSpecs
 		e.lifeMu.Unlock()
+		if shuttingDown {
+			_ = b.close()
+			return errors.New("engine: closed")
+		}
 		if len(pending) > 0 {
 			if pErr := m.ensurePaths(pending); pErr != nil {
 				_ = b.close()
 				return pErr
 			}
 		}
+		e.lifeMu.Lock()
+		if e.shuttingDown {
+			e.lifeMu.Unlock()
+			_ = b.close()
+			return errors.New("engine: closed")
+		}
 		e.box, e.mesh = b, m
 		e.proxy = listen
 		e.control = control
+		e.lifeMu.Unlock()
 	}
 	return nil
 }
@@ -400,6 +426,7 @@ func (e *Engine) Shutdown() error {
 	e.lifeMu.Lock()
 	already := e.shuttingDown
 	e.shuttingDown = true
+	box := e.box
 	stopMonitor, monitorDone := e.stopMonitor, e.monitorDone
 	e.stopMonitor, e.monitorDone = nil, nil
 	stopProbes := e.stopProbes
@@ -412,8 +439,8 @@ func (e *Engine) Shutdown() error {
 		<-monitorDone
 	}
 	var err error
-	if !already {
-		err = e.box.close()
+	if !already && box != nil {
+		err = box.close()
 	}
 	e.probeWG.Wait()
 	e.evMu.Lock()

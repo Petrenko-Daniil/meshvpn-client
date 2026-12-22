@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"meshvpn.local/core/path"
 )
@@ -134,4 +136,69 @@ func TestStartRetriesAutoPickedListenPortOnAddrInUse(t *testing.T) {
 			t.Fatalf("Start error = %q, want address already in use", err)
 		}
 	})
+}
+
+// TestStartRetryConcurrentShutdownDoesNotLeakBox reproduces the leak where
+// Shutdown closes the original box while Start is rebuilding a replacement box
+// on an auto-picked listen port collision, and Start then starts and leaks the
+// new box after returning "engine: closed".
+func TestStartRetryConcurrentShutdownDoesNotLeakBox(t *testing.T) {
+	inRetry := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	var calls atomic.Int32
+
+	eng, err := New(Config{
+		Listen:  "127.0.0.1:0",
+		Decider: noopDecider{},
+		Resolver: func(path.PathSpec) ([]json.RawMessage, error) {
+			if calls.Add(1) == 2 {
+				close(inRetry)
+				<-releaseRetry
+			}
+			return []json.RawMessage{json.RawMessage(`{"type":"socks","tag":"x","server":"127.0.0.1","server_port":1,"version":"5"}`)}, nil
+		},
+		LogLevel: "error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	stolen := eng.ProxyAddr()
+	squat, err := net.Listen("tcp", stolen)
+	if err != nil {
+		t.Fatalf("steal %s: %v", stolen, err)
+	}
+	defer func() { _ = squat.Close() }()
+
+	if err := eng.EnsurePaths(context.Background(), []path.PathSpec{
+		{ID: "pre", Hops: []path.Hop{{Node: "n1", Transport: "direct"}}},
+	}); err != nil {
+		t.Fatalf("EnsurePaths: %v", err)
+	}
+
+	startErr := make(chan error, 1)
+	go func() {
+		startErr <- eng.Start()
+	}()
+	select {
+	case <-inRetry:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not enter retry path")
+	}
+
+	if err := eng.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	close(releaseRetry)
+
+	if err := <-startErr; err == nil {
+		t.Fatal("Start succeeded after Shutdown, want error")
+	}
+	if got := eng.ProxyAddr(); got != "" && got != stolen {
+		if c, dialErr := net.DialTimeout("tcp", got, 200*time.Millisecond); dialErr == nil {
+			_ = c.Close()
+			t.Fatalf("rebuilt box leaked live listener at %s after Shutdown and Start returned", got)
+		}
+	}
 }
