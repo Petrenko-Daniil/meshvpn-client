@@ -276,3 +276,409 @@ func TestRunnerPathsFile(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+func waitFor(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+type blockingRuntime struct {
+	fakeRuntime
+	onStart func()
+}
+
+func (b *blockingRuntime) Start() error {
+	if b.onStart != nil {
+		b.onStart()
+	}
+	return b.fakeRuntime.Start()
+}
+
+func TestRunnerStopDuringStartLoadConfig(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inLoad := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	runtimeCreated := false
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		close(inLoad)
+		<-releaseLoad
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		runtimeCreated = true
+		return &fakeRuntime{}, &fakeStatus{}, nil
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inLoad, "loadConfig entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	// Wait briefly for Stop to enter stopping state before releasing loadConfig.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseLoad)
+		t.Fatalf("status while stopping during loadConfig = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseLoad)
+
+	if err := <-stopErrCh; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-startErrCh; err == nil {
+		t.Fatal("expected Start error after Stop during Start")
+	}
+	if runtimeCreated {
+		t.Fatal("newRuntime must not be called after Stop during loadConfig")
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after canceled Start = %+v, want stopped without error", st)
+	}
+
+	// Runner can be started cleanly afterwards.
+	rt := &fakeRuntime{}
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, &fakeStatus{}, nil
+	}
+	if err := r.Start(&Config{TunFD: 6, StateDir: stateDir}, &fakeProtector{}); err != nil {
+		t.Fatalf("restart after canceled Start: %v", err)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+func TestRunnerStopDuringStartNewRuntime(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inNew := make(chan struct{})
+	releaseNew := make(chan struct{})
+	rt := &fakeRuntime{}
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		close(inNew)
+		<-releaseNew
+		return rt, &fakeStatus{}, nil
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inNew, "newRuntime entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseNew)
+		t.Fatalf("status while stopping during newRuntime = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseNew)
+
+	if err := <-stopErrCh; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !rt.stopped {
+		t.Fatal("runtime created before cancel was not shut down before Stop returned")
+	}
+	if rt.started {
+		t.Fatal("runtime must not be started after Stop during newRuntime")
+	}
+	if err := <-startErrCh; err == nil {
+		t.Fatal("expected Start error after Stop during newRuntime")
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after canceled Start = %+v, want stopped without error", st)
+	}
+}
+
+func TestRunnerStopDuringStartRuntimeStart(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	rt := &blockingRuntime{
+		onStart: func() {
+			close(inStart)
+			<-releaseStart
+		},
+	}
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, &fakeStatus{}, nil
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inStart, "runtime.Start entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseStart)
+		t.Fatalf("status while stopping during rt.Start = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseStart)
+
+	if err := <-stopErrCh; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !rt.stopped {
+		t.Fatal("runtime was not shut down before Stop returned")
+	}
+	if err := <-startErrCh; err == nil {
+		t.Fatal("expected Start error after Stop during rt.Start")
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after canceled Start = %+v, want stopped without error", st)
+	}
+
+	// Subsequent Start succeeds.
+	rt2 := &fakeRuntime{}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt2, &fakeStatus{}, nil
+	}
+	if err := r.Start(&Config{TunFD: 6, StateDir: stateDir}, &fakeProtector{}); err != nil {
+		t.Fatalf("restart after canceled Start: %v", err)
+	}
+	if !rt2.started {
+		t.Fatal("second runtime was not started")
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+func TestRunnerStopDuringStartShutdownError(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	wantErr := errors.New("shutdown failed")
+	rt := &blockingRuntime{
+		fakeRuntime: fakeRuntime{stopErr: wantErr},
+		onStart: func() {
+			close(inStart)
+			<-releaseStart
+		},
+	}
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, &fakeStatus{}, nil
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inStart, "runtime.Start entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseStart)
+		t.Fatalf("status while stopping = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseStart)
+
+	if err := <-stopErrCh; !errors.Is(err, wantErr) {
+		t.Fatalf("Stop err = %v, want %v", err, wantErr)
+	}
+	if err := <-startErrCh; err == nil {
+		t.Fatal("expected Start error after Stop during rt.Start")
+	}
+	if st := r.Status(); st.Running || st.State != stateError || st.LastError != "shutdown failed" {
+		t.Fatalf("status after failed shutdown = %+v, want error", st)
+	}
+}
+
+func TestRunnerStopDuringStartLoadConfigError(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inLoad := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	wantErr := errors.New("load failed")
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		close(inLoad)
+		<-releaseLoad
+		return nil, wantErr
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inLoad, "loadConfig entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseLoad)
+		t.Fatalf("status while stopping = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseLoad)
+
+	if err := <-stopErrCh; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-startErrCh; !errors.Is(err, wantErr) {
+		t.Fatalf("Start err = %v, want %v", err, wantErr)
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after canceled failed load = %+v, want stopped without error", st)
+	}
+}
+
+func TestRunnerStopDuringStartRuntimeStartAndShutdownError(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	startErr := errors.New("start boom")
+	stopErr := errors.New("shutdown boom")
+	rt := &blockingRuntime{
+		fakeRuntime: fakeRuntime{startErr: startErr, stopErr: stopErr},
+		onStart: func() {
+			close(inStart)
+			<-releaseStart
+		},
+	}
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, &fakeStatus{}, nil
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+	}()
+
+	waitFor(t, inStart, "runtime.Start entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.Status().State == stateStopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.Status().State; got != stateStopping {
+		close(releaseStart)
+		t.Fatalf("status while stopping = %q, want %q", got, stateStopping)
+	}
+
+	close(releaseStart)
+
+	if err := <-stopErrCh; !errors.Is(err, stopErr) {
+		t.Fatalf("Stop err = %v, want %v", err, stopErr)
+	}
+	if err := <-startErrCh; !errors.Is(err, startErr) {
+		t.Fatalf("Start err = %v, want %v", err, startErr)
+	}
+	if st := r.Status(); st.Running || st.State != stateError || st.LastError != "shutdown boom" {
+		t.Fatalf("status after failed start+shutdown = %+v, want error", st)
+	}
+}

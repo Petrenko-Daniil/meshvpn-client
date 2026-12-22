@@ -40,6 +40,8 @@ const (
 	stateError      = "error"
 )
 
+var errStartCanceled = errors.New("androidvpn: start canceled")
+
 // Protector is implemented by Android's VpnService (wrapping
 // VpnService.protect(fd)) to exempt outbound engine sockets from the VPN
 // routes so tunnel traffic does not loop back into the TUN.
@@ -140,21 +142,28 @@ type statusSource interface {
 	Primary(key string) path.PathID
 }
 
+type startFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // Runner manages one in-process MeshVPN client session for Android VpnService.
 type Runner struct {
 	newRuntime func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
 	loadConfig func(stateDir, pathsFile string, now func() time.Time) (*loadedConfig, error)
 	now        func() time.Time
 
-	mu        sync.Mutex
-	state     string
-	running   bool
-	startedAt time.Time
-	lastError string
-	bundleSeq uint64
-	paths     map[path.PathID]pathMeta
-	rt        runtimeHandle
-	snap      statusSource
+	mu            sync.Mutex
+	state         string
+	running       bool
+	stopRequested bool
+	starting      *startFlight
+	startedAt     time.Time
+	lastError     string
+	bundleSeq     uint64
+	paths         map[path.PathID]pathMeta
+	rt            runtimeHandle
+	snap          statusSource
 }
 
 // NewRunner returns a stopped Runner configured with the default embedded
@@ -297,30 +306,87 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	}
 
 	r.mu.Lock()
-	if r.running || r.state == stateStarting || r.state == stateStopping {
+	if r.running || r.state == stateStarting || r.state == stateStopping || r.starting != nil {
 		r.mu.Unlock()
 		return errors.New("androidvpn: already running")
 	}
+	flight := &startFlight{done: make(chan struct{})}
 	r.state = stateStarting
 	r.lastError = ""
+	r.stopRequested = false
+	r.starting = flight
 	r.mu.Unlock()
 
-	fail := func(err error) error {
-		r.mu.Lock()
+	finishLocked := func(state, lastErr string, stopErr error) {
 		r.running = false
 		r.rt = nil
 		r.snap = nil
-		r.state = stateError
-		r.lastError = sanitizeErr(err)
+		r.startedAt = time.Time{}
+		r.state = state
+		r.lastError = lastErr
+		r.stopRequested = false
+		flight.err = stopErr
+		r.starting = nil
+	}
+
+	finish := func(state, lastErr string, stopErr error) {
+		r.mu.Lock()
+		finishLocked(state, lastErr, stopErr)
 		r.mu.Unlock()
+		close(flight.done)
+	}
+
+	isStopRequested := func() bool {
+		r.mu.Lock()
+		stop := r.stopRequested
+		r.mu.Unlock()
+		return stop
+	}
+
+	failWithShutdown := func(err, shutdownErr error) error {
+		r.mu.Lock()
+		if r.stopRequested {
+			if shutdownErr != nil {
+				finishLocked(stateError, sanitizeErr(shutdownErr), shutdownErr)
+			} else {
+				finishLocked(stateStopped, "", nil)
+			}
+		} else {
+			finishLocked(stateError, sanitizeErr(err), nil)
+		}
+		r.mu.Unlock()
+		close(flight.done)
 		return err
+	}
+
+	fail := func(err error) error {
+		return failWithShutdown(err, nil)
+	}
+
+	stopCanceled := func(rt runtimeHandle) error {
+		var shutdownErr error
+		if rt != nil {
+			shutdownErr = rt.Shutdown()
+		}
+		if shutdownErr != nil {
+			finish(stateError, sanitizeErr(shutdownErr), shutdownErr)
+			return errStartCanceled
+		}
+		finish(stateStopped, "", nil)
+		return errStartCanceled
 	}
 
 	if err := ensureDir(vc.stateDir); err != nil {
 		return fail(fmt.Errorf("androidvpn: state dir: %w", err))
 	}
+	if isStopRequested() {
+		return stopCanceled(nil)
+	}
 	if err := ensureDir(vc.cacheDir); err != nil {
 		return fail(fmt.Errorf("androidvpn: cache dir: %w", err))
+	}
+	if isStopRequested() {
+		return stopCanceled(nil)
 	}
 
 	loaded, err := r.loadConfig(vc.stateDir, vc.pathsFile, r.now)
@@ -329,6 +395,9 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	}
 	if loaded == nil || loaded.file == nil {
 		return fail(errors.New("androidvpn: empty client config"))
+	}
+	if isStopRequested() {
+		return stopCanceled(nil)
 	}
 
 	paths := make(map[path.PathID]pathMeta, len(loaded.file.Paths))
@@ -363,12 +432,19 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	if err != nil {
 		return fail(err)
 	}
+	if isStopRequested() {
+		return stopCanceled(rt)
+	}
 	if err := rt.Start(); err != nil {
-		_ = rt.Shutdown()
-		return fail(err)
+		shutdownErr := rt.Shutdown()
+		return failWithShutdown(err, shutdownErr)
 	}
 
 	r.mu.Lock()
+	if r.stopRequested {
+		r.mu.Unlock()
+		return stopCanceled(rt)
+	}
 	r.rt = rt
 	r.snap = snap
 	r.paths = paths
@@ -377,14 +453,25 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	r.running = true
 	r.state = stateConnecting
 	r.lastError = ""
+	r.starting = nil
 	r.mu.Unlock()
+	close(flight.done)
 	return nil
 }
 
-// Stop stops the running VPN session cleanly. Calling Stop when already
-// stopped is a no-op.
+// Stop stops the running VPN session cleanly. Calling Stop while Start is in
+// progress cancels startup, shuts down any runtime created by Start, and waits
+// until shutdown completes. Calling Stop when already stopped is a no-op.
 func (r *Runner) Stop() error {
 	r.mu.Lock()
+	if r.starting != nil {
+		flight := r.starting
+		r.stopRequested = true
+		r.state = stateStopping
+		r.mu.Unlock()
+		<-flight.done
+		return flight.err
+	}
 	if !r.running || r.rt == nil {
 		r.mu.Unlock()
 		return nil
