@@ -233,6 +233,32 @@ func TestSystemdInstallDryRun(t *testing.T) {
 		}
 	}
 
+	// Installing --unit-dest outside /etc/systemd/system (e.g. /usr/lib/systemd/system)
+	// must keep all three wants directories in ConditionPathExists=| lines so
+	// `systemctl enable` (which writes under /etc/systemd/system) still satisfies them.
+	vendorStaged := t.TempDir()
+	stdout, stderr, err = runBashScript(t, script, env,
+		"--destdir", vendorStaged,
+		"--binary", fakeBin,
+		"--unit-dest", "/usr/lib/systemd/system/meshvpn-vendor.service")
+	if err != nil {
+		t.Fatalf("install.sh vendor --unit-dest failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	vendorBoot, err := os.ReadFile(filepath.Join(vendorStaged, "usr/lib/systemd/system/meshvpn-boot.service")) //nolint:gosec // temp test path
+	if err != nil {
+		t.Fatalf("read vendor meshvpn-boot.service: %v", err)
+	}
+	vendorBootText := string(vendorBoot)
+	for _, want := range []string{
+		"ConditionPathExists=|/etc/systemd/system/multi-user.target.wants/meshvpn-vendor.service",
+		"ConditionPathExists=|/run/systemd/system/multi-user.target.wants/meshvpn-vendor.service",
+		"ConditionPathExists=|/usr/lib/systemd/system/multi-user.target.wants/meshvpn-vendor.service",
+	} {
+		if count := strings.Count(vendorBootText, want); count != 1 {
+			t.Fatalf("vendor boot unit count(%q) = %d, want 1:\n%s", want, count, vendorBootText)
+		}
+	}
+
 	// Custom flags with --paths, --no-enable, --no-start, custom --state-dir and --explain-log.
 	destdir2 := t.TempDir()
 	stdout, stderr, err = runBashScript(t, script, env,
