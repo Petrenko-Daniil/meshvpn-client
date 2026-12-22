@@ -203,3 +203,95 @@ class _ChevronPainter extends CustomPainter {
     return oldDelegate.expanded != expanded || oldDelegate.color != color;
   }
 }
+
+/// Small vector icon drawn with [CustomPaint] for top-level navigation tabs.
+class NavGlyph extends StatelessWidget {
+  const NavGlyph({
+    super.key,
+    required this.kind,
+    required this.color,
+    this.size = 15,
+  });
+
+  final NavGlyphKind kind;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size.square(size),
+      painter: _NavGlyphPainter(kind: kind, color: color),
+    );
+  }
+}
+
+enum NavGlyphKind {
+  status,
+  importBundle,
+  settings,
+}
+
+class _NavGlyphPainter extends CustomPainter {
+  const _NavGlyphPainter({required this.kind, required this.color});
+
+  final NavGlyphKind kind;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.shortestSide;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = s * 0.11
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    switch (kind) {
+      case NavGlyphKind.status:
+        final line = Path()
+          ..moveTo(s * 0.12, s * 0.52)
+          ..lineTo(s * 0.30, s * 0.52)
+          ..lineTo(s * 0.42, s * 0.24)
+          ..lineTo(s * 0.58, s * 0.76)
+          ..lineTo(s * 0.70, s * 0.52)
+          ..lineTo(s * 0.88, s * 0.52);
+        canvas.drawPath(line, paint);
+
+      case NavGlyphKind.importBundle:
+        final arrow = Path()
+          ..moveTo(s * 0.50, s * 0.16)
+          ..lineTo(s * 0.50, s * 0.62)
+          ..moveTo(s * 0.30, s * 0.44)
+          ..lineTo(s * 0.50, s * 0.64)
+          ..lineTo(s * 0.70, s * 0.44);
+        canvas.drawPath(arrow, paint);
+        final tray = Path()
+          ..moveTo(s * 0.18, s * 0.62)
+          ..lineTo(s * 0.18, s * 0.82)
+          ..lineTo(s * 0.82, s * 0.82)
+          ..lineTo(s * 0.82, s * 0.62);
+        canvas.drawPath(tray, paint);
+
+      case NavGlyphKind.settings:
+        final yOffsets = <double>[0.28, 0.50, 0.72];
+        final knobX = <double>[0.36, 0.66, 0.46];
+        for (var i = 0; i < yOffsets.length; i++) {
+          final y = s * yOffsets[i];
+          final kx = s * knobX[i];
+          canvas.drawLine(Offset(s * 0.16, y), Offset(s * 0.84, y), paint);
+          canvas.drawCircle(
+            Offset(kx, y),
+            s * 0.085,
+            Paint()..color = color,
+          );
+        }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _NavGlyphPainter oldDelegate) {
+    return oldDelegate.kind != kind || oldDelegate.color != color;
+  }
+}

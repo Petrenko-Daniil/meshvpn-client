@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/status_glyph.dart';
+import 'package:meshvpn_ui/ui_theme.dart';
 import 'package:meshvpn_ui/vpn_client.dart';
 
 /// Main desktop status screen displaying clear visual runtime states, key
@@ -145,154 +146,141 @@ class _StatusScreenState extends State<StatusScreen> {
 
     final uptimeSeconds = _status.running ? _status.uptimeSeconds : 0;
 
-    return ColoredBox(
-      color: _Palette.background,
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _Header(
-                  title: s.appTitle,
-                  subtitle: s.appSubtitle,
-                  canControl: canControl,
-                  readOnlyLabel: s.readOnlyBadge,
-                  liveLabel: s.liveBadge,
-                ),
-                const SizedBox(height: 16),
-                _HeroStatusCard(
-                  kind: visualKind,
-                  theme: visualTheme,
-                  title: s.visualTitle(visualKind),
-                  subtitle: s.visualSubtitle(
-                    visualKind,
-                    rawState: _status.state,
-                    age: statusAge,
-                  ),
-                  rawState: _status.state,
-                  staleBadgeLabel:
-                      visualKind == VisualStatusKind.stale ? s.staleBadge : null,
-                  missingBadgeLabel: visualKind == VisualStatusKind.missing
-                      ? s.missingBadge
-                      : null,
-                ),
-                const SizedBox(height: 12),
-                _Card(
-                  children: [
-                    _StatusRow(
-                      label: s.stateLabel,
-                      value: _status.state,
-                      valueKey: const Key('status_state_value'),
-                      valueColor: visualTheme.accent,
-                      monospace: true,
-                    ),
-                    const _Divider(),
-                    _StatusRow(
-                      label: s.currentPathLabel,
-                      value: pathDisplay,
-                      valueKey: const Key('status_path_value'),
-                    ),
-                    if (_status.transport.isNotEmpty) ...[
-                      const _Divider(),
-                      _StatusRow(
-                        label: s.transportLabel,
-                        value: _status.transport,
-                        valueKey: const Key('status_transport_value'),
-                      ),
-                    ],
-                    if (_status.pathState.isNotEmpty) ...[
-                      const _Divider(),
-                      _StatusRow(
-                        label: s.pathStateLabel,
-                        value: _status.pathState,
-                        valueKey: const Key('status_path_state_value'),
-                      ),
-                    ],
-                    if (_status.pathId.isNotEmpty) ...[
-                      const _Divider(),
-                      _StatusRow(
-                        label: s.pathIdLabel,
-                        value: _status.pathId,
-                        valueKey: const Key('status_path_id_value'),
-                        monospace: true,
-                      ),
-                    ],
-                    if (_status.mode.isNotEmpty) ...[
-                      const _Divider(),
-                      _StatusRow(
-                        label: s.modeLabel,
-                        value: _status.mode,
-                        valueKey: const Key('status_mode_value'),
-                        monospace: true,
-                      ),
-                    ],
-                    const _Divider(),
-                    _StatusRow(
-                      label: s.uptimeLabel,
-                      value: s.formatDuration(Duration(seconds: uptimeSeconds)),
-                      valueKey: const Key('status_uptime_value'),
-                    ),
-                    if (_status.bundleSeq != null &&
-                        _status.bundleSeq! > 0) ...[
-                      const _Divider(),
-                      _StatusRow(
-                        label: s.bundleSeqLabel,
-                        value: '${_status.bundleSeq}',
-                        valueKey: const Key('status_bundle_seq_value'),
-                        monospace: true,
-                      ),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 12),
-                _ErrorBox(
-                  label: s.lastErrorLabel,
-                  message: lastErrorDisplay,
-                  hasError: hasError,
-                ),
-                const SizedBox(height: 16),
-                _ActionButton(
-                  key: const Key('connect_disconnect_button'),
-                  label: buttonLabel,
-                  primary: !vpnState.isActive,
-                  enabled: !buttonDisabled,
-                  onPressed: () {
-                    unawaited(_toggleConnection());
-                  },
-                ),
-                if (!canControl &&
-                    disabledReason != null &&
-                    disabledReason.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    disabledReason,
-                    key: const Key('control_disabled_reason'),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      height: 1.35,
-                      color: _Palette.muted,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                _DetailsSection(
-                  strings: s,
-                  status: _status,
-                  expanded: _detailsExpanded,
-                  onToggle: () {
-                    setState(() => _detailsExpanded = !_detailsExpanded);
-                  },
-                ),
-              ],
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Header(
+          title: s.appTitle,
+          subtitle: s.appSubtitle,
+          canControl: canControl,
+          readOnlyLabel: s.readOnlyBadge,
+          liveLabel: s.liveBadge,
+        ),
+        const SizedBox(height: 12),
+        _HeroStatusCard(
+          kind: visualKind,
+          theme: visualTheme,
+          title: s.visualTitle(visualKind),
+          subtitle: s.visualSubtitle(
+            visualKind,
+            rawState: _status.state,
+            age: statusAge,
+          ),
+          rawState: _status.state,
+          staleBadgeLabel:
+              visualKind == VisualStatusKind.stale ? s.staleBadge : null,
+          missingBadgeLabel:
+              visualKind == VisualStatusKind.missing ? s.missingBadge : null,
+        ),
+        const SizedBox(height: 10),
+        UiCard(
+          children: [
+            _StatusRow(
+              label: s.stateLabel,
+              value: _status.state,
+              valueKey: const Key('status_state_value'),
+              valueColor: visualTheme.accent,
+              monospace: true,
+            ),
+            const UiDivider(),
+            _StatusRow(
+              label: s.currentPathLabel,
+              value: pathDisplay,
+              valueKey: const Key('status_path_value'),
+            ),
+            if (_status.transport.isNotEmpty) ...[
+              const UiDivider(),
+              _StatusRow(
+                label: s.transportLabel,
+                value: _status.transport,
+                valueKey: const Key('status_transport_value'),
+              ),
+            ],
+            if (_status.pathState.isNotEmpty) ...[
+              const UiDivider(),
+              _StatusRow(
+                label: s.pathStateLabel,
+                value: _status.pathState,
+                valueKey: const Key('status_path_state_value'),
+              ),
+            ],
+            if (_status.pathId.isNotEmpty) ...[
+              const UiDivider(),
+              _StatusRow(
+                label: s.pathIdLabel,
+                value: _status.pathId,
+                valueKey: const Key('status_path_id_value'),
+                monospace: true,
+              ),
+            ],
+            if (_status.mode.isNotEmpty) ...[
+              const UiDivider(),
+              _StatusRow(
+                label: s.modeLabel,
+                value: _status.mode,
+                valueKey: const Key('status_mode_value'),
+                monospace: true,
+              ),
+            ],
+            const UiDivider(),
+            _StatusRow(
+              label: s.uptimeLabel,
+              value: s.formatDuration(Duration(seconds: uptimeSeconds)),
+              valueKey: const Key('status_uptime_value'),
+            ),
+            if (_status.bundleSeq != null && _status.bundleSeq! > 0) ...[
+              const UiDivider(),
+              _StatusRow(
+                label: s.bundleSeqLabel,
+                value: '${_status.bundleSeq}',
+                valueKey: const Key('status_bundle_seq_value'),
+                monospace: true,
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 10),
+        _ErrorBox(
+          label: s.lastErrorLabel,
+          message: lastErrorDisplay,
+          hasError: hasError,
+        ),
+        const SizedBox(height: 12),
+        UiActionButton(
+          key: const Key('connect_disconnect_button'),
+          label: buttonLabel,
+          primary: !vpnState.isActive,
+          enabled: !buttonDisabled,
+          onPressed: () {
+            unawaited(_toggleConnection());
+          },
+        ),
+        if (!canControl &&
+            disabledReason != null &&
+            disabledReason.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            disabledReason,
+            key: const Key('control_disabled_reason'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 12,
+              height: 1.35,
+              color: UiPalette.muted,
             ),
           ),
+        ],
+        const SizedBox(height: 14),
+        _DetailsSection(
+          strings: s,
+          status: _status,
+          expanded: _detailsExpanded,
+          onToggle: () {
+            setState(() => _detailsExpanded = !_detailsExpanded);
+          },
         ),
-      ),
+      ],
     );
   }
 
@@ -309,93 +297,50 @@ class _StatusScreenState extends State<StatusScreen> {
   static _VisualTheme _themeFor(VisualStatusKind kind) {
     return switch (kind) {
       VisualStatusKind.connected => const _VisualTheme(
-          accent: _Palette.green,
-          surface: _Palette.greenSurface,
-          border: _Palette.greenBorder,
+          accent: UiPalette.green,
+          surface: UiPalette.greenSurface,
+          border: UiPalette.greenBorder,
         ),
       VisualStatusKind.connecting ||
       VisualStatusKind.starting ||
       VisualStatusKind.stopping =>
         const _VisualTheme(
-          accent: _Palette.sky,
-          surface: _Palette.skySurface,
-          border: _Palette.skyBorder,
+          accent: UiPalette.sky,
+          surface: UiPalette.skySurface,
+          border: UiPalette.skyBorder,
         ),
       VisualStatusKind.noPath => const _VisualTheme(
-          accent: _Palette.amber,
-          surface: _Palette.amberSurface,
-          border: _Palette.amberBorder,
+          accent: UiPalette.amber,
+          surface: UiPalette.amberSurface,
+          border: UiPalette.amberBorder,
         ),
       VisualStatusKind.degraded => const _VisualTheme(
-          accent: _Palette.orange,
-          surface: _Palette.orangeSurface,
-          border: _Palette.orangeBorder,
+          accent: UiPalette.orange,
+          surface: UiPalette.orangeSurface,
+          border: UiPalette.orangeBorder,
         ),
       VisualStatusKind.error => const _VisualTheme(
-          accent: _Palette.red,
-          surface: _Palette.errorSurface,
-          border: _Palette.errorBorder,
+          accent: UiPalette.red,
+          surface: UiPalette.errorSurface,
+          border: UiPalette.errorBorder,
         ),
       VisualStatusKind.stale => const _VisualTheme(
-          accent: _Palette.yellow,
-          surface: _Palette.yellowSurface,
-          border: _Palette.yellowBorder,
+          accent: UiPalette.yellow,
+          surface: UiPalette.yellowSurface,
+          border: UiPalette.yellowBorder,
         ),
       VisualStatusKind.missing => const _VisualTheme(
-          accent: _Palette.slateLight,
-          surface: _Palette.missingSurface,
-          border: _Palette.missingBorder,
+          accent: UiPalette.slateLight,
+          surface: UiPalette.missingSurface,
+          border: UiPalette.missingBorder,
         ),
       VisualStatusKind.stopped => const _VisualTheme(
-          accent: _Palette.muted,
-          surface: _Palette.surface,
-          border: _Palette.border,
+          accent: UiPalette.muted,
+          surface: UiPalette.surface,
+          border: UiPalette.border,
         ),
     };
   }
-}
-
-class _Palette {
-  static const Color background = Color(0xFF0B1120);
-  static const Color surface = Color(0xFF131C2E);
-  static const Color surfaceInset = Color(0xFF0E1626);
-  static const Color border = Color(0xFF243248);
-  static const Color divider = Color(0xFF1E2B40);
-
-  static const Color text = Color(0xFFF8FAFC);
-  static const Color secondaryText = Color(0xFFCBD5E1);
-  static const Color muted = Color(0xFF8B9BB4);
-  static const Color slateLight = Color(0xFF94A3B8);
-
-  static const Color green = Color(0xFF22C55E);
-  static const Color greenSurface = Color(0xFF0D2418);
-  static const Color greenBorder = Color(0xFF1C4F33);
-
-  static const Color sky = Color(0xFF38BDF8);
-  static const Color skySurface = Color(0xFF0C2032);
-  static const Color skyBorder = Color(0xFF1B4A6D);
-
-  static const Color amber = Color(0xFFF59E0B);
-  static const Color amberSurface = Color(0xFF291C0B);
-  static const Color amberBorder = Color(0xFF664413);
-
-  static const Color orange = Color(0xFFFB923C);
-  static const Color orangeSurface = Color(0xFF2A190E);
-  static const Color orangeBorder = Color(0xFF6B3C1A);
-
-  static const Color yellow = Color(0xFFEAB308);
-  static const Color yellowSurface = Color(0xFF28210A);
-  static const Color yellowBorder = Color(0xFF634E13);
-
-  static const Color red = Color(0xFFEF4444);
-  static const Color errorSurface = Color(0xFF2E1216);
-  static const Color errorBorder = Color(0xFF70242C);
-
-  static const Color missingSurface = Color(0xFF151F30);
-  static const Color missingBorder = Color(0xFF33435C);
-
-  static const Color primaryButton = Color(0xFF2563EB);
-  static const Color secondaryButton = Color(0xFF273449);
 }
 
 class _VisualTheme {
@@ -428,7 +373,7 @@ class _Header extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final badgeLabel = canControl ? liveLabel : readOnlyLabel;
-    final badgeColor = canControl ? _Palette.sky : _Palette.muted;
+    final badgeColor = canControl ? UiPalette.sky : UiPalette.muted;
     return Row(
       children: [
         Expanded(
@@ -440,7 +385,7 @@ class _Header extends StatelessWidget {
                 style: const TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.w700,
-                  color: _Palette.text,
+                  color: UiPalette.text,
                   letterSpacing: -0.3,
                 ),
               ),
@@ -449,18 +394,18 @@ class _Header extends StatelessWidget {
                 subtitle,
                 style: const TextStyle(
                   fontSize: 12,
-                  color: _Palette.muted,
+                  color: UiPalette.muted,
                 ),
               ),
             ],
           ),
         ),
-        _Pill(
+        UiPill(
           label: badgeLabel,
           dotColor: badgeColor,
-          backgroundColor: _Palette.surface,
-          borderColor: _Palette.border,
-          textColor: _Palette.secondaryText,
+          backgroundColor: UiPalette.surface,
+          borderColor: UiPalette.border,
+          textColor: UiPalette.secondaryText,
         ),
       ],
     );
@@ -496,7 +441,7 @@ class _HeroStatusCard extends StatelessWidget {
         border: Border.all(color: theme.border),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -533,29 +478,29 @@ class _HeroStatusCard extends StatelessWidget {
                         style: const TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.w700,
-                          color: _Palette.text,
+                          color: UiPalette.text,
                           letterSpacing: -0.2,
                         ),
                       ),
                       if (staleBadgeLabel != null)
-                        _Pill(
+                        UiPill(
                           key: const Key('status_stale_badge'),
                           label: staleBadgeLabel!,
                           backgroundColor:
-                              _Palette.yellow.withValues(alpha: 0.16),
-                          borderColor: _Palette.yellow.withValues(alpha: 0.45),
-                          textColor: _Palette.yellow,
+                              UiPalette.yellow.withValues(alpha: 0.16),
+                          borderColor: UiPalette.yellow.withValues(alpha: 0.45),
+                          textColor: UiPalette.yellow,
                           uppercase: true,
                         ),
                       if (missingBadgeLabel != null)
-                        _Pill(
+                        UiPill(
                           key: const Key('status_missing_badge'),
                           label: missingBadgeLabel!,
                           backgroundColor:
-                              _Palette.slateLight.withValues(alpha: 0.14),
+                              UiPalette.slateLight.withValues(alpha: 0.14),
                           borderColor:
-                              _Palette.slateLight.withValues(alpha: 0.35),
-                          textColor: _Palette.secondaryText,
+                              UiPalette.slateLight.withValues(alpha: 0.35),
+                          textColor: UiPalette.secondaryText,
                           uppercase: true,
                         ),
                     ],
@@ -567,16 +512,17 @@ class _HeroStatusCard extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 13,
                       height: 1.35,
-                      color: _Palette.secondaryText,
+                      color: UiPalette.secondaryText,
                     ),
                   ),
                   const SizedBox(height: 8),
-                  _Pill(
+                  UiPill(
                     label: rawState,
                     dotColor: theme.accent,
-                    backgroundColor: _Palette.surfaceInset.withValues(alpha: 0.7),
+                    backgroundColor:
+                        UiPalette.surfaceInset.withValues(alpha: 0.7),
                     borderColor: theme.border,
-                    textColor: _Palette.secondaryText,
+                    textColor: UiPalette.secondaryText,
                     monospace: true,
                   ),
                 ],
@@ -589,97 +535,12 @@ class _HeroStatusCard extends StatelessWidget {
   }
 }
 
-class _Pill extends StatelessWidget {
-  const _Pill({
-    super.key,
-    required this.label,
-    required this.backgroundColor,
-    required this.borderColor,
-    required this.textColor,
-    this.dotColor,
-    this.monospace = false,
-    this.uppercase = false,
-  });
-
-  final String label;
-  final Color backgroundColor;
-  final Color borderColor;
-  final Color textColor;
-  final Color? dotColor;
-  final bool monospace;
-  final bool uppercase;
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: backgroundColor,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: borderColor),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (dotColor != null) ...[
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
-                ),
-                child: const SizedBox(width: 6, height: 6),
-              ),
-              const SizedBox(width: 6),
-            ],
-            Text(
-              uppercase ? label.toUpperCase() : label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: textColor,
-                fontFamily: monospace ? 'monospace' : null,
-                letterSpacing: uppercase ? 0.5 : 0,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Card extends StatelessWidget {
-  const _Card({required this.children});
-
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: _Palette.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: _Palette.border),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: children,
-        ),
-      ),
-    );
-  }
-}
-
 class _StatusRow extends StatelessWidget {
   const _StatusRow({
     required this.label,
     required this.value,
     this.valueKey,
-    this.valueColor = _Palette.text,
+    this.valueColor = UiPalette.text,
     this.monospace = false,
   });
 
@@ -692,7 +553,7 @@ class _StatusRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
+      padding: const EdgeInsets.symmetric(vertical: 5),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -702,7 +563,7 @@ class _StatusRow extends StatelessWidget {
               label,
               style: const TextStyle(
                 fontSize: 13,
-                color: _Palette.muted,
+                color: UiPalette.muted,
               ),
             ),
           ),
@@ -726,18 +587,6 @@ class _StatusRow extends StatelessWidget {
   }
 }
 
-class _Divider extends StatelessWidget {
-  const _Divider();
-
-  @override
-  Widget build(BuildContext context) {
-    return const DecoratedBox(
-      decoration: BoxDecoration(color: _Palette.divider),
-      child: SizedBox(height: 1),
-    );
-  }
-}
-
 class _ErrorBox extends StatelessWidget {
   const _ErrorBox({
     required this.label,
@@ -753,14 +602,14 @@ class _ErrorBox extends StatelessWidget {
   Widget build(BuildContext context) {
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: hasError ? _Palette.errorSurface : _Palette.surface,
+        color: hasError ? UiPalette.errorSurface : UiPalette.surface,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: hasError ? _Palette.errorBorder : _Palette.border,
+          color: hasError ? UiPalette.errorBorder : UiPalette.border,
         ),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -769,7 +618,7 @@ class _ErrorBox extends StatelessWidget {
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
-                color: hasError ? _Palette.red : _Palette.muted,
+                color: hasError ? UiPalette.red : UiPalette.muted,
               ),
             ),
             const SizedBox(height: 5),
@@ -779,7 +628,7 @@ class _ErrorBox extends StatelessWidget {
               style: TextStyle(
                 fontSize: 13,
                 height: 1.35,
-                color: hasError ? _Palette.text : _Palette.secondaryText,
+                color: hasError ? UiPalette.text : UiPalette.secondaryText,
               ),
             ),
           ],
@@ -894,9 +743,9 @@ class _DetailsSection extends StatelessWidget {
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: _Palette.surface,
+        color: UiPalette.surface,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: _Palette.border),
+        border: Border.all(color: UiPalette.border),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -911,7 +760,7 @@ class _DetailsSection extends StatelessWidget {
             onToggle: onToggle,
           ),
           if (expanded) ...[
-            const _Divider(),
+            const UiDivider(),
             Padding(
               key: const Key('details_section'),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -920,7 +769,7 @@ class _DetailsSection extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   for (var i = 0; i < fields.length; i++) ...[
-                    if (i > 0) const _Divider(),
+                    if (i > 0) const UiDivider(),
                     _DetailRow(
                       jsonKey: fields[i].key,
                       label: fields[i].label,
@@ -997,7 +846,7 @@ class _DetailsToggleHeaderState extends State<_DetailsToggleHeader> {
                 bottom: Radius.circular(widget.expanded ? 0 : 12),
               ),
               border: _focused
-                  ? Border.all(color: _Palette.sky, width: 1.5)
+                  ? Border.all(color: UiPalette.sky, width: 1.5)
                   : null,
             ),
             child: Padding(
@@ -1015,15 +864,15 @@ class _DetailsToggleHeaderState extends State<_DetailsToggleHeader> {
                               style: const TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: _Palette.text,
+                                color: UiPalette.text,
                               ),
                             ),
                             const SizedBox(width: 8),
-                            _Pill(
+                            UiPill(
                               label: widget.countLabel,
-                              backgroundColor: _Palette.surfaceInset,
-                              borderColor: _Palette.border,
-                              textColor: _Palette.muted,
+                              backgroundColor: UiPalette.surfaceInset,
+                              borderColor: UiPalette.border,
+                              textColor: UiPalette.muted,
                             ),
                           ],
                         ),
@@ -1032,7 +881,7 @@ class _DetailsToggleHeaderState extends State<_DetailsToggleHeader> {
                           widget.hint,
                           style: const TextStyle(
                             fontSize: 11,
-                            color: _Palette.muted,
+                            color: UiPalette.muted,
                           ),
                         ),
                       ],
@@ -1040,7 +889,7 @@ class _DetailsToggleHeaderState extends State<_DetailsToggleHeader> {
                   ),
                   ChevronGlyph(
                     expanded: widget.expanded,
-                    color: _Palette.secondaryText,
+                    color: UiPalette.secondaryText,
                   ),
                 ],
               ),
@@ -1083,7 +932,7 @@ class _DetailRow extends StatelessWidget {
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w500,
-                    color: _Palette.secondaryText,
+                    color: UiPalette.secondaryText,
                   ),
                 ),
                 const SizedBox(height: 1),
@@ -1092,7 +941,7 @@ class _DetailRow extends StatelessWidget {
                   style: const TextStyle(
                     fontSize: 10,
                     fontFamily: 'monospace',
-                    color: _Palette.muted,
+                    color: UiPalette.muted,
                   ),
                 ),
               ],
@@ -1108,105 +957,11 @@ class _DetailRow extends StatelessWidget {
                 fontSize: 12,
                 fontWeight: isUnset ? FontWeight.w400 : FontWeight.w600,
                 fontFamily: 'monospace',
-                color: isUnset ? _Palette.muted : _Palette.text,
+                color: isUnset ? UiPalette.muted : UiPalette.text,
               ),
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _ActionButton extends StatefulWidget {
-  const _ActionButton({
-    super.key,
-    required this.label,
-    required this.primary,
-    required this.enabled,
-    required this.onPressed,
-  });
-
-  final String label;
-  final bool primary;
-  final bool enabled;
-  final VoidCallback onPressed;
-
-  @override
-  State<_ActionButton> createState() => _ActionButtonState();
-}
-
-class _ActionButtonState extends State<_ActionButton> {
-  bool _hovered = false;
-  bool _focused = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final baseColor =
-        widget.primary ? _Palette.primaryButton : _Palette.secondaryButton;
-    final background = !widget.enabled
-        ? baseColor.withValues(alpha: 0.42)
-        : _hovered
-            ? Color.lerp(baseColor, const Color(0xFFFFFFFF), 0.1)!
-            : baseColor;
-
-    return Semantics(
-      button: true,
-      enabled: widget.enabled,
-      label: widget.label,
-      child: FocusableActionDetector(
-        enabled: widget.enabled,
-        mouseCursor: widget.enabled
-            ? SystemMouseCursors.click
-            : SystemMouseCursors.basic,
-        onShowHoverHighlight: (value) {
-          setState(() => _hovered = value);
-        },
-        onShowFocusHighlight: (value) {
-          setState(() => _focused = value);
-        },
-        shortcuts: const <ShortcutActivator, Intent>{
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-        },
-        actions: <Type, Action<Intent>>{
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              if (widget.enabled) {
-                widget.onPressed();
-              }
-              return null;
-            },
-          ),
-        },
-        child: GestureDetector(
-          onTap: widget.enabled ? widget.onPressed : null,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: background,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: _focused ? _Palette.sky : const Color(0x00000000),
-                width: 2,
-              ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 13),
-              child: Center(
-                child: Text(
-                  widget.label,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: widget.enabled
-                        ? _Palette.text
-                        : _Palette.text.withValues(alpha: 0.58),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }

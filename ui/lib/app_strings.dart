@@ -120,6 +120,66 @@ class AppStrings {
   String get fieldLastError => isRussian ? 'Последняя ошибка' : 'Last error';
   String get fieldBundleSeq => isRussian ? 'Версия бандла' : 'Bundle sequence';
 
+  // Navigation labels.
+  String get navStatus => isRussian ? 'Статус' : 'Status';
+  String get navImportBundle => isRussian ? 'Импорт бандла' : 'Import bundle';
+  String get navSettings => isRussian ? 'Настройки' : 'Settings';
+
+  // Settings screen strings.
+  String get settingsTitle => isRussian ? 'Настройки' : 'Settings';
+  String get settingsSubtitle => isRussian
+      ? 'Параметры работы (только в памяти)'
+      : 'Runtime preferences (in memory)';
+  String get inMemoryBadge => isRussian ? 'В памяти' : 'In memory';
+  String get inMemoryNotice => isRussian
+      ? 'Настройки хранятся только в памяти и сбрасываются при перезапуске приложения.'
+      : 'Settings are held in memory only and reset when the app restarts.';
+  String get dataSourceLabel => isRussian ? 'Источник данных' : 'Data source';
+  String get dataSourceHint => isRussian
+      ? 'Переключение между CLI-клиентом (только чтение) и тестовым клиентом в памяти.'
+      : 'Switch between the read-only CLI client and the in-memory fake client.';
+  String get dataSourceCli =>
+      isRussian ? 'Реальный CLI' : 'Real CLI';
+  String get dataSourceFake =>
+      isRussian ? 'Тестовый (fake)' : 'Fake';
+  String get dataSourceExternalNotice => isRussian
+      ? 'Передан внешний клиент; переключение источника недоступно.'
+      : 'An external client was provided; switching source is disabled.';
+  String get binaryPathLabel =>
+      isRussian ? 'Путь к meshvpn' : 'meshvpn binary path';
+  String get binaryPathHint => isRussian
+      ? 'Имя исполняемого файла или полный путь для status --json.'
+      : 'Executable name or full path passed to status --json.';
+  String get binaryPathApply => isRussian ? 'Применить' : 'Apply';
+  String get binaryPathReset => isRussian ? 'Сбросить' : 'Reset';
+  String get languageLabel => isRussian ? 'Язык интерфейса' : 'Language';
+  String get languageHint => isRussian
+      ? 'Переопределите язык системы или следуйте ему автоматически.'
+      : 'Override the system language or follow it automatically.';
+  String get languageSystem => isRussian ? 'Системный' : 'System';
+  String get languageEnglish => 'English';
+  String get languageRussian => 'Русский';
+
+  // Import bundle placeholder screen strings.
+  String get importTitle => isRussian ? 'Импорт бандла' : 'Import bundle';
+  String get importSubtitle => isRussian
+      ? 'Только интерфейс — интеграция с CLI пока не подключена'
+      : 'UI only — CLI integration is not wired yet';
+  String get importNotWiredBadge => isRussian ? 'Только UI' : 'UI only';
+  String get importCardTitle => isRussian
+      ? 'Импорт бандла пока не подключён'
+      : 'Bundle import is not wired yet';
+  String get importCardBody => isRussian
+      ? 'Этот экран — заготовка интерфейса. Выбор файла, проверка и установка бандла через CLI meshvpn ещё не реализованы.'
+      : 'This screen is a UI placeholder. File selection, validation, and installation through the meshvpn CLI are not wired yet.';
+  String get importPathLabel =>
+      isRussian ? 'Файл бандла' : 'Bundle file path';
+  String get importPathPlaceholder => '/path/to/bundle.mvb';
+  String get importAction => isRussian ? 'Импортировать бандл' : 'Import bundle';
+  String get importDisabledReason => isRussian
+      ? 'Действие недоступно: импорт бандла из графического клиента пока не подключён.'
+      : 'Disabled: bundle import is not wired yet in the desktop UI.';
+
   String visualTitle(VisualStatusKind kind) {
     return switch (kind) {
       VisualStatusKind.connected => isRussian ? 'Подключено' : 'Connected',
