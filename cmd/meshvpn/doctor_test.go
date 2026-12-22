@@ -500,3 +500,103 @@ func TestDoctorCLIFlagsAndJSON(t *testing.T) {
 		t.Fatal("expected error for zero timeout")
 	}
 }
+
+func TestDoctorLocalRules(t *testing.T) {
+	dir, _, _, _ := setupDoctorEnrolledDir(t, 44)
+	now := time.Now().UTC()
+
+	// Without --rules, local_rules check is omitted.
+	repNoRules := runDoctor(context.Background(), dir, time.Second, okDoctorDeps(now))
+	for _, c := range repNoRules.Checks {
+		if c.Name == "local_rules" {
+			t.Fatalf("unexpected local_rules check when --rules not given: %+v", c)
+		}
+	}
+
+	rulesDir := t.TempDir()
+	validPath := filepath.Join(rulesDir, "secret-rules.json")
+	if err := os.WriteFile(validPath, []byte(`{
+		"version": 1,
+		"rules": [
+			{"id": "my-secret-rule", "domain_suffix": ["internal.secret.example"], "ip_cidr": ["192.0.2.0/24"], "action": "direct"},
+			{"id": "fallback-tunnel", "ip_cidr": ["0.0.0.0/0"], "action": "tunnel"}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := okDoctorDeps(now)
+	deps.rulesFile = validPath
+	rep := runDoctor(context.Background(), dir, time.Second, deps)
+	rc := doctorCheckByName(t, rep, "local_rules")
+	if rc.Status != doctorOK {
+		t.Fatalf("expected local_rules ok, got %+v", rc)
+	}
+	for _, want := range []string{"version=1", "rules=2", "direct=1", "tunnel=1", "domains=1", "cidrs=2"} {
+		if !strings.Contains(rc.Detail, want) {
+			t.Fatalf("local_rules detail missing %q: %s", want, rc.Detail)
+		}
+	}
+	for _, forbidden := range []string{"my-secret-rule", "fallback-tunnel", "internal.secret.example", "192.0.2.0/24", validPath, "secret-rules.json"} {
+		if strings.Contains(rc.Detail, forbidden) {
+			t.Fatalf("local_rules leaked %q: %s", forbidden, rc.Detail)
+		}
+	}
+
+	// Windows warns on direct rules.
+	winCheck := evaluateLocalRules(validPath, "windows")
+	if winCheck.Status != doctorWarn || winCheck.Hint == "" {
+		t.Fatalf("expected windows warn for direct rule, got %+v", winCheck)
+	}
+
+	// Linux warns on direct IPv6 CIDRs.
+	v6Path := filepath.Join(rulesDir, "v6.json")
+	if err := os.WriteFile(v6Path, []byte(`{
+		"version": 1,
+		"rules": [{"id": "d6", "ip_cidr": ["2001:db8::/32"], "action": "direct"}]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linCheck := evaluateLocalRules(v6Path, "linux")
+	if linCheck.Status != doctorWarn || linCheck.Hint == "" || !strings.Contains(linCheck.Detail, "IPv6") {
+		t.Fatalf("expected linux IPv6 warn, got %+v", linCheck)
+	}
+
+	// Invalid file fails with hint and redacted IP.
+	badPath := filepath.Join(rulesDir, "bad-rules.json")
+	if err := os.WriteFile(badPath, []byte(`{"version":1,"rules":[{"action":"direct","ip_cidr":["0.0.0.0/0"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deps.rulesFile = badPath
+	repBad := runDoctor(context.Background(), dir, time.Second, deps)
+	if repBad.OK {
+		t.Fatalf("expected report fail for invalid rules file")
+	}
+	badC := doctorCheckByName(t, repBad, "local_rules")
+	if badC.Status != doctorFail || badC.Hint == "" {
+		t.Fatalf("expected local_rules fail with hint, got %+v", badC)
+	}
+	if strings.Contains(badC.Detail, "0.0.0.0") || strings.Contains(badC.Detail, badPath) {
+		t.Fatalf("invalid local_rules leaked IP or path: %s", badC.Detail)
+	}
+
+	// Missing file fails without leaking file path.
+	missingPath := filepath.Join(rulesDir, "private-missing.json")
+	deps.rulesFile = missingPath
+	repMiss := runDoctor(context.Background(), dir, time.Second, deps)
+	missC := doctorCheckByName(t, repMiss, "local_rules")
+	if missC.Status != doctorFail || missC.Hint == "" || strings.Contains(missC.Detail, "private-missing.json") {
+		t.Fatalf("unexpected missing local_rules check: %+v", missC)
+	}
+
+	// CLI --rules flag wiring.
+	var stdout, stderr bytes.Buffer
+	_ = dispatch([]string{"doctor", "--state-dir", dir, "--rules", badPath, "--timeout", "100ms", "--json"}, &stdout, &stderr)
+	var cliRep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &cliRep); err != nil {
+		t.Fatalf("invalid json stdout=%q err=%v", stdout.String(), err)
+	}
+	if got := doctorCheckByName(t, cliRep, "local_rules"); got.Status != doctorFail {
+		t.Fatalf("cli local_rules=%+v, want fail", got)
+	}
+}

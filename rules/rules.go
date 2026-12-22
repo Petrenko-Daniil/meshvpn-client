@@ -490,20 +490,28 @@ func normalizeDomainSuffix(s string) (string, error) {
 	return a, nil
 }
 
-func normalizeQueryDomain(s string) (string, bool) {
+// NormalizeQueryDomain normalizes a destination domain for matching and
+// rejects empty strings, leading dots, whitespace/URL/wildcard characters,
+// overlong names, IP literals, and invalid IDNA labels.
+func NormalizeQueryDomain(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	s = strings.TrimSuffix(s, ".")
 	if s == "" || strings.HasPrefix(s, ".") || strings.ContainsAny(s, " \t/:*") {
-		return "", false
+		return "", fmt.Errorf("rules: invalid domain %q", s)
 	}
 	a, err := idnaProfile.ToASCII(s)
 	if err != nil || a == "" || len(a) > MaxDomainLen {
-		return "", false
+		return "", fmt.Errorf("rules: invalid domain %q", s)
 	}
 	if _, err := netip.ParseAddr(a); err == nil {
-		return "", false
+		return "", fmt.Errorf("rules: IP literal %q is not a valid domain", s)
 	}
-	return a, true
+	return a, nil
+}
+
+func normalizeQueryDomain(s string) (string, bool) {
+	a, err := NormalizeQueryDomain(s)
+	return a, err == nil
 }
 
 func normalizeCIDRs(raw []string, action Action, ctx string) ([]netip.Prefix, error) {

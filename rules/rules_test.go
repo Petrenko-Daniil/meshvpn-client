@@ -266,6 +266,27 @@ func TestMatchIDNAndNilReceiver(t *testing.T) {
 	}
 }
 
+func TestNormalizeQueryDomain(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"Example.COM.", "example.com"},
+		{"  sub.example.net  ", "sub.example.net"},
+		{"сайт.РФ", "xn--80aswg.xn--p1ai"},
+	} {
+		got, err := NormalizeQueryDomain(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeQueryDomain(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", ".", ".example.com", "bad domain", "https://example.com", "*.example.com", "example.com:443", "192.0.2.1", "2001:db8::1"} {
+		if got, err := NormalizeQueryDomain(bad); err == nil {
+			t.Fatalf("NormalizeQueryDomain(%q) = %q, want error", bad, got)
+		}
+	}
+}
+
 func TestParseStrictRejections(t *testing.T) {
 	cases := []struct {
 		name    string

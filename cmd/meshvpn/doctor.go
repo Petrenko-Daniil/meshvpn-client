@@ -68,6 +68,7 @@ type doctorDeps struct {
 	checkTUNPriv func() doctorCheck
 	checkTooling func() doctorCheck
 	processAlive func(pid int) bool
+	rulesFile    string
 }
 
 func defaultDoctorDeps() doctorDeps {
@@ -98,6 +99,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
+	rulesFile := addRulesFlag(fs)
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint probe timeout")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	if err := fs.Parse(args); err != nil {
@@ -110,7 +112,9 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--timeout must be positive")
 	}
 	dir := resolveStateDir(*stateDir)
-	rep := runDoctor(context.Background(), dir, *timeout, defaultDoctorDeps())
+	deps := defaultDoctorDeps()
+	deps.rulesFile = *rulesFile
+	rep := runDoctor(context.Background(), dir, *timeout, deps)
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -207,6 +211,9 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 
 	rep.Checks = append(rep.Checks, authCheck)
 	rep.Checks = append(rep.Checks, checkEntriesReachable(ctx, cfg, timeout, killSwitchLikely, deps, red))
+	if deps.rulesFile != "" {
+		rep.Checks = append(rep.Checks, evaluateLocalRules(deps.rulesFile, runtime.GOOS))
+	}
 
 	for i := range rep.Checks {
 		rep.Checks[i].Detail = red.clean(rep.Checks[i].Detail)

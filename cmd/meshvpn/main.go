@@ -6,9 +6,10 @@
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--rules FILE] [--explain-log FILE]
 //	meshvpn down
 //	meshvpn status [--state-dir DIR] [--json]
-//	meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
+//	meshvpn doctor [--state-dir DIR] [--rules FILE] [--timeout 5s] [--json]
 //	meshvpn service install|uninstall|start|stop   (Windows)
 //	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--rules FILE] [--explain-log FILE]
+//	meshvpn rules check FILE [--domain X | --ip Y] [--json]
 //	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
 //	meshvpn timeline [--since 1h] [--session ID] [--json]
 //	meshvpn fixture-config <client.json> [--sni NAME]... [--server ADDR]... [--transports LIST] > paths.json
@@ -65,9 +66,10 @@ usage:
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--rules FILE] [--explain-log FILE]
   meshvpn down
   meshvpn status [--state-dir DIR] [--json]
-  meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
+  meshvpn doctor [--state-dir DIR] [--rules FILE] [--timeout 5s] [--json]
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
   meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--rules FILE] [--explain-log FILE] [--log-level LEVEL]
+  meshvpn rules check FILE [--domain X | --ip Y] [--json]
   meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
   meshvpn timeline [--since 1h] [--session ID] [--json] [--dir DIR]
   meshvpn fixture-config CLIENT_JSON [--sni NAME]... [--server ADDR]... [--transports LIST]
@@ -94,6 +96,8 @@ func dispatchIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdBundle(args[1:], stdout, stderr)
 	case "run":
 		err = cmdRun(args[1:], stderr)
+	case "rules":
+		err = cmdRules(args[1:], stdout, stderr)
 	case "paths":
 		err = cmdPaths(args[1:], stdout, stderr)
 	case "up":
