@@ -143,6 +143,7 @@ func cmdService(args []string, stderr io.Writer) error {
 		}); err != nil {
 			return err
 		}
+		recordIPCOperator(data, stderr)
 		_, _ = fmt.Fprintf(stderr, "installed %s (automatic start); start it with `meshvpn service start`\n", service.DefaultName)
 		return nil
 	case "uninstall":
