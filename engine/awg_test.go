@@ -178,7 +178,20 @@ func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
 	httpPort := startAWGProbeHTTPServer(t)
 	srvPub, srvPriv := genX25519(t)
 
-	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
+	lo := loopbackDefaultInterface()
+	srvRoute := map[string]any{"final": "direct"}
+	if lo != "" {
+		srvRoute["default_interface"] = lo
+	}
+	srvRaw, err := json.Marshal(map[string]any{
+		"log":       map[string]any{"level": "error"},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route":     srvRoute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: srvRaw})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +234,7 @@ func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
 	// HTTP server is reachable inside the tunnel at 10.77.0.1.
 	target := net.JoinHostPort("10.77.0.1", httpPort)
 	spec := cfg.Candidates()[0].Spec
-	eng, err := engine.New(engine.Config{
+	engCfg := engine.Config{
 		Decider:        &switchDecider{d: path.Decision{Path: spec.ID, Reason: path.ReasonPrimary}},
 		Resolver:       cfg.MarkedResolver(0),
 		ProbeTarget:    target,
@@ -230,7 +243,9 @@ func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
 		DialTimeout:    5 * time.Second,
 		SampleInterval: 50 * time.Millisecond,
 		LogLevel:       "error",
-	})
+	}
+	engine.SetDefaultInterfaceForTest(&engCfg, lo)
+	eng, err := engine.New(engCfg)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}

@@ -81,6 +81,8 @@ func boxConfig(c *Config, listen string) (map[string]any, error) {
 	route := map[string]any{"final": meshTag}
 	if c.Protect != nil {
 		route["auto_detect_interface"] = true
+	} else if c.defaultInterface != "" {
+		route["default_interface"] = c.defaultInterface
 	}
 	cfg := map[string]any{
 		"log":      map[string]any{"level": c.LogLevel},

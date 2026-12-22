@@ -32,6 +32,16 @@ var (
 	usedTestTCP            = map[uint16]bool{}
 )
 
+// loopbackDefaultInterface returns "lo" when loopback is up so hermetic
+// loopback tests do not depend on a host default route (sing-box otherwise
+// logs "missing default interface" and pauses WireGuard/AWG endpoints).
+func loopbackDefaultInterface() string {
+	if ifi, err := net.InterfaceByName("lo"); err == nil && ifi.Flags&net.FlagUp != 0 {
+		return "lo"
+	}
+	return ""
+}
+
 // freeTCPPort reserves a free loopback TCP port outside the kernel's ephemeral
 // outbound range (32768..60999) so concurrent outbound dials cannot steal it
 // before sing-box or Xray binds it. The reservation is released on test cleanup.

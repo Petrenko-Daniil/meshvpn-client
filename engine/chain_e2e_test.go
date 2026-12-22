@@ -121,17 +121,22 @@ func startE2EChain(t *testing.T, n int, sink string) e2eChain {
 	sinkAP := netip.MustParseAddrPort(sink)
 
 	gw := e2eFreePort(t, "tcp")
+	lo := loopbackDefaultInterface()
+	exitRoute := map[string]any{"final": "direct", "rules": []any{
+		map[string]any{"ip_cidr": []string{netip.PrefixFrom(exitOv.Addr(), 32).String(), "127.0.0.1/32"}, "port": []int{e2eSinkPort},
+			"action": "route", "outbound": "direct", "override_address": sinkAP.Addr().String(), "override_port": sinkAP.Port()},
+		map[string]any{"inbound": []string{e2eOverlayTag}, "port": []int{e2eGatewayOv},
+			"action": "route", "outbound": "direct", "override_address": "127.0.0.1", "override_port": gw},
+		map[string]any{"inbound": []string{e2eOverlayTag}, "action": "reject"},
+	}}
+	if lo != "" {
+		exitRoute["default_interface"] = lo
+	}
 	exit := newServer(t, map[string]any{
 		"log":       map[string]any{"level": "error"},
 		"inbounds":  []any{map[string]any{"type": "socks", "tag": e2eGatewayTag, "listen": "127.0.0.1", "listen_port": gw}},
 		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
-		"route": map[string]any{"final": "direct", "rules": []any{
-			map[string]any{"ip_cidr": []string{netip.PrefixFrom(exitOv.Addr(), 32).String(), "127.0.0.1/32"}, "port": []int{e2eSinkPort},
-				"action": "route", "outbound": "direct", "override_address": sinkAP.Addr().String(), "override_port": sinkAP.Port()},
-			map[string]any{"inbound": []string{e2eOverlayTag}, "port": []int{e2eGatewayOv},
-				"action": "route", "outbound": "direct", "override_address": "127.0.0.1", "override_port": gw},
-			map[string]any{"inbound": []string{e2eOverlayTag}, "action": "reject"},
-		}},
+		"route":     exitRoute,
 	})
 	exitPeer := meshbox.AWGPeer{
 		UserKey: "peer:entry", PublicKey: ek.pub, AllowedIPs: []netip.Prefix{netip.PrefixFrom(entryOv.Addr(), 32)},
@@ -140,6 +145,12 @@ func startE2EChain(t *testing.T, n int, sink string) e2eChain {
 	upsertOverlay(t, exit, exitOv, xk, xwg, exitPeer)
 
 	placeholder := newWGKey(t)
+	entryRoute := map[string]any{"final": "direct", "rules": []any{
+		map[string]any{"inbound": []string{"in"}, "action": "route", "outbound": "via-exit"},
+	}}
+	if lo != "" {
+		entryRoute["default_interface"] = lo
+	}
 	entry := newServer(t, map[string]any{
 		"log": map[string]any{"level": "error"},
 		"endpoints": []any{map[string]any{
@@ -152,9 +163,7 @@ func startE2EChain(t *testing.T, n int, sink string) e2eChain {
 				"server_port": e2eGatewayOv, "detour": e2eOverlayTag,
 				"udp_over_tcp": map[string]any{"enabled": true, "version": 2}},
 		},
-		"route": map[string]any{"final": "direct", "rules": []any{
-			map[string]any{"inbound": []string{"in"}, "action": "route", "outbound": "via-exit"},
-		}},
+		"route": entryRoute,
 	})
 	rm, ok := entry.Box().Endpoint().(interface{ Remove(string) error })
 	if !ok {
@@ -213,7 +222,7 @@ func TestChainSelectionAndExitFailover(t *testing.T) {
 	kc := path.DefaultConfig()
 	kc.TickInterval = 20 * time.Millisecond
 	a := agent.New(agent.Config{Kernel: &kc, TickInterval: kc.TickInterval}, cands)
-	eng, err := engine.New(engine.Config{
+	engCfg := engine.Config{
 		Decider: a.Decider(),
 		Resolver: func(s path.PathSpec) ([]json.RawMessage, error) {
 			c, ok := chains[s.ID]
@@ -230,7 +239,9 @@ func TestChainSelectionAndExitFailover(t *testing.T) {
 		DialTimeout:    2 * time.Second,
 		SampleInterval: 50 * time.Millisecond,
 		LogLevel:       "error",
-	})
+	}
+	engine.SetDefaultInterfaceForTest(&engCfg, loopbackDefaultInterface())
+	eng, err := engine.New(engCfg)
 	if err != nil {
 		t.Fatal(err)
 	}

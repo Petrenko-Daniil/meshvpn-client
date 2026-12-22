@@ -87,6 +87,10 @@ type Config struct {
 	// geo-split). The client reaches its authorities through it when they
 	// are not reachable directly (issue #19); see Engine.ControlAddr.
 	Control *ControlConfig
+
+	// defaultInterface is test-only (see export_test.go); production leaves
+	// it empty so sing-box tracks the host's default interface normally.
+	defaultInterface string
 }
 
 // ControlConfig is the control proxy inbound.
