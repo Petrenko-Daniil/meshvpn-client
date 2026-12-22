@@ -349,17 +349,27 @@ func assertCleanState(ctx context.Context, t *testing.T, r sysexec.Runner, k kil
 	}
 }
 
+const envRequireNetns = "MESHVPN_REQUIRE_NETNS"
+
+func skipOrFatalNetns(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv(envRequireNetns) == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func runSessionInNetns(t *testing.T, pattern string) {
 	t.Helper()
 	unshare, err := exec.LookPath("unshare")
 	if err != nil {
-		t.Skip("unshare not available")
+		skipOrFatalNetns(t, "unshare not available")
 	}
 	if _, err := exec.LookPath("nft"); err != nil {
-		t.Skip("nft not available")
+		skipOrFatalNetns(t, "nft not available")
 	}
 	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("ip not available")
+		skipOrFatalNetns(t, "ip not available")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -367,7 +377,7 @@ func runSessionInNetns(t *testing.T, pattern string) {
 	cmd.Env = append(os.Environ(), envSessionNetns+"=1")
 	out, err := cmd.CombinedOutput()
 	if !strings.Contains(string(out), sessionReadyTok) {
-		t.Skipf("rootless user+net namespace unavailable: %v: %s", err, out)
+		skipOrFatalNetns(t, "rootless user+net namespace unavailable: %v: %s", err, out)
 	}
 	t.Logf("namespace run:\n%s", out)
 	if err != nil {
