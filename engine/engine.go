@@ -75,6 +75,12 @@ type Config struct {
 	EventBuffer int
 	// LogLevel is the sing-box log level. Default "warn".
 	LogLevel string
+	// Protect, if set, is invoked on every outbound socket file descriptor
+	// created by the engine before connecting or binding (e.g. Android's
+	// VpnService.protect(fd)). When set, route.auto_detect_interface is
+	// enabled with a platform adapter so sockets bypass the VPN without
+	// fwmark or netlink.
+	Protect func(fd int) error
 	// Control, if set, adds the control proxy: a loopback HTTP CONNECT /
 	// SOCKS5 inbound with credentials whose connections are always routed
 	// to the mesh outbound, before any other route rule (TUN DNS hijack,
@@ -91,11 +97,20 @@ type ControlConfig struct {
 	Password string
 }
 
-// TUNConfig is the TUN inbound. The engine creates the device and assigns
-// Address; it installs no routes (auto_route off).
+// TUNConfig is the TUN inbound. When FD is 0, the engine creates the device
+// and assigns Address; when FD > 0, the engine duplicates and attaches to
+// the caller-supplied TUN file descriptor (caller retains ownership of FD).
+// It installs no routes (auto_route off).
 type TUNConfig struct {
-	// Name is the interface name, e.g. "mvtun0". Required.
+	// Name is the interface name, e.g. "mvtun0". Required when FD == 0.
 	Name string
+	// FD is an optional already-open TUN file descriptor (for example from
+	// Android VpnService.Builder.establish()). When > 0, the engine uses a
+	// dup of FD instead of opening Name.
+	FD int
+	// Stack selects the sing-tun stack ("system", "gvisor", or "mixed").
+	// Empty defaults to "system".
+	Stack string
 	// Address is the IPv4 address and prefix of the device, e.g.
 	// 198.18.0.1/29. The system stack uses the next address internally.
 	Address netip.Prefix
@@ -253,8 +268,16 @@ func New(cfg Config) (*Engine, error) {
 }
 
 func (t *TUNConfig) validate() error {
-	if t.Name == "" || len(t.Name) > 15 {
+	if t.FD < 0 {
+		return fmt.Errorf("engine: invalid TUN fd %d", t.FD)
+	}
+	if t.FD == 0 && t.Name == "" || len(t.Name) > 15 {
 		return fmt.Errorf("engine: invalid TUN name %q", t.Name)
+	}
+	switch t.Stack {
+	case "", "system", "gvisor", "mixed":
+	default:
+		return fmt.Errorf("engine: invalid TUN stack %q", t.Stack)
 	}
 	if !t.Address.IsValid() || !t.Address.Addr().Is4() || t.Address.Bits() > 30 {
 		return fmt.Errorf("engine: TUN address %v must be IPv4 with a prefix of /30 or shorter", t.Address)

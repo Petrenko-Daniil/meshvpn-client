@@ -206,7 +206,13 @@ func (m *meshOutbound) buildPath(spec path.PathSpec) (*meshPath, error) {
 		if i == 0 {
 			// The root socket keeps the first hop's own dial options
 			// (bind interface, routing mark...), which stock sing-box
-			// would ignore under a detour.
+			// would ignore under a detour. When a Protect callback is
+			// active, forbid options that disable auto_detect_interface
+			// or conflict with caller-managed socket protection.
+			if m.e.cfg.Protect != nil && (dopts.BindInterface != "" || dopts.Inet4BindAddress != nil || dopts.Inet6BindAddress != nil || dopts.RoutingMark != 0 || dopts.NetNs != "") {
+				closeHops(p.hops)
+				return nil, fmt.Errorf("mesh: path %q first hop cannot override bind interface, bind address, routing mark, or netns when Protect is set", spec.ID)
+			}
 			if isEndpoint && hopType == "wireguard" && dopts.UDPFragment == nil {
 				dopts.UDPFragmentDefault = true
 			}

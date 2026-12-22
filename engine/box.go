@@ -50,6 +50,7 @@ func newBox(e *Engine, listen string) (*boxInstance, *meshOutbound, error) {
 		RegisterOutbounds: func(outbounds *outbound.Registry) {
 			registerMesh(outbounds, e, func(m *meshOutbound) { created = m })
 		},
+		PlatformInterface: newPlatformAdapter(&e.cfg),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("engine: %w", err)
@@ -78,6 +79,9 @@ func boxConfig(c *Config, listen string) (map[string]any, error) {
 		})
 	}
 	route := map[string]any{"final": meshTag}
+	if c.Protect != nil {
+		route["auto_detect_interface"] = true
+	}
 	cfg := map[string]any{
 		"log":      map[string]any{"level": c.LogLevel},
 		"inbounds": inbounds,
@@ -131,10 +135,17 @@ func addControl(cfg, route map[string]any, ctl *ControlConfig) error {
 // routing) and answers every port-53 query entering it with a resolver
 // reached through the mesh outbound.
 func addTUN(cfg, route map[string]any, t *TUNConfig) {
+	stack := t.Stack
+	if stack == "" {
+		stack = "system"
+	}
 	tun := map[string]any{
-		"type": "tun", "tag": tunTag, "interface_name": t.Name,
-		"address": []string{t.Address.String()}, "stack": "system",
+		"type": "tun", "tag": tunTag,
+		"address": []string{t.Address.String()}, "stack": stack,
 		"auto_route": false, "dns_mode": "disabled",
+	}
+	if t.Name != "" {
+		tun["interface_name"] = t.Name
 	}
 	if t.MTU != 0 {
 		tun["mtu"] = t.MTU
