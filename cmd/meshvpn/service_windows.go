@@ -50,13 +50,17 @@ func runAsService(args []string) (bool, int) {
 	}
 	serviceStop = make(chan os.Signal, 1)
 	code := 0
-	err := service.Run(service.DefaultName, func(stop <-chan struct{}) error {
+	err := service.RunWithReason(service.DefaultName, func(stop <-chan service.StopReason) error {
 		done := make(chan struct{})
 		defer close(done)
 		go func() {
 			select {
-			case <-stop:
-				serviceStop <- syscall.SIGTERM
+			case reason := <-stop:
+				if reason == service.StopShutdown {
+					serviceStop <- sigShutdown
+				} else {
+					serviceStop <- syscall.SIGTERM
+				}
 			case <-done:
 			}
 		}()

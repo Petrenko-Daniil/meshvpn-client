@@ -54,6 +54,13 @@ type upSystem struct {
 	// pollGateway returns the active physical IPv4 default gateway outside
 	// the TUN (nil where unsupported).
 	pollGateway func() (platform.Gateway, error)
+	// saveBootKillSwitch persists a fail-closed early-boot firewall ruleset
+	// (no entry endpoints) so the host stays closed on reboot before `up`
+	// starts; nil where unused (Windows uses persistent WFP objects).
+	saveBootKillSwitch func(stateDir string) error
+	// removeBootKillSwitch removes the early-boot firewall ruleset on clean
+	// user stop; nil where unused.
+	removeBootKillSwitch func(stateDir string) error
 }
 
 // cmdUp is the system-wide mode (docs/CLIENT.md §12): kill switch → TUN →
@@ -159,6 +166,11 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	if err != nil {
 		return err
 	}
+	if s.saveBootKillSwitch != nil {
+		if berr := s.saveBootKillSwitch(stateDirPath); berr != nil {
+			log.Warn("boot kill switch file not saved", "err", berr.Error())
+		}
+	}
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
 	if overrideRules != nil {
 		log.Info("local override rules loaded", "count", overrideRules.Len())
@@ -261,21 +273,67 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
 	dumpSnapshot(log, a, *kf.explainLog)
 	// Routing first: until the kill switch goes, nothing can leave
-	// outside the tunnel while the engine shuts down.
-	ctx, cancel = sys()
-	detachErr := s.Detach(ctx)
+	// outside the tunnel while the engine shuts down. On system shutdown
+	// or reboot, keep the kill switch armed (and the early-boot file in
+	// place) so no traffic leaks before shutdown completes or on next boot.
+	keepKillSwitch := shouldKeepKillSwitchOnStop(context.Background(), sig)
+	var removeBoot func() error
+	if s.removeBootKillSwitch != nil {
+		removeBoot = func() error { return s.removeBootKillSwitch(stateDirPath) }
+	}
+	if err := teardownSession(sys, s, eng.Shutdown, removeBoot, keepKillSwitch, log); err != nil {
+		return err
+	}
+	log.Info("down", "dropped_events", eng.Dropped(), "kill_switch_kept", keepKillSwitch)
+	return nil
+}
+
+// systemStoppingCheck reports whether the OS is currently shutting down or
+// rebooting. Overridden in tests.
+var systemStoppingCheck = isSystemStopping
+
+func shouldKeepKillSwitchOnStop(ctx context.Context, sig os.Signal) bool {
+	if sig == sigShutdown {
+		return true
+	}
+	return systemStoppingCheck(ctx)
+}
+
+func teardownSession(
+	ctxFn func() (context.Context, context.CancelFunc),
+	sess platform.Session,
+	shutdownEngine func() error,
+	removeBoot func() error,
+	keepKillSwitch bool,
+	log *slog.Logger,
+) error {
+	ctx, cancel := ctxFn()
+	detachErr := sess.Detach(ctx)
 	cancel()
-	engErr := eng.Shutdown()
+	engErr := shutdownEngine()
+	if keepKillSwitch {
+		if err := errors.Join(detachErr, engErr); err != nil {
+			log.Warn("cleanup error during system shutdown", "err", err.Error())
+		}
+		log.Info("leaving kill switch armed for system shutdown; run 'meshvpn down' to open the network")
+		return nil
+	}
 	if err := errors.Join(detachErr, engErr); err != nil {
-		return failClosed(err)
+		// An explicit user stop must still try to unlock so a localized or
+		// stale-route cleanup error cannot leave the host permanently offline.
+		log.Warn("detach/shutdown failed during stop; still unlocking kill switch (run 'meshvpn down' to clean leftovers)", "err", err.Error())
 	}
-	ctx, cancel = sys()
-	err = s.Unlock(ctx)
+	ctx, cancel = ctxFn()
+	unlockErr := sess.Unlock(ctx)
 	cancel()
-	if err != nil {
-		return failClosed(err)
+	if unlockErr != nil {
+		return fmt.Errorf("%w (the kill switch stays; `meshvpn down` opens the network)", errors.Join(detachErr, engErr, unlockErr))
 	}
-	log.Info("down", "dropped_events", eng.Dropped())
+	if removeBoot != nil {
+		if berr := removeBoot(); berr != nil {
+			log.Warn("boot kill switch file removal failed; run 'meshvpn down'", "err", berr.Error())
+		}
+	}
 	return nil
 }
 
@@ -286,6 +344,7 @@ func cmdDown(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sf := addSysFlags(fs)
+	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
 	telemetryDir := fs.String("telemetry-dir", "", "local flight-recorder ring directory (default: client state dir)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -298,7 +357,9 @@ func cmdDown(args []string, stderr io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)
 	defer cancel()
-	if err := sf.down(ctx); err != nil {
+	downErr := sf.down(ctx)
+	bootErr := cleanupBootState(resolveStateDir(*stateDir))
+	if err := errors.Join(downErr, bootErr); err != nil {
 		return err
 	}
 	if terr := recordUserDown(*telemetryDir, os.Getenv("SERVICE_RESULT"), nil); terr != nil {

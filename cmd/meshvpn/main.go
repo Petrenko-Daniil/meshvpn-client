@@ -56,6 +56,16 @@ func main() {
 // service mode); nil, and so never ready, otherwise.
 var serviceStop chan os.Signal
 
+// shutdownSignal is delivered on OS shutdown/reboot so `meshvpn up` stops
+// without unlocking the kill switch (preserving persistent protection across
+// reboot).
+type shutdownSignal string
+
+func (s shutdownSignal) String() string { return string(s) }
+func (s shutdownSignal) Signal()        {}
+
+const sigShutdown = shutdownSignal("SHUTDOWN")
+
 func usage(w io.Writer) int {
 	_, _ = fmt.Fprintf(w, `meshvpn client (%s/%s)
 

@@ -43,6 +43,10 @@ func (f *sysFlags) down(context.Context) error {
 	return errors.New("down is not supported on android yet (requires VpnService)")
 }
 
+func cleanupBootState(string) error { return nil }
+
+func isSystemStopping(context.Context) bool { return false }
+
 func runAsService([]string) (bool, int) { return false, 0 }
 
 func cmdService([]string, io.Writer) error {

@@ -85,3 +85,24 @@ func TestGeoSessionWiring(t *testing.T) {
 		t.Fatalf("session geo config: %+v", sc)
 	}
 }
+
+func TestWriteAndRemoveBootKillSwitch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "killswitch.nft")
+	if err := writeBootKillSwitch(path, "table inet meshvpn_client {}\n"); err != nil {
+		t.Fatalf("writeBootKillSwitch: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 0600", info.Mode().Perm())
+	}
+	if err := removeBootKillSwitch(path); err != nil {
+		t.Fatalf("removeBootKillSwitch: %v", err)
+	}
+	if err := removeBootKillSwitch(path); err != nil {
+		t.Fatalf("second removeBootKillSwitch should be idempotent: %v", err)
+	}
+}

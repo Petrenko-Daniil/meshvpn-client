@@ -129,3 +129,7 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 func (f *sysFlags) down(ctx context.Context) error {
 	return winsession.Down(ctx, sysexec.Exec{}, wfp.Firewall{}, *f.state)
 }
+
+func cleanupBootState(string) error { return nil }
+
+func isSystemStopping(context.Context) bool { return false }

@@ -10,13 +10,82 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 
 	"meshvpn.local/client/pathconf"
 	"meshvpn.local/client/platform/linux/killswitch"
 	"meshvpn.local/client/platform/linux/session"
 	"meshvpn.local/client/platform/linux/sysexec"
 )
+
+const bootKillSwitchFilename = "killswitch.nft"
+
+func bootKillSwitchPath(stateDir string) string {
+	return filepath.Join(stateDir, bootKillSwitchFilename)
+}
+
+func writeBootKillSwitch(path, script string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.WriteString(script); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeBootKillSwitch(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func cleanupBootState(stateDir string) error {
+	return removeBootKillSwitch(bootKillSwitchPath(stateDir))
+}
+
+func isSystemStopping(ctx context.Context) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(cctx, "systemctl", "is-system-running").Output()
+	return strings.TrimSpace(string(out)) == "stopping"
+}
 
 // DefaultPathsFile is where the systemd unit's `meshvpn up` reads paths
 // (ConfigurationDirectory=meshvpn).
@@ -106,6 +175,16 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		},
 		recover:     s.Recover,
 		pollGateway: s.CurrentGateway,
+		saveBootKillSwitch: func(stateDir string) error {
+			script, err := killswitch.RenderBoot(scfg.KillSwitch())
+			if err != nil {
+				return err
+			}
+			return writeBootKillSwitch(bootKillSwitchPath(stateDir), script)
+		},
+		removeBootKillSwitch: func(stateDir string) error {
+			return cleanupBootState(stateDir)
+		},
 	}, nil
 }
 
