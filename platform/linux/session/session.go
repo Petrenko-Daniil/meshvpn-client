@@ -157,9 +157,10 @@ type Session struct {
 	// (excluding tun) for AutoLAN recalculation. Nil uses net.Interfaces.
 	InterfacePrefixes func(tun string) ([]netip.Prefix, error)
 
-	mu      sync.Mutex // serializes Attach, Recover, UpdateLAN, RefreshLAN, and Detach
-	lastLAN []netip.Prefix
-	hasLAN  bool
+	mu        sync.Mutex // serializes Attach, Recover, UpdateLAN, RefreshLAN, and Detach
+	lastLAN   []netip.Prefix
+	hasLAN    bool
+	stopWatch func()
 }
 
 // CurrentGateway returns the active physical IPv4 default gateway outside
@@ -189,6 +190,11 @@ func (s *Session) Lock(ctx context.Context) error {
 	if s.Config.AutoLAN {
 		s.lastLAN = s.withExtraLAN(detected)
 		s.hasLAN = true
+	}
+	// Restarting a running watcher here would deadlock on s.mu; it reads the
+	// current state anyway.
+	if s.stopWatch == nil {
+		s.stopWatch = (killswitch.KillSwitch{Runner: s.Runner}).Watch(context.Background(), ksCfg.Table, s.reapplyKillSwitch)
 	}
 	return nil
 }
@@ -327,8 +333,29 @@ func (s *Session) Detach(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// reapplyKillSwitch restores the table from the current session state.
+func (s *Session) reapplyKillSwitch(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cfg := s.Config.KillSwitch()
+	if s.hasLAN {
+		cfg.LAN = s.lastLAN
+	}
+	return (killswitch.KillSwitch{Runner: s.Runner}).Apply(ctx, cfg)
+}
+
 // Unlock removes the kill switch, opening the network.
 func (s *Session) Unlock(ctx context.Context) error {
+	s.mu.Lock()
+	stop := s.stopWatch
+	s.stopWatch = nil
+	s.mu.Unlock()
+	if stop != nil {
+		stop() // outside s.mu: a running re-apply takes it
+	}
 	return killswitch.KillSwitch{Runner: s.Runner}.Remove(ctx, s.Config.KillSwitch().Table)
 }
 

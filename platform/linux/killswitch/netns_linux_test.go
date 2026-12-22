@@ -58,6 +58,21 @@ func TestNetnsKillSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The integrity check must recognise real `nft list` output, and notice
+	// a flushed chain as well as a removed table.
+	if ok, err := k.Healthy(ctx, testTable); err != nil || !ok {
+		t.Fatalf("healthy after Apply: ok=%v err=%v", ok, err)
+	}
+	if _, err := r.Run(ctx, "", "nft", "flush", "chain", "inet", testTable, "output"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := k.Healthy(ctx, testTable); err != nil || ok {
+		t.Fatalf("healthy after flush: ok=%v err=%v", ok, err)
+	}
+	if err := k.Apply(ctx, nsConfig(endpoint)); err != nil {
+		t.Fatal(err)
+	}
+
 	// (a) Not allowed: dropped (a local sender sees EPERM).
 	mustDrop(t, "udp4", "192.0.2.50:9999", 0)
 	mustDrop(t, "udp4", "192.0.2.50:9999", testMark) // mark alone is not enough

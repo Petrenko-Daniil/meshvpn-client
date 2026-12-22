@@ -54,10 +54,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/sysexec"
@@ -597,6 +599,69 @@ type KillSwitch struct {
 	Runner sysexec.Runner
 	// NFT is the nft binary; empty means "nft" from PATH.
 	NFT string
+	// CheckInterval controls integrity checks started by Watch. Zero uses
+	// the default interval.
+	CheckInterval time.Duration
+}
+
+const defaultCheckInterval = 2 * time.Second
+
+// Watch periodically verifies that the owned table is intact and calls
+// reapply when another process removed or flushed it. reapply must build the
+// configuration in force at that moment: the LAN allow-list changes during a
+// session. The returned function stops the watcher and waits for it to exit;
+// it must not be called while holding a lock that reapply takes.
+func (k KillSwitch) Watch(ctx context.Context, table string, reapply func(context.Context) error) func() {
+	if k.CheckInterval <= 0 {
+		k.CheckInterval = defaultCheckInterval
+	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(k.CheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				ok, err := k.Healthy(watchCtx, table)
+				if err != nil {
+					slog.Warn("killswitch: table integrity check failed", "error", err)
+					continue
+				}
+				if ok {
+					continue
+				}
+				slog.Warn("killswitch: owned nftables table is missing or flushed; re-applying", "table", table)
+				if err := reapply(watchCtx); err != nil {
+					slog.Warn("killswitch: re-apply failed", "error", err)
+				}
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// Healthy reports whether the owned table exists and both the output and the
+// forward chain still end in the leak drop rule.
+// It only lists the named table and never inspects or changes other tables.
+func (k KillSwitch) Healthy(ctx context.Context, table string) (bool, error) {
+	if table == "" {
+		table = DefaultTable
+	}
+	if !tableRe.MatchString(table) {
+		return false, fmt.Errorf("killswitch: invalid table name %q", table)
+	}
+	out, err := k.Runner.Run(ctx, "", k.nft(), "list", "table", "inet", table)
+	if err != nil {
+		if isTableAbsent(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("killswitch: list: %w", err)
+	}
+	return strings.Count(out, fmt.Sprintf("counter name %q drop", CounterLeaked)) >= 2, nil
 }
 
 func (k KillSwitch) nft() string {

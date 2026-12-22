@@ -10,7 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"meshvpn.local/client/platform/linux/sysexec"
 )
@@ -566,5 +569,100 @@ func TestParseCounters(t *testing.T) {
 	}
 	if m["leaked"] != 3 {
 		t.Fatalf("got %v", m)
+	}
+}
+
+const intactTable = `counter name "leaked" drop
+counter name "leaked" drop`
+
+func applyWith(k KillSwitch) func(context.Context) error {
+	return func(ctx context.Context) error { return k.Apply(ctx, Config{TUN: "mvtun0"}) }
+}
+
+func watchFake(f *sysexec.Fake) func() {
+	k := KillSwitch{Runner: f, CheckInterval: time.Millisecond}
+	return k.Watch(context.Background(), DefaultTable, applyWith(k))
+}
+
+func TestHealthyRejectsFlushedChain(t *testing.T) {
+	out := `counter name "leaked" drop`
+	f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) { return out, nil }}
+	ok, err := (KillSwitch{Runner: f}).Healthy(context.Background(), "")
+	if err != nil || ok {
+		t.Fatalf("ok=%v err=%v, want unhealthy", ok, err)
+	}
+}
+
+func TestWatchReappliesMissingTableAndStopsOnClose(t *testing.T) {
+	var mu sync.Mutex
+	installed, applied := false, 0
+	changed := make(chan struct{}, 1)
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if c.Args[0] == "list" {
+			if installed {
+				return intactTable, nil
+			}
+			return "", &sysexec.ExitError{Stderr: "No such file or directory"}
+		}
+		if c.Args[0] == "-f" {
+			installed = true
+			applied++
+			changed <- struct{}{}
+		}
+		return "", nil
+	}}
+	k := KillSwitch{Runner: f, CheckInterval: time.Millisecond}
+	stop := k.Watch(context.Background(), DefaultTable, applyWith(k))
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Fatal("missing table was not re-applied")
+	}
+	stop()
+	mu.Lock()
+	before := applied
+	mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if applied != before || applied != 1 {
+		t.Fatalf("apply count after Close = %d, want 1", applied)
+	}
+}
+
+func TestWatchIntactTableDoesNothing(t *testing.T) {
+	var applies atomic.Int32
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Args[0] == "list" {
+			return intactTable, nil
+		}
+		applies.Add(1)
+		return "", nil
+	}}
+	stop := watchFake(f)
+	time.Sleep(8 * time.Millisecond)
+	stop()
+	if applies.Load() != 0 {
+		t.Fatalf("unexpected applies: %d", applies.Load())
+	}
+}
+
+func TestWatchCheckErrorDoesNotApplyOrStop(t *testing.T) {
+	var checks, applies atomic.Int32
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Args[0] == "list" {
+			checks.Add(1)
+			return "", errors.New("temporary failure")
+		}
+		applies.Add(1)
+		return "", nil
+	}}
+	stop := watchFake(f)
+	time.Sleep(8 * time.Millisecond)
+	stop()
+	if checks.Load() < 2 || applies.Load() != 0 {
+		t.Fatalf("checks=%d applies=%d", checks.Load(), applies.Load())
 	}
 }
