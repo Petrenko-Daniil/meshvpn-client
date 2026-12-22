@@ -62,28 +62,59 @@ func AddRoute(ctx context.Context, run sysexec.Runner, r Route) error {
 }
 
 // DeleteRoute removes r; an absent route (or adapter) is not an error.
+// On Windows with the real sysexec.Exec runner, it uses the locale-independent
+// IP Helper API (GetIpForwardEntry2 + DeleteIpForwardEntry2). For injected
+// runners, it invokes netsh and falls back to checkRouteAbsent when netsh
+// prints an unrecognized localized message.
 func DeleteRoute(ctx context.Context, run sysexec.Runner, r Route) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
+	if isExecRunner(run) {
+		return deleteRouteNative(r)
+	}
 	out, err := run.Run(ctx, "", "netsh", r.args("delete")...)
-	if err != nil && notFound(out, err) {
-		return nil
+	if err != nil {
+		if notFound(out, err) {
+			return nil
+		}
+		if checkRouteAbsent != nil {
+			if absent, chkErr := checkRouteAbsent(r); chkErr == nil && absent {
+				return nil
+			}
+		}
 	}
 	return err
 }
 
+// checkRouteAbsent verifies whether r is absent via OS APIs when netsh output
+// cannot be parsed (e.g., OEM codepage on localized Windows).
+var checkRouteAbsent func(Route) (bool, error)
+
 // notFound recognises netsh's "Element not found." and "The system cannot
-// find the file specified." (English UI), which netsh may print to stdout
-// or stderr. On a localised Windows the text differs; callers that tolerate
-// absence must ignore errors themselves.
+// find the file specified." messages in English, Russian, and Ukrainian UIs,
+// which netsh may print to stdout or stderr. On Windows with sysexec.Exec,
+// DeleteRoute bypasses netsh text parsing entirely via the IP Helper API.
 func notFound(stdout string, err error) bool {
 	var ee *sysexec.ExitError
 	if !errors.As(err, &ee) {
 		return false
 	}
 	s := strings.ToLower(stdout + " " + ee.Stderr)
-	return strings.Contains(s, "not found") || strings.Contains(s, "cannot find")
+	for _, needle := range []string{
+		"not found",
+		"cannot find",
+		"не найден",
+		"не удается найти",
+		"не удаётся найти",
+		"не знайдено",
+		"не вдається знайти",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetDNS makes addr the only DNS server of the interface (no dynamic DNS

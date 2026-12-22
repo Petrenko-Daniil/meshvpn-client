@@ -82,8 +82,13 @@ func TestRouteCommands(t *testing.T) {
 func TestDeleteRouteToleratesStdoutNotFound(t *testing.T) {
 	r := Route{Prefix: netip.MustParsePrefix("192.0.2.10/32"), IfIndex: 7, NextHop: netip.MustParseAddr("192.168.1.1")}
 	for name, stdout := range map[string]string{
-		"element_not_found": "Element not found.\r\n",
-		"cannot_find_file":  "The system cannot find the file specified.\r\n",
+		"element_not_found":    "Element not found.\r\n",
+		"cannot_find_file":     "The system cannot find the file specified.\r\n",
+		"ru_element_not_found": "Элемент не найден.\r\n",
+		"ru_cannot_find_file":  "Не удается найти указанный файл.\r\n",
+		"ru_cannot_find_yo":    "Не удаётся найти указанный файл.\r\n",
+		"uk_element_not_found": "Елемент не знайдено.\r\n",
+		"uk_cannot_find_file":  "Не вдається знайти вказаний файл.\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
@@ -99,5 +104,30 @@ func TestDeleteRouteToleratesStdoutNotFound(t *testing.T) {
 	}}
 	if err := DeleteRoute(context.Background(), f, r); err == nil {
 		t.Fatal("non-absent error swallowed")
+	}
+}
+
+func TestDeleteRouteChecksAbsenceOnUnrecognizedLocalizedError(t *testing.T) {
+	r := Route{Prefix: netip.MustParsePrefix("192.0.2.10/32"), IfIndex: 7, NextHop: netip.MustParseAddr("192.168.1.1")}
+	orig := checkRouteAbsent
+	t.Cleanup(func() { checkRouteAbsent = orig })
+
+	garbled := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		// Simulates CP866/unknown OEM codepage output from netsh.
+		return "\x9d\xa5 \xad\xa0\xa9\xa4\xa5\xad.\r\n", &sysexec.ExitError{Cmd: c.String(), Code: 1}
+	}}
+	checkRouteAbsent = func(got Route) (bool, error) {
+		if got != r {
+			t.Fatalf("checkRouteAbsent got %v, want %v", got, r)
+		}
+		return true, nil
+	}
+	if err := DeleteRoute(context.Background(), garbled, r); err != nil {
+		t.Fatalf("expected nil when route is verified absent, got: %v", err)
+	}
+
+	checkRouteAbsent = func(Route) (bool, error) { return false, nil }
+	if err := DeleteRoute(context.Background(), garbled, r); err == nil {
+		t.Fatal("expected error when route is still present")
 	}
 }
