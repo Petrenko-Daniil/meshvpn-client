@@ -526,8 +526,11 @@ func TestDoctorLocalRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Pin the Linux `up` profile: on Windows the same direct rule is
+	// (correctly) a warning, which is asserted separately below.
 	deps := okDoctorDeps(now)
 	deps.rulesFile = validPath
+	deps.goos = "linux"
 	rep := runDoctor(context.Background(), dir, time.Second, deps)
 	rc := doctorCheckByName(t, rep, "local_rules")
 	if rc.Status != doctorOK {

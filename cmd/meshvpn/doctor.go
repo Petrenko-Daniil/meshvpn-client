@@ -69,6 +69,9 @@ type doctorDeps struct {
 	checkTooling func() doctorCheck
 	processAlive func(pid int) bool
 	rulesFile    string
+	// goos selects the `up` TUN profile used to validate --rules; empty means
+	// runtime.GOOS. Injected so tests do not depend on the host OS.
+	goos string
 }
 
 func defaultDoctorDeps() doctorDeps {
@@ -212,7 +215,11 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	rep.Checks = append(rep.Checks, authCheck)
 	rep.Checks = append(rep.Checks, checkEntriesReachable(ctx, cfg, timeout, killSwitchLikely, deps, red))
 	if deps.rulesFile != "" {
-		rep.Checks = append(rep.Checks, evaluateLocalRules(deps.rulesFile, runtime.GOOS))
+		goos := deps.goos
+		if goos == "" {
+			goos = runtime.GOOS
+		}
+		rep.Checks = append(rep.Checks, evaluateLocalRules(deps.rulesFile, goos))
 	}
 
 	for i := range rep.Checks {
