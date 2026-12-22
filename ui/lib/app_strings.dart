@@ -361,25 +361,68 @@ class AppStrings {
   String get languageEnglish => 'English';
   String get languageRussian => 'Русский';
 
-  // Import bundle placeholder screen strings.
+  // Import bundle / enroll screen strings.
   String get importTitle => isRussian ? 'Импорт бандла' : 'Import bundle';
   String get importSubtitle => isRussian
-      ? 'Только интерфейс — интеграция с CLI пока не подключена'
-      : 'UI only — CLI integration is not wired yet';
-  String get importNotWiredBadge => isRussian ? 'Только UI' : 'UI only';
-  String get importCardTitle => isRussian
-      ? 'Импорт бандла пока не подключён'
-      : 'Bundle import is not wired yet';
-  String get importCardBody => isRussian
-      ? 'Этот экран — заготовка интерфейса. Выбор файла, проверка и установка бандла через CLI meshvpn ещё не реализованы.'
-      : 'This screen is a UI placeholder. File selection, validation, and installation through the meshvpn CLI are not wired yet.';
+      ? 'Регистрация устройства через meshvpn enroll'
+      : 'Enroll device using meshvpn enroll';
+  String get importCliBadge => isRussian ? 'CLI' : 'CLI';
+  String get importWorkingBadge => isRussian ? 'Выполняется' : 'Working';
+  String get importEnrolledBadge => isRussian ? 'Готово' : 'Enrolled';
+  String get importErrorBadge => isRussian ? 'Ошибка' : 'Error';
+  String get importSecurityNotice => isRussian
+      ? 'Приглашения URI/JSON передаются через stdin (не в argv). Секреты не записываются в журналы и тексты ошибок.'
+      : 'Inline invites are sent via stdin (never in process argv). Secrets are never logged or shown in errors.';
+  String get importKeyCardTitle =>
+      isRussian ? 'Ключ устройства' : 'Device key';
+  String get importKeyCardHint => isRussian
+      ? 'Выполняет meshvpn keygen --json. Показывает только публичный ключ; приватный ключ остаётся в каталоге состояния.'
+      : 'Runs meshvpn keygen --json. Displays only the public key; the private key stays in the state directory.';
+  String get importKeygenAction =>
+      isRussian ? 'Создать ключ устройства' : 'Generate device key';
+  String get importKeygenBusy =>
+      isRussian ? 'Создание ключа...' : 'Generating key...';
+  String get importPublicKeyLabel =>
+      isRussian ? 'Публичный ключ' : 'Public key';
+  String get importModeLabel =>
+      isRussian ? 'Источник приглашения' : 'Invite source';
+  String get importModeFile =>
+      isRussian ? 'Файл приглашения' : 'Invite file';
+  String get importModeInline =>
+      isRussian ? 'URI / JSON приглашения' : 'Invite URI / JSON';
   String get importPathLabel =>
-      isRussian ? 'Файл бандла' : 'Bundle file path';
-  String get importPathPlaceholder => '/path/to/bundle.mvb';
-  String get importAction => isRussian ? 'Импортировать бандл' : 'Import bundle';
-  String get importDisabledReason => isRussian
-      ? 'Действие недоступно: импорт бандла из графического клиента пока не подключён.'
-      : 'Disabled: bundle import is not wired yet in the desktop UI.';
+      isRussian ? 'Путь к файлу приглашения' : 'Invite file path';
+  String get importPathPlaceholder => '/path/to/invite.json';
+  String get importPathHint => isRussian
+      ? 'Передаётся как meshvpn enroll --json FILE. Если вставить URI или JSON, они автоматически уйдут через stdin.'
+      : 'Passed to meshvpn enroll --json FILE. Pasted URI/JSON input is sent over stdin automatically.';
+  String get importInlineLabel =>
+      isRussian ? 'Приглашение (URI или JSON)' : 'Invite (URI or JSON)';
+  String get importInlinePlaceholder => 'meshvpn-invite:...';
+  String get importInlineHint => isRussian
+      ? 'Передаётся через stdin (meshvpn enroll --stdin --json) и очищается после успешной регистрации.'
+      : 'Sent over stdin (meshvpn enroll --stdin --json) and cleared after a successful enroll.';
+  String get importRevealShow => isRussian ? 'Показать' : 'Show';
+  String get importRevealHide => isRussian ? 'Скрыть' : 'Hide';
+  String get importForceLabel => isRussian
+      ? 'Заменить текущую регистрацию (--force)'
+      : 'Replace existing enrollment (--force)';
+  String get importAction =>
+      isRussian ? 'Зарегистрировать устройство' : 'Enroll device';
+  String get importActionBusy =>
+      isRussian ? 'Регистрация...' : 'Enrolling...';
+  String get importSuccessTitle =>
+      isRussian ? 'Устройство зарегистрировано' : 'Device enrolled';
+  String get importErrorTitle =>
+      isRussian ? 'Ошибка регистрации' : 'Enrollment failed';
+  String get importFieldStatus => isRussian ? 'Статус' : 'Status';
+  String get importFieldNetworkId => isRussian ? 'ID сети' : 'Network ID';
+  String get importFieldDeviceId => isRussian ? 'ID устройства' : 'Device ID';
+  String get importFieldAuthority => isRussian ? 'Authority' : 'Authority';
+  String get importFieldBundleHash =>
+      isRussian ? 'Хеш бандла' : 'Bundle hash';
+  String get importFieldChainHead =>
+      isRussian ? 'Голова цепочки' : 'Chain head';
 
   String visualTitle(VisualStatusKind kind) {
     return switch (kind) {

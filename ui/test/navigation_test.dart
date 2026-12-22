@@ -69,24 +69,16 @@ void main() {
         tester.widget<Text>(find.byKey(const Key('import_title'))).data,
         'Import bundle',
       );
-      expect(find.byKey(const Key('import_ui_only_badge')), findsOneWidget);
-      expect(
-        tester.widget<Text>(find.byKey(const Key('import_card_title'))).data,
-        'Bundle import is not wired yet',
-      );
-      expect(
-        tester
-            .widget<Text>(find.byKey(const Key('import_disabled_reason')))
-            .data,
-        AppStrings.en.importDisabledReason,
-      );
+      expect(find.byKey(const Key('import_cli_badge')), findsOneWidget);
+      expect(find.byKey(const Key('import_security_notice')), findsOneWidget);
+      expect(find.byKey(const Key('import_keygen_button')), findsOneWidget);
 
       final semantics = tester.getSemantics(
         find.byKey(const Key('import_bundle_button')),
       );
       expect(semantics.flagsCollection.isEnabled.name, 'isFalse');
 
-      // Tapping the disabled button does nothing.
+      // Tapping the disabled button (empty input) does nothing.
       await tester.tap(find.byKey(const Key('import_bundle_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('import_title')), findsOneWidget);
@@ -140,13 +132,13 @@ void main() {
       );
       expect(
         tester
-            .widget<Text>(find.byKey(const Key('import_disabled_reason')))
+            .widget<Text>(find.byKey(const Key('import_security_notice')))
             .data,
-        AppStrings.ru.importDisabledReason,
+        AppStrings.ru.importSecurityNotice,
       );
       expect(
-        tester.widget<Text>(find.byKey(const Key('import_card_title'))).data,
-        'Импорт бандла пока не подключён',
+        find.text(AppStrings.ru.importKeygenAction),
+        findsOneWidget,
       );
 
       await tester.tap(find.byKey(const Key('nav_settings_tab')));
