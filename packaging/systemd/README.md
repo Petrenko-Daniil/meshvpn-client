@@ -1,79 +1,73 @@
-# Running `meshvpn` with systemd (Linux)
+# MeshVPN Linux Client Package
 
-`meshvpn.service` runs the headless Linux client (`meshvpn up`) as a `Type=notify`
-service with hardening enabled and a fail-closed `nftables` kill switch.
+This archive contains:
 
-- On crash, `SIGKILL`, or restart, table `inet meshvpn_client` stays active until the
-  restarted service replaces it atomically or you run `meshvpn down`.
-- On a clean stop (`systemctl stop meshvpn`), `meshvpn` removes routes, DNS rules, and
-  the kill switch; `ExecStopPost` runs `meshvpn down` only when `SERVICE_RESULT=success`.
+- `meshvpn` — MeshVPN client binary (`linux/amd64`)
+- `meshvpn.service` — hardened `systemd` unit (`Type=notify`, `CAP_NET_ADMIN` only)
+- `install.sh` — idempotent installer (supports `DESTDIR` and `--dry-run`)
+- `uninstall.sh` — idempotent uninstaller that removes routes, nftables, TUN, and DNS state
+- `README.md` — this guide
+
+The kill switch (`nftables` table `inet meshvpn_client`) is fail-closed: on a crash or
+`SIGKILL`, traffic stays blocked until `systemd` restarts `meshvpn` or you run
+`sudo meshvpn down`.
 
 ## Install
 
-1. Install the built `meshvpn` binary and the unit file:
+```sh
+sudo ./install.sh
+```
 
-   ```sh
-   sudo install -m 0755 meshvpn /usr/bin/meshvpn
-   sudo install -m 0644 meshvpn.service /etc/systemd/system/meshvpn.service
-   sudo systemctl daemon-reload
-   ```
+By default `install.sh` installs `/usr/bin/meshvpn`, `/etc/systemd/system/meshvpn.service`,
+and a drop-in `/etc/systemd/system/meshvpn.service.d/10-meshvpn.conf` running `meshvpn up`
+(which uses an active enrolled bundle in `/var/lib/meshvpn` and falls back to
+`/etc/meshvpn/paths.json`).
 
-2. Place the path config (contains credentials, mode `0600`):
+### Enroll (recommended)
 
-   ```sh
-   sudo install -d -m 0700 /etc/meshvpn
-   sudo install -m 0600 paths.json /etc/meshvpn/paths.json
-   ```
+```sh
+sudo meshvpn keygen                 # prints box_public_key for `meshctl device add`
+sudo meshvpn enroll invite.json     # or a `meshvpn-invite:...` URI
+sudo systemctl start meshvpn
+```
 
-   To use an enrolled bundle in `/var/lib/meshvpn` (or pass extra flags such as
-   `--lan off` or `--geo-split=false`), override `ExecStart` with a drop-in:
+### Legacy `paths.json` or offline bundle
 
-   ```sh
-   sudo systemctl edit meshvpn
-   ```
+```sh
+sudo ./install.sh --paths ./paths.json     # copies to /etc/meshvpn/paths.json (0600)
+sudo ./install.sh --bundle ./device.bundle # copies to /etc/meshvpn/bundle.cbor (0600)
+```
 
-   ```ini
-   [Service]
-   ExecStart=
-   ExecStart=/usr/bin/meshvpn up
-   ```
+Useful `install.sh` flags (mapped to real `meshvpn up` flags): `--lan auto|off|CIDR,...`,
+`--dns HOST[:PORT]`, `--no-geo-split`, `--geo-dir DIR`, `--geo-dns IP`, `--geo-mark VAL`,
+`--no-inbound-replies`, `--tun NAME`, `--mark VAL`, `--log-level LEVEL`, `--no-start`,
+`--no-enable`, `--dry-run`, `--destdir DIR`.
 
-3. Enable and start the service:
-
-   ```sh
-   sudo systemctl enable --now meshvpn
-   ```
-
-## Status and reload
+## Operate
 
 ```sh
 sudo systemctl status meshvpn
-sudo meshvpn status --json
-sudo systemctl reload meshvpn   # reloads /etc/meshvpn/geo/ without dropping the tunnel
+sudo meshvpn status --json       # secret-free status
+sudo meshvpn bundle update       # fetch newer signed bundle
+sudo systemctl reload meshvpn    # reload /etc/meshvpn/geo/{ru-cidr,ru-domains}.txt
+sudo systemctl stop meshvpn      # clean stop: removes routes, DNS, kill switch
+sudo meshvpn down                # manual fail-closed recovery
 ```
-
-`meshvpn status --json` reads `$STATE_DIRECTORY/status.json` (default
-`/var/lib/meshvpn/status.json` as root) and reports connection state, selected logical
-server/exit and transport, uptime, and last error without any secrets.
 
 ## Uninstall
 
 ```sh
-sudo systemctl disable --now meshvpn
-sudo rm -f /etc/systemd/system/meshvpn.service
-sudo systemctl daemon-reload
+sudo ./uninstall.sh              # keeps /etc/meshvpn and /var/lib/meshvpn
+sudo ./uninstall.sh --purge      # also deletes config, keys, and enrollment
 ```
 
-If the service stopped abnormally and the kill switch is still active, open the network
-with:
+`uninstall.sh` stops and disables `meshvpn.service`, runs `meshvpn down` (with direct
+`resolvectl` / `ip` / `nft` fallback), and verifies no TUN, policy routes, nftables table
+`inet meshvpn_client`, or per-link DNS settings remain.
+
+## Test without touching the host
 
 ```sh
-sudo meshvpn down
-```
-
-Optionally remove the binary and local data:
-
-```sh
-sudo rm -f /usr/bin/meshvpn
-sudo rm -rf /etc/meshvpn /var/lib/meshvpn
+DESTDIR=/tmp/meshvpn-root ./install.sh --no-start
+DESTDIR=/tmp/meshvpn-root ./uninstall.sh --purge
 ```
