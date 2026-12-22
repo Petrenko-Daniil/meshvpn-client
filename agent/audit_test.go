@@ -137,7 +137,7 @@ func TestStopWaitsForStartTelemetryAndLoops(t *testing.T) {
 	select {
 	case <-stopDone:
 		close(clk.release)
-		<-startDone
+		t.Log("start returned:", <-startDone)
 		t.Fatal("Stop returned while Start was still in recordStart before launching eventLoop/tickLoop")
 	case <-time.After(50 * time.Millisecond):
 	}
