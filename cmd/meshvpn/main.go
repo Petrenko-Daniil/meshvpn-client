@@ -11,7 +11,7 @@
 //	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
 //	meshvpn timeline [--since 1h] [--session ID] [--json]
 //	meshvpn fixture-config <client.json> [--sni NAME]... [--server ADDR]... [--transports LIST] > paths.json
-//	meshvpn explain FILE
+//	meshvpn explain [--json] FILE
 //
 // Reality and Hysteria2 hops need the build tags with_utls,with_quic.
 package main
@@ -69,7 +69,7 @@ usage:
   meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
   meshvpn timeline [--since 1h] [--session ID] [--json] [--dir DIR]
   meshvpn fixture-config CLIENT_JSON [--sni NAME]... [--server ADDR]... [--transports LIST]
-  meshvpn explain FILE
+  meshvpn explain [--json] FILE
 `, runtime.GOOS, runtime.GOARCH)
 	return 2
 }
@@ -103,7 +103,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "fixture-config":
 		err = cmdFixtureConfig(args[1:], stdout, stderr)
 	case "explain":
-		err = cmdExplain(args[1:], stdout)
+		err = cmdExplain(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -168,17 +168,29 @@ func cmdFixtureConfig(args []string, stdout, stderr io.Writer) error {
 	return enc.Encode(f)
 }
 
-func cmdExplain(args []string, stdout io.Writer) error {
-	if len(args) != 1 {
+func cmdExplain(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	pos, err := parseInterleaved(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
 		return errors.New("need the explain log file")
 	}
-	b, err := os.ReadFile(args[0]) //nolint:gosec // operator-supplied file
+	b, err := os.ReadFile(pos[0]) //nolint:gosec // operator-supplied file
 	if err != nil {
 		return err
 	}
 	var s agent.Snapshot
 	if err := json.Unmarshal(b, &s); err != nil {
 		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(s)
 	}
 	w := func(format string, a ...any) { _, _ = fmt.Fprintf(stdout, format, a...) }
 	w("snapshot at %s\n\npaths:\n", s.At.Format(time.RFC3339))
