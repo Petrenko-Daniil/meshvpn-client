@@ -242,6 +242,19 @@ func normalizeEndpoints(in []Endpoint) ([]Endpoint, error) {
 	return slices.Compact(out), nil
 }
 
+// RenderBoot returns a fail-closed nft script for early boot (before the
+// network comes up and before `meshvpn up` finishes verifying the bundle).
+// It contains no entry endpoints and no LAN allow-list: only loopback,
+// DHCPv4/DHCPv6, and IPv6 neighbour discovery pass until `meshvpn up`
+// atomically replaces the table.
+func RenderBoot(cfg Config) (string, error) {
+	return Render(Config{
+		Table: cfg.Table,
+		TUN:   cfg.TUN,
+		IPv6:  IPv6Block,
+	})
+}
+
 // Render returns the nft script that atomically creates or replaces the
 // table. It is pure: the same config always renders the same text.
 func Render(cfg Config) (string, error) {

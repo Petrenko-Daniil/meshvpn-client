@@ -202,6 +202,57 @@ func TestRenderMonitorMark(t *testing.T) {
 	}
 }
 
+func TestRenderBoot(t *testing.T) {
+	cfg := Config{
+		Table:               "meshvpn_boot",
+		TUN:                 "mvtun0",
+		Mark:                0x4d56,
+		Endpoints:           []Endpoint{ep("192.0.2.10:443", TCP), ep("[2001:db8::1]:8443", UDP)},
+		AllowLAN:            true,
+		LAN:                 []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
+		IPv6:                IPv6Tunnel,
+		AllowInboundReplies: true,
+		DNSRedirect:         netip.MustParseAddr("198.18.0.3"),
+		DirectMark:          0x4d57,
+		DirectDNS:           netip.MustParseAddr("198.51.100.53"),
+		MonitorMark:         0x4d58,
+	}
+	s, err := RenderBoot(cfg)
+	if err != nil {
+		t.Fatalf("RenderBoot: %v", err)
+	}
+	for _, want := range []string{
+		"table inet meshvpn_boot\n",
+		"delete table inet meshvpn_boot\n",
+		"table inet meshvpn_boot {",
+		"policy drop;",
+		`oifname "lo" accept`,
+		"udp sport 68 udp dport 67 accept",
+		"meta nfproto ipv6 counter name \"ipv6_blocked\" drop",
+		`meta l4proto { tcp, udp } th dport { 53, 853 } counter name "dns_blocked" drop`,
+		`counter name "leaked" drop`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("RenderBoot missing %q:\n%s", want, s)
+		}
+	}
+	for _, forbid := range []string{
+		"192.0.2.10",
+		"2001:db8::1",
+		"192.168.1.0/24",
+		"lan4",
+		"dns_redirect",
+		"0x00004d56",
+		"0x00004d57",
+		"0x00004d58",
+		"ct direction reply",
+	} {
+		if strings.Contains(s, forbid) {
+			t.Errorf("RenderBoot must not contain %q:\n%s", forbid, s)
+		}
+	}
+}
+
 func TestRenderRejectsBadInput(t *testing.T) {
 	bad := []Config{
 		{TUN: ""},
