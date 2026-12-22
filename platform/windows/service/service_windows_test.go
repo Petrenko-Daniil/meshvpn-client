@@ -4,6 +4,7 @@ package service
 
 import (
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ var (
 	_ func(string, func(<-chan struct{}) error) error = Run
 	_ func(string) error                              = EnsureDir
 	_ func(string) error                              = EnsurePrivateDir
+	_ func(string) (*os.File, error)                  = CreatePrivateFile
+	_ func(string) (*os.File, error)                  = OpenPrivateFile
 )
 
 func TestMgrRecoveryActions(t *testing.T) {

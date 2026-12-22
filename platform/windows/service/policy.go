@@ -11,6 +11,9 @@ const DefaultName = "MeshVPN"
 // StateDirSDDL restricts the service state directory to NT AUTHORITY\SYSTEM
 // and BUILTIN\Administrators with a protected DACL (blocking inheritance from
 // %ProgramData%), inherited by all files and subdirectories inside it.
+// Per docs/CLIENT.md §11.5, the Windows service owns its state directory
+// exclusively: a non-elevated CLI cannot share it once the service tightens it
+// and must either run elevated or use a separate directory.
 const StateDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
 // Default auto-restart policy parameters (docs/CLIENT.md §11.5).

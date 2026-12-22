@@ -53,8 +53,9 @@ func defaultStateDir(goos string, getenv func(string) string, geteuid func() int
 
 // writeFileAtomic writes data to path atomically via a same-directory temporary
 // file created with perm (never briefly exposing secrets with wider mode bits).
-// On Windows, the parent directory receives a protected restrictive DACL so
-// the temporary file and replaced target inherit restricted permissions.
+// On Windows, a newly created parent directory receives a protected restrictive
+// DACL, pre-existing parent directories are left untouched, and each temporary
+// file is created with a protected restrictive DACL that is preserved on rename.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := ensureStateDir(dir); err != nil {
@@ -65,7 +66,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("temp file suffix: %w", err)
 	}
 	tmpPath := filepath.Join(dir, "."+filepath.Base(path)+".tmp-"+hex.EncodeToString(rnd[:]))
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) //nolint:gosec // controlled path in state dir
+	f, err := createPrivateFile(tmpPath, perm)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}

@@ -28,36 +28,105 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
+// privateFileSDDLBase restricts an individual state file to
+// NT AUTHORITY\SYSTEM and BUILTIN\Administrators with a protected DACL.
+const privateFileSDDLBase = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+
 // EnsureDir creates dir (and any missing parents) and applies StateDirSDDL.
 // A newly created leaf directory receives the restricted DACL at creation time
 // so it never briefly inherits permissive %ProgramData% permissions. Existing
 // directories are checked not to be reparse points before their DACL is set.
+//
+// Per docs/CLIENT.md §11.5, the service owns its state directory strictly
+// (SYSTEM and Administrators only). Existing user ACEs are intentionally not
+// preserved; a non-elevated CLI cannot share the service state directory once
+// EnsureDir runs and must either run elevated or use a separate directory.
 func EnsureDir(dir string) error {
-	return ensureDirWithSDDL(dir, StateDirSDDL)
+	return ensureDirWithSDDL(dir, StateDirSDDL, true)
 }
 
-// EnsurePrivateDir creates dir (and any missing parents) and applies a
-// protected DACL restricting access to NT AUTHORITY\SYSTEM and
-// BUILTIN\Administrators (StateDirSDDL). When the process is not running as
-// SYSTEM or with an enabled Administrators group (for example, a standard user
-// or a UAC-filtered token), the current user SID is also granted full access
-// so the caller does not lock itself out while other local users stay blocked.
+// EnsurePrivateDir ensures dir exists as a real (non-reparse-point) directory.
+// If dir does not exist yet, it is created with a protected DACL restricting
+// access to NT AUTHORITY\SYSTEM and BUILTIN\Administrators (plus the current
+// user SID when not running as SYSTEM or with an enabled Administrators group).
+// If dir already exists, its ACL is never modified—callers protect individual
+// files they create via CreatePrivateFile or OpenPrivateFile so a pre-existing
+// home, temp, or shared directory is never locked down.
 func EnsurePrivateDir(dir string) error {
-	sddl, err := privateDirSDDL()
+	sddl, err := privateSDDL(StateDirSDDL, "OICI")
 	if err != nil {
 		return err
 	}
-	return ensureDirWithSDDL(dir, sddl)
+	return ensureDirWithSDDL(dir, sddl, false)
 }
 
-func privateDirSDDL() (string, error) {
+// CreatePrivateFile creates a new file at path exclusively (CREATE_NEW) with a
+// protected restrictive DACL (SYSTEM and Administrators, plus the current user
+// SID when not running as SYSTEM or with an enabled Administrators group). It
+// never modifies the parent directory's ACL.
+func CreatePrivateFile(path string) (*os.File, error) {
+	return openPrivateFile(path, windows.GENERIC_WRITE, windows.CREATE_NEW)
+}
+
+// OpenPrivateFile opens or creates path for read/write (OPEN_ALWAYS). When a
+// new file is created, it receives the same protected restrictive DACL as
+// CreatePrivateFile; when the file already exists, Windows preserves its
+// existing ACL and the parent directory's ACL is never modified.
+func OpenPrivateFile(path string) (*os.File, error) {
+	return openPrivateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.OPEN_ALWAYS)
+}
+
+func openPrivateFile(path string, access, creation uint32) (*os.File, error) {
+	if path == "" {
+		return nil, errors.New("service: private file path is empty")
+	}
+	sddl, err := privateSDDL(privateFileSDDLBase, "")
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, fmt.Errorf("service: parse private file SDDL: %w", err)
+	}
+	defer runtime.KeepAlive(sd)
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return nil, fmt.Errorf("service: private file DACL: %w", err)
+	}
+	if dacl == nil {
+		return nil, errors.New("service: private file SDDL produced an empty DACL")
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})), //nolint:gosec // constant struct size
+		SecurityDescriptor: sd,
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, fmt.Errorf("service: private file path %q: %w", path, err)
+	}
+	h, err := windows.CreateFile(
+		p,
+		access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		sa,
+		creation,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+func privateSDDL(base, flags string) (string, error) {
 	tok := windows.GetCurrentProcessToken()
 	tu, err := tok.GetTokenUser()
 	if err != nil {
 		return "", fmt.Errorf("service: query current token user: %w", err)
 	}
 	if tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
-		return StateDirSDDL, nil
+		return base, nil
 	}
 	groups, err := tok.GetTokenGroups()
 	if err != nil {
@@ -65,13 +134,13 @@ func privateDirSDDL() (string, error) {
 	}
 	for _, g := range groups.AllGroups() {
 		if g.Sid != nil && g.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) && g.Attributes&windows.SE_GROUP_ENABLED != 0 {
-			return StateDirSDDL, nil
+			return base, nil
 		}
 	}
-	return StateDirSDDL + "(A;OICI;FA;;;" + tu.User.Sid.String() + ")", nil
+	return base + "(A;" + flags + ";FA;;;" + tu.User.Sid.String() + ")", nil
 }
 
-func ensureDirWithSDDL(dir, sddl string) error {
+func ensureDirWithSDDL(dir, sddl string, tightenExisting bool) error {
 	if dir == "" {
 		return errors.New("service: state directory path is empty")
 	}
@@ -121,6 +190,9 @@ func ensureDirWithSDDL(dir, sddl string) error {
 	}
 	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return fmt.Errorf("service: state dir %s is not a directory", dir)
+	}
+	if !tightenExisting {
+		return nil
 	}
 	if err := windows.SetNamedSecurityInfo(
 		dir,

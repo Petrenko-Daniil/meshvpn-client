@@ -28,3 +28,12 @@ func assertPrivateFile(t *testing.T, path string) {
 		t.Fatalf("state file mode = %o, want 0600", perm)
 	}
 }
+
+func snapshotDirACL(t *testing.T, path string) string {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm().String()
+}

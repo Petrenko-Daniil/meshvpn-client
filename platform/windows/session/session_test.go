@@ -379,6 +379,17 @@ func TestSaveStateAtomicPermsAndCleanup(t *testing.T) {
 	}
 	assertPrivateDir(t, dir)
 	assertPrivateFile(t, path)
+	// Pre-existing directory ACL must not be modified; the file itself is protected.
+	existingDir := t.TempDir()
+	beforeACL := snapshotDirACL(t, existingDir)
+	existingPath := filepath.Join(existingDir, "routes.json")
+	if err := saveState(existingPath, state{}); err != nil {
+		t.Fatal(err)
+	}
+	assertPrivateFile(t, existingPath)
+	if afterACL := snapshotDirACL(t, existingDir); afterACL != beforeACL {
+		t.Fatalf("pre-existing state dir ACL changed: before=%s after=%s", beforeACL, afterACL)
+	}
 	// Make target path a directory so Rename fails; temp files must be cleaned up.
 	bad := filepath.Join(dir, "is-dir")
 	if err := os.Mkdir(bad, 0o700); err != nil {

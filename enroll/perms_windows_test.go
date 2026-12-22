@@ -3,7 +3,9 @@
 package enroll
 
 import (
+	"fmt"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -12,15 +14,49 @@ import (
 
 func assertPrivateDir(t *testing.T, path string) {
 	t.Helper()
-	assertRestrictedDACL(t, path, true)
+	assertRestrictedDACL(t, path)
 }
 
 func assertPrivateFile(t *testing.T, path string) {
 	t.Helper()
-	assertRestrictedDACL(t, path, false)
+	assertRestrictedDACL(t, path)
 }
 
-func assertRestrictedDACL(t *testing.T, path string, requireProtected bool) {
+func snapshotDirACL(t *testing.T, path string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(%s): %v", path, err)
+	}
+	if sd == nil {
+		return "<nil>"
+	}
+	defer runtime.KeepAlive(sd)
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("security descriptor Control(%s): %v", path, err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatalf("DACL(%s): %v", path, err)
+	}
+	if dacl == nil {
+		return fmt.Sprintf("ctrl=%#x dacl=<nil>", ctrl)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "ctrl=%#x", ctrl)
+	for i := uint16(0); i < dacl.AceCount; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, uint32(i), &ace); err != nil {
+			t.Fatalf("GetAce(%s, %d): %v", path, i, err)
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACCESS_ALLOWED_ACE trailing SID
+		fmt.Fprintf(&b, "|t=%d,f=%#x,m=%#x,s=%s", ace.Header.AceType, ace.Header.AceFlags, ace.Mask, sid.String())
+	}
+	return b.String()
+}
+
+func assertRestrictedDACL(t *testing.T, path string) {
 	t.Helper()
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -30,14 +66,12 @@ func assertRestrictedDACL(t *testing.T, path string, requireProtected bool) {
 		t.Fatalf("%s has nil security descriptor", path)
 	}
 	defer runtime.KeepAlive(sd)
-	if requireProtected {
-		ctrl, _, err := sd.Control()
-		if err != nil {
-			t.Fatalf("security descriptor Control(%s): %v", path, err)
-		}
-		if ctrl&windows.SE_DACL_PROTECTED == 0 {
-			t.Fatalf("%s DACL is not protected (control=%#x)", path, ctrl)
-		}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("security descriptor Control(%s): %v", path, err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("%s DACL is not protected (control=%#x)", path, ctrl)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {

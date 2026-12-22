@@ -244,7 +244,7 @@ func (st *Store) Lock() (func(), error) {
 	if err := ensureStateDir(st.dir); err != nil {
 		return nil, fmt.Errorf("enroll: create state dir: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(st.dir, LockFileName), os.O_RDWR|os.O_CREATE, filePerm) //nolint:gosec // fixed name in the state dir
+	f, err := openPrivateLockFile(filepath.Join(st.dir, LockFileName))
 	if err != nil {
 		return nil, fmt.Errorf("enroll: open state lock: %w", err)
 	}

@@ -904,6 +904,7 @@ func TestTLS13PinningAndHealth(t *testing.T) {
 func TestEnrollUpdateAndTokenRotation(t *testing.T) {
 	w := newTestWorld(t)
 	dir := t.TempDir()
+	dirACLBefore := snapshotDirACL(t, dir)
 	pub, err := GenerateKey(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -935,9 +936,13 @@ func TestEnrollUpdateAndTokenRotation(t *testing.T) {
 		t.Fatalf("Enroll result = %+v, want updated seq=1", res)
 	}
 
-	// Verify restrictive permissions on state.json and bundle.cbor.
+	// Verify restrictive permissions on state.json and bundle.cbor without
+	// altering the pre-existing directory's ACL.
 	for _, name := range []string{StateFileName, BundleFileName} {
 		assertPrivateFile(t, filepath.Join(dir, name))
+	}
+	if after := snapshotDirACL(t, dir); after != dirACLBefore {
+		t.Fatalf("pre-existing state dir ACL changed: before=%s after=%s", dirACLBefore, after)
 	}
 
 	// Second update with unchanged authority -> not_modified.

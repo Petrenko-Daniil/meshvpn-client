@@ -274,7 +274,7 @@ func saveState(path string, st state) error {
 	if err := ensureStateDir(dir); err != nil {
 		return fmt.Errorf("session: state dir: %w", err)
 	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	f, err := createTempPrivateFile(dir, "."+filepath.Base(path)+".tmp-")
 	if err != nil {
 		return fmt.Errorf("session: state: %w", err)
 	}
