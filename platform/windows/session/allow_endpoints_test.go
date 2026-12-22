@@ -125,3 +125,51 @@ func TestAllowEndpointsRejectsIPv6(t *testing.T) {
 		t.Fatal("IPv6 entry stored in config")
 	}
 }
+
+// A bundle update that loses the race with a stop must not put the
+// persistent filters or routes back after Unlock: the host would stay
+// offline after a clean stop.
+func TestNoChangesAfterDetachOrUnlock(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []string{"detach", "unlock"} {
+		w := &world{}
+		s := newSession(t, w)
+		if err := s.Lock(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Attach(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Detach(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if end == "unlock" {
+			if err := s.Unlock(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := w.installed
+		if err := s.AllowEndpoints(ctx, []wfp.Endpoint{epNew}); err != nil {
+			t.Fatalf("%s: AllowEndpoints: %v", end, err)
+		}
+		if err := s.Recover(ctx); err != nil {
+			t.Fatalf("%s: Recover: %v", end, err)
+		}
+		if w.installed != before || (end == "unlock" && w.installed != nil) {
+			t.Fatalf("%s: kill switch re-applied: %v", end, w.installed)
+		}
+		if len(s.routes) != 0 {
+			t.Fatalf("%s: routes re-added: %v", end, s.routes)
+		}
+		// A new session on the same value works again.
+		if err := s.Lock(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AllowEndpoints(ctx, []wfp.Endpoint{epNew}); err != nil {
+			t.Fatal(err)
+		}
+		if w.installed == nil || !slices.Equal(w.installed.Endpoints, []wfp.Endpoint{epNew}) {
+			t.Fatalf("%s: AllowEndpoints ignored after a new Lock: %v", end, w.installed)
+		}
+	}
+}

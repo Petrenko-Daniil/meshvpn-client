@@ -137,7 +137,8 @@ type Session struct {
 	Interfaces Interfaces
 	Config     Config
 
-	mu     sync.Mutex       // serializes Attach, Recover, and Detach
+	mu     sync.Mutex       // serializes Lock, Attach, Recover, AllowEndpoints, Detach, Unlock
+	closed bool             // set by Detach / Unlock: late changes are dropped
 	tun    netcfg.Interface // set by Attach / Recover
 	routes []netcfg.Route   // added by Attach / Recover, in order
 }
@@ -163,6 +164,9 @@ func (s *Session) CurrentGateway() (platform.Gateway, error) {
 
 // Lock installs (or atomically takes over) the kill switch.
 func (s *Session) Lock(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = false
 	if err := s.Config.Validate(); err != nil {
 		return err
 	}
@@ -215,6 +219,7 @@ func (s *Session) planRoutes(ifs []netcfg.Interface) (netcfg.Interface, []netcfg
 func (s *Session) Attach(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = false
 	c := s.Config
 	ifs, err := s.Interfaces()
 	if err != nil {
@@ -258,10 +263,14 @@ func (s *Session) Attach(ctx context.Context) error {
 // ones; then the set is narrowed to eps, and the host routes of the removed
 // endpoints are deleted. A failure before the kill switch changes leaves the
 // old endpoints in place. Before Attach only the kill switch is updated (the
-// routes come with Attach).
+// routes come with Attach). After Detach or Unlock it does nothing: an
+// update that lost the race with a stop must not close the network again.
 func (s *Session) AllowEndpoints(ctx context.Context, eps []wfp.Endpoint) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	if err := s.applyEndpointsLocked(ctx, unionEndpoints(s.Config.Endpoints, eps)); err != nil {
 		return err
 	}
@@ -351,6 +360,9 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 func (s *Session) Recover(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	c := s.Config
 	ifs, err := s.Interfaces()
 	if err != nil {
@@ -418,6 +430,7 @@ func (s *Session) Recover(ctx context.Context) error {
 func (s *Session) Detach(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	var errs []error
 	if s.tun.Index > 0 {
 		errs = append(errs, netcfg.ClearDNS(ctx, s.Runner, s.tun.Index))
@@ -442,6 +455,9 @@ func (s *Session) Detach(ctx context.Context) error {
 
 // Unlock removes the kill switch, opening the network.
 func (s *Session) Unlock(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 	return s.Firewall.Remove()
 }
 
