@@ -300,6 +300,12 @@ func (st *Store) LoadState() (*State, error) {
 			return nil, fmt.Errorf("enroll: state authorities[%d]: %w", i, err)
 		}
 	}
+	if _, err := s.Local(); err != nil {
+		return nil, err
+	}
+	if _, err := s.OpsDigestBytes(); err != nil {
+		return nil, err
+	}
 	return &s, nil
 }
 
