@@ -276,6 +276,8 @@ fi
 
 TARGET_BIN="${DESTDIR}${BIN_DEST}"
 TARGET_UNIT="${DESTDIR}${UNIT_DEST}"
+BOOT_UNIT_NAME="meshvpn-boot.service"
+TARGET_BOOT_UNIT="${DESTDIR}$(dirname "$UNIT_DEST")/${BOOT_UNIT_NAME}"
 TARGET_DROPIN_DIR="${TARGET_UNIT}.d"
 TARGET_DROPIN="${TARGET_DROPIN_DIR}/10-meshvpn.conf"
 TARGET_CONFIG_DIR="${DESTDIR}${CONFIG_DIR}"
@@ -283,6 +285,7 @@ TARGET_STATE_DIR="${DESTDIR}${STATE_DIR}"
 TARGET_RUN_DIR="${DESTDIR}${RUN_DIR}"
 UNIT_NAME="$(basename "$UNIT_DEST")"
 WANTS_LINK="${DESTDIR}$(dirname "$UNIT_DEST")/multi-user.target.wants/${UNIT_NAME}"
+SYSINIT_WANTS_LINK="${DESTDIR}$(dirname "$UNIT_DEST")/sysinit.target.wants/${BOOT_UNIT_NAME}"
 
 if [[ "$PURGE" -eq 1 ]]; then
   assert_safe_purge_dir "--config-dir" "$CONFIG_DIR"
@@ -299,12 +302,12 @@ net_err=0
 if [[ -z "$DESTDIR" ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     run_cmd systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-    run_cmd systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true
-    run_cmd systemctl reset-failed "$UNIT_NAME" >/dev/null 2>&1 || true
+    run_cmd systemctl disable "$UNIT_NAME" "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true
+    run_cmd systemctl reset-failed "$UNIT_NAME" "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true
   fi
 
   if [[ -x "$TARGET_BIN" ]]; then
-    if ! run_cmd "$TARGET_BIN" down --tun "$DETECTED_TUN" --mark "$DETECTED_MARK"; then
+    if ! run_cmd "$TARGET_BIN" down --state-dir "$STATE_DIR" --tun "$DETECTED_TUN" --mark "$DETECTED_MARK"; then
       warn "meshvpn down returned non-zero; attempting direct fallback cleanup"
       fallback_net_cleanup "$DETECTED_TUN" "$DETECTED_MARK" || net_err=1
     fi
@@ -322,7 +325,10 @@ if [[ -z "$DESTDIR" ]]; then
   fi
 fi
 
-# Remove enablement symlink, drop-in, unit, binary, and runtime directory.
+# Remove enablement symlinks, drop-in, units, boot kill switch file, binary, and runtime directory.
+if [[ -L "$SYSINIT_WANTS_LINK" || -e "$SYSINIT_WANTS_LINK" ]]; then
+  run_cmd rm -f "$SYSINIT_WANTS_LINK"
+fi
 if [[ -L "$WANTS_LINK" || -e "$WANTS_LINK" ]]; then
   run_cmd rm -f "$WANTS_LINK"
 fi
@@ -330,8 +336,14 @@ if [[ -e "$TARGET_DROPIN" || -L "$TARGET_DROPIN" ]]; then
   run_cmd rm -f "$TARGET_DROPIN"
 fi
 rmdir_if_empty "$TARGET_DROPIN_DIR"
+if [[ -e "$TARGET_BOOT_UNIT" || -L "$TARGET_BOOT_UNIT" ]]; then
+  run_cmd rm -f "$TARGET_BOOT_UNIT"
+fi
 if [[ -e "$TARGET_UNIT" || -L "$TARGET_UNIT" ]]; then
   run_cmd rm -f "$TARGET_UNIT"
+fi
+if [[ ! -L "$TARGET_STATE_DIR" ]]; then
+  remove_if_file_or_link "${TARGET_STATE_DIR}/killswitch.nft"
 fi
 if [[ -e "$TARGET_BIN" || -L "$TARGET_BIN" ]]; then
   run_cmd rm -f "$TARGET_BIN"

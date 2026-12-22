@@ -10,8 +10,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESTDIR="${DESTDIR:-}"
 BINARY_SRC="${SCRIPT_DIR}/meshvpn"
 UNIT_SRC="${SCRIPT_DIR}/meshvpn.service"
+BOOT_UNIT_SRC="${SCRIPT_DIR}/meshvpn-boot.service"
 BIN_DEST="/usr/bin/meshvpn"
 UNIT_DEST="/etc/systemd/system/meshvpn.service"
+BOOT_UNIT_NAME="meshvpn-boot.service"
 CONFIG_DIR="/etc/meshvpn"
 STATE_DIR="/var/lib/meshvpn"
 
@@ -271,6 +273,7 @@ fi
 
 [[ -f "$BINARY_SRC" && -r "$BINARY_SRC" ]] || die "missing meshvpn binary: $BINARY_SRC"
 [[ -f "$UNIT_SRC" && -r "$UNIT_SRC" ]] || die "missing systemd unit: $UNIT_SRC"
+[[ -f "$BOOT_UNIT_SRC" && -r "$BOOT_UNIT_SRC" ]] || die "missing systemd boot unit: $BOOT_UNIT_SRC"
 if [[ -n "$PATHS_SRC" ]]; then
   [[ -f "$PATHS_SRC" && -r "$PATHS_SRC" ]] || die "missing --paths file: $PATHS_SRC"
 fi
@@ -284,6 +287,8 @@ fi
 
 TARGET_BIN="${DESTDIR}${BIN_DEST}"
 TARGET_UNIT="${DESTDIR}${UNIT_DEST}"
+TARGET_BOOT_UNIT="${DESTDIR}$(dirname "$UNIT_DEST")/${BOOT_UNIT_NAME}"
+BOOT_UNIT_DEST="$(dirname "$UNIT_DEST")/${BOOT_UNIT_NAME}"
 TARGET_DROPIN_DIR="${TARGET_UNIT}.d"
 TARGET_DROPIN="${TARGET_DROPIN_DIR}/10-meshvpn.conf"
 TARGET_CONFIG_DIR="${DESTDIR}${CONFIG_DIR}"
@@ -292,6 +297,8 @@ TARGET_STATE_DIR="${DESTDIR}${STATE_DIR}"
 UNIT_NAME="$(basename "$UNIT_DEST")"
 WANTS_DIR="${DESTDIR}$(dirname "$UNIT_DEST")/multi-user.target.wants"
 WANTS_LINK="${WANTS_DIR}/${UNIT_NAME}"
+SYSINIT_WANTS_DIR="${DESTDIR}$(dirname "$UNIT_DEST")/sysinit.target.wants"
+SYSINIT_WANTS_LINK="${SYSINIT_WANTS_DIR}/${BOOT_UNIT_NAME}"
 
 # Build the real `meshvpn up` command line.
 UP_ARGS=("$BIN_DEST" "up")
@@ -343,6 +350,9 @@ fi
 
 # Build matching `meshvpn down` command for ExecStopPost.
 DOWN_ARGS=("$BIN_DEST" "down")
+if [[ "$STATE_DIR" != "/var/lib/meshvpn" ]]; then
+  DOWN_ARGS+=("--state-dir" "$STATE_DIR")
+fi
 if [[ "$TUN" != "mvtun0" ]]; then
   DOWN_ARGS+=("--tun" "$TUN")
 fi
@@ -399,6 +409,10 @@ unit_content="$(sed \
   "$UNIT_SRC")"
 write_file_atomic "$TARGET_UNIT" 0644 "${unit_content}"$'\n'
 
+boot_unit_content="$(cat "$BOOT_UNIT_SRC")"
+boot_unit_content="${boot_unit_content//\/var\/lib\/meshvpn\/killswitch.nft/${STATE_DIR}/killswitch.nft}"
+write_file_atomic "$TARGET_BOOT_UNIT" 0644 "${boot_unit_content}"$'\n'
+
 # Write a deterministic drop-in that overrides ExecStart/ExecStopPost with the
 # chosen flags (and removes any hard-coded --paths so enrolled bundles work by
 # default). Always regenerated so re-running install.sh updates flags cleanly.
@@ -414,7 +428,7 @@ dropin_content="# Managed by MeshVPN install.sh. Re-run install.sh to update fla
 ExecStart=
 ExecStart=${exec_start_cmd}
 ExecStopPost=
-ExecStopPost=/bin/sh -c '[ \"\$SERVICE_RESULT\" = success ] && exec ${exec_stop_cmd}; exit 0'
+ExecStopPost=/bin/sh -c '[ \"\$SERVICE_RESULT\" = success ] && [ \"\$(systemctl is-system-running 2>/dev/null)\" != stopping ] && exec ${exec_stop_cmd}; exit 0'
 ${rw_line}"
 write_file_atomic "$TARGET_DROPIN" 0644 "$dropin_content"
 
@@ -422,15 +436,23 @@ if [[ -n "$DESTDIR" ]]; then
   if [[ "$DO_ENABLE" -eq 1 ]]; then
     run_cmd install -d -m 0755 "$WANTS_DIR"
     run_cmd ln -sfn "$UNIT_DEST" "$WANTS_LINK"
-  elif [[ -L "$WANTS_LINK" ]]; then
-    run_cmd rm -f "$WANTS_LINK"
+    run_cmd install -d -m 0755 "$SYSINIT_WANTS_DIR"
+    run_cmd ln -sfn "$BOOT_UNIT_DEST" "$SYSINIT_WANTS_LINK"
+  else
+    if [[ -L "$WANTS_LINK" ]]; then
+      run_cmd rm -f "$WANTS_LINK"
+    fi
+    if [[ -L "$SYSINIT_WANTS_LINK" ]]; then
+      run_cmd rm -f "$SYSINIT_WANTS_LINK"
+    fi
   fi
   log "staged MeshVPN client under ${DESTDIR}:"
-  log "  binary:  ${TARGET_BIN}"
-  log "  unit:    ${TARGET_UNIT}"
-  log "  drop-in: ${TARGET_DROPIN}"
-  log "  config:  ${TARGET_CONFIG_DIR}"
-  log "  state:   ${TARGET_STATE_DIR}"
+  log "  binary:    ${TARGET_BIN}"
+  log "  unit:      ${TARGET_UNIT}"
+  log "  boot unit: ${TARGET_BOOT_UNIT}"
+  log "  drop-in:   ${TARGET_DROPIN}"
+  log "  config:    ${TARGET_CONFIG_DIR}"
+  log "  state:     ${TARGET_STATE_DIR}"
   exit 0
 fi
 
@@ -441,7 +463,7 @@ fi
 
 run_cmd systemctl daemon-reload
 if [[ "$DO_ENABLE" -eq 1 ]]; then
-  run_cmd systemctl enable "$UNIT_NAME"
+  run_cmd systemctl enable "$UNIT_NAME" "$BOOT_UNIT_NAME"
 fi
 
 has_config=0

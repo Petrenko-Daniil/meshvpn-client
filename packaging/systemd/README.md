@@ -4,13 +4,15 @@ This archive contains:
 
 - `meshvpn` — MeshVPN client binary (`linux/amd64`)
 - `meshvpn.service` — hardened `systemd` unit (`Type=notify`, `CAP_NET_ADMIN` + `CAP_NET_RAW`)
+- `meshvpn-boot.service` — early-boot fail-closed kill switch unit (`Before=network-pre.target`)
 - `install.sh` — idempotent installer (supports `DESTDIR` and `--dry-run`)
 - `uninstall.sh` — idempotent uninstaller that removes routes, nftables, TUN, and DNS state
 - `README.md` — this guide
 
-The kill switch (`nftables` table `inet meshvpn_client`) is fail-closed: on a crash or
-`SIGKILL`, traffic stays blocked until `systemd` restarts `meshvpn` or you run
-`sudo meshvpn down`.
+The kill switch (`nftables` table `inet meshvpn_client`) is fail-closed: on a crash,
+`SIGKILL`, or system shutdown/reboot, traffic stays blocked until `systemd` restarts
+`meshvpn` or you run `sudo meshvpn down` (if the binary is gone:
+`sudo nft delete table inet meshvpn_client && sudo rm -f /var/lib/meshvpn/killswitch.nft`).
 
 ## Install
 

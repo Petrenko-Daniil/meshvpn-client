@@ -29,10 +29,11 @@ NotifyAccess=main
 ExecStart=/usr/bin/meshvpn up --paths /etc/meshvpn/paths.json
 ExecReload=/bin/kill -HUP $MAINPID
 # Clean stop only: make sure the network is open again (normally `up` has
-# already removed everything). On failure the kill switch and the
-# policy-routing rules stay (fail-closed); the TUN, its routes and its
-# resolved settings vanish with the process.
-ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] && exec /usr/bin/meshvpn down; exit 0'
+# already removed everything). Skip during system shutdown/reboot so the
+# kill switch stays armed until the host powers off. On failure the kill
+# switch and the policy-routing rules stay (fail-closed); the TUN, its
+# routes and its resolved settings vanish with the process.
+ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] && [ "$(systemctl is-system-running 2>/dev/null)" != stopping ] && exec /usr/bin/meshvpn down; exit 0'
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s

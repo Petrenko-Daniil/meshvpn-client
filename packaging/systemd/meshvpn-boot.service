@@ -1,0 +1,43 @@
+# Early-boot fail-closed kill switch for MeshVPN (docs/CLIENT.md §11.1, §12.1).
+#
+# Runs after local filesystems are mounted and BEFORE network-pre.target so
+# NetworkManager / systemd-networkd cannot bring interfaces up without the
+# kill switch when a previous session was active during reboot or crash.
+#
+# Only runs when /var/lib/meshvpn/killswitch.nft exists (written on `meshvpn up`
+# with no entry endpoints or LAN allow-list; removed on explicit stop /
+# `meshvpn down`). Has no ExecStop so shutdown leaves the table armed until
+# the machine powers off.
+#
+# Recovery if stuck offline: sudo meshvpn down
+# (or: sudo nft delete table inet meshvpn_client && sudo rm -f /var/lib/meshvpn/killswitch.nft)
+[Unit]
+Description=MeshVPN early boot kill switch
+Documentation=file:///usr/share/doc/meshvpn/CLIENT.md
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+ConditionPathExists=/var/lib/meshvpn/killswitch.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '[ -s /var/lib/meshvpn/killswitch.nft ] && exec nft -f /var/lib/meshvpn/killswitch.nft; exit 0'
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=sysinit.target

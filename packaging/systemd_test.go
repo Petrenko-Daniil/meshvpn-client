@@ -97,8 +97,10 @@ func TestSystemdInstallDryRun(t *testing.T) {
 		"[dry-run] install -m 0755",
 		filepath.Join(destdir, "usr/bin/meshvpn"),
 		filepath.Join(destdir, "etc/systemd/system/meshvpn.service"),
+		filepath.Join(destdir, "etc/systemd/system/meshvpn-boot.service"),
 		filepath.Join(destdir, "etc/systemd/system/meshvpn.service.d/10-meshvpn.conf"),
 		"multi-user.target.wants/meshvpn.service",
+		"sysinit.target.wants/meshvpn-boot.service",
 		"staged MeshVPN client under " + destdir,
 	} {
 		if !strings.Contains(stdout, want) {
@@ -106,6 +108,55 @@ func TestSystemdInstallDryRun(t *testing.T) {
 		}
 	}
 	assertDirEmpty(t, destdir)
+
+	// Verify unit files have early boot protection and shutdown-safe ExecStopPost.
+	bootUnit, err := os.ReadFile(filepath.Join("systemd", "meshvpn-boot.service"))
+	if err != nil {
+		t.Fatalf("read meshvpn-boot.service: %v", err)
+	}
+	bootText := string(bootUnit)
+	for _, want := range []string{
+		"DefaultDependencies=no",
+		"Before=network-pre.target",
+		"ConditionPathExists=/var/lib/meshvpn/killswitch.nft",
+		"WantedBy=sysinit.target",
+	} {
+		if !strings.Contains(bootText, want) {
+			t.Fatalf("meshvpn-boot.service missing %q:\n%s", want, bootText)
+		}
+	}
+	if strings.Contains(bootText, "ExecStop=") {
+		t.Fatalf("meshvpn-boot.service must not have ExecStop:\n%s", bootText)
+	}
+	mainUnit, err := os.ReadFile(filepath.Join("systemd", "meshvpn.service"))
+	if err != nil {
+		t.Fatalf("read meshvpn.service: %v", err)
+	}
+	if !strings.Contains(string(mainUnit), "is-system-running") || !strings.Contains(string(mainUnit), "stopping") {
+		t.Fatalf("meshvpn.service ExecStopPost must skip down during system shutdown:\n%s", mainUnit)
+	}
+
+	// Stage into a temp DESTDIR (no --dry-run) to verify generated unit contents.
+	staged := t.TempDir()
+	stdout, stderr, err = runBashScript(t, script, env,
+		"--destdir", staged, "--binary", fakeBin, "--state-dir", "/var/lib/meshvpn-custom")
+	if err != nil {
+		t.Fatalf("install.sh staged install failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	stagedBoot, err := os.ReadFile(filepath.Join(staged, "etc/systemd/system/meshvpn-boot.service")) //nolint:gosec // temp test path
+	if err != nil {
+		t.Fatalf("read staged meshvpn-boot.service: %v", err)
+	}
+	if !strings.Contains(string(stagedBoot), "/var/lib/meshvpn-custom/killswitch.nft") {
+		t.Fatalf("staged boot unit did not rewrite state-dir:\n%s", stagedBoot)
+	}
+	stagedDropin, err := os.ReadFile(filepath.Join(staged, "etc/systemd/system/meshvpn.service.d/10-meshvpn.conf")) //nolint:gosec // temp test path
+	if err != nil {
+		t.Fatalf("read staged drop-in: %v", err)
+	}
+	if !strings.Contains(string(stagedDropin), "is-system-running") || !strings.Contains(string(stagedDropin), "--state-dir /var/lib/meshvpn-custom") {
+		t.Fatalf("staged drop-in missing shutdown guard or state-dir:\n%s", stagedDropin)
+	}
 
 	// Custom flags with --paths, --no-enable, --no-start, custom --state-dir and --explain-log.
 	destdir2 := t.TempDir()
