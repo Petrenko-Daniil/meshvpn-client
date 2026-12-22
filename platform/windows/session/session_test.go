@@ -408,3 +408,51 @@ func TestSaveStateAtomicPermsAndCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachSkipsLoopbackEndpoints(t *testing.T) {
+	t.Run("loopback_only_without_gateway", func(t *testing.T) {
+		w := &world{}
+		s := newSession(t, w)
+		s.Config.Endpoints = []wfp.Endpoint{
+			{Addr: netip.MustParseAddr("127.0.0.1"), Port: 8443, Proto: "udp"},
+			{Addr: netip.MustParseAddr("::ffff:127.0.0.1"), Port: 8443, Proto: "tcp"},
+		}
+		s.Interfaces = func() ([]netcfg.Interface, error) {
+			return []netcfg.Interface{
+				{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+			}, nil
+		}
+		if err := s.Attach(context.Background()); err != nil {
+			t.Fatalf("Attach with loopback-only endpoints failed: %v", err)
+		}
+		joined := strings.Join(w.log, "\n")
+		if strings.Contains(joined, "127.0.0.1/32") {
+			t.Fatalf("unexpected loopback host route in log:\n%s", joined)
+		}
+		if len(s.routes) != 2 {
+			t.Fatalf("len(s.routes) = %d, want 2 (split default routes only): %+v", len(s.routes), s.routes)
+		}
+	})
+
+	t.Run("mixed_loopback_and_remote", func(t *testing.T) {
+		w := &world{}
+		s := newSession(t, w)
+		s.Config.Endpoints = []wfp.Endpoint{
+			{Addr: netip.MustParseAddr("127.0.0.1"), Port: 8443, Proto: "udp"},
+			{Addr: netip.MustParseAddr("192.0.2.10"), Port: 443, Proto: "tcp"},
+		}
+		if err := s.Attach(context.Background()); err != nil {
+			t.Fatalf("Attach failed: %v", err)
+		}
+		joined := strings.Join(w.log, "\n")
+		if strings.Contains(joined, "127.0.0.1/32") {
+			t.Fatalf("unexpected loopback host route in log:\n%s", joined)
+		}
+		if !strings.Contains(joined, "add route prefix=192.0.2.10/32") {
+			t.Fatalf("missing remote host route in log:\n%s", joined)
+		}
+		if len(s.routes) != 3 {
+			t.Fatalf("len(s.routes) = %d, want 3: %+v", len(s.routes), s.routes)
+		}
+	})
+}

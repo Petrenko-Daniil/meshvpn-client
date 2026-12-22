@@ -168,19 +168,25 @@ func (s *Session) Attach(ctx context.Context) error {
 	if tun.Index <= 0 || tun.LUID == 0 {
 		return fmt.Errorf("session: TUN adapter %q has invalid index %d or LUID %#x", tun.Name, tun.Index, tun.LUID)
 	}
-	gw, err := netcfg.DefaultGateway(ifs, c.TUN)
-	if err != nil {
-		return err
-	}
-	var routes []netcfg.Route
+	var hostAddrs []netip.Addr
 	seen := map[netip.Addr]bool{}
 	for _, e := range c.Endpoints {
 		a := e.Addr.Unmap()
-		if seen[a] {
+		if a.IsLoopback() || seen[a] {
 			continue
 		}
 		seen[a] = true
-		routes = append(routes, netcfg.Route{Prefix: netip.PrefixFrom(a, 32), IfIndex: gw.Index, NextHop: gw.Gateway})
+		hostAddrs = append(hostAddrs, a)
+	}
+	var routes []netcfg.Route
+	if len(hostAddrs) > 0 {
+		gw, err := netcfg.DefaultGateway(ifs, c.TUN)
+		if err != nil {
+			return err
+		}
+		for _, a := range hostAddrs {
+			routes = append(routes, netcfg.Route{Prefix: netip.PrefixFrom(a, 32), IfIndex: gw.Index, NextHop: gw.Gateway})
+		}
 	}
 	onLink := netip.IPv4Unspecified()
 	routes = append(routes,
