@@ -212,6 +212,93 @@ type statusWriter struct {
 	paths            map[path.PathID]statusPathMeta
 	agent            *agent.Agent
 	softExpiryWarned bool
+
+	// events receives the changes of the local API events stream (nil while
+	// the local API is not running). lastWire is the last state published.
+	events   eventPublisher
+	lastWire spec.StatusReport
+}
+
+// eventPublisher receives the changes that the local API events stream
+// reports (ADR-0039 §7.5). *localapi.Server implements it.
+type eventPublisher interface {
+	Publish(eventType string, data any)
+}
+
+func (sw *statusWriter) setEvents(p eventPublisher) {
+	if sw == nil {
+		return
+	}
+	sw.mu.Lock()
+	sw.events = p
+	sw.mu.Unlock()
+}
+
+// publishLocked emits the events implied by the state that was just written.
+// It compares with the last published state, so that only real changes are
+// sent: timing fields alone never produce an event.
+func (sw *statusWriter) publishLocked(now time.Time) {
+	if sw.events == nil {
+		return
+	}
+	rep := sw.rep
+	applySoftExpiry(&rep, now)
+	wire := rep.toLocalAPI()
+	prev := sw.lastWire
+	sw.lastWire = wire
+
+	if statusKey(prev) != statusKey(wire) {
+		sw.events.Publish(spec.EventStatusChanged, wire)
+	}
+	if prev.PathID != wire.PathID || prev.Server != wire.Server || prev.Exit != wire.Exit ||
+		prev.Transport != wire.Transport || prev.PathState != wire.PathState {
+		reason := "path_state"
+		switch {
+		case wire.PathID == "":
+			reason = "path_cleared"
+		case prev.PathID != wire.PathID:
+			reason = "path_selected"
+		}
+		sw.events.Publish(spec.EventPathChanged, spec.PathChangedData{
+			PathID:    wire.PathID,
+			Server:    wire.Server,
+			Exit:      wire.Exit,
+			Transport: wire.Transport,
+			PathState: wire.PathState,
+			Reason:    reason,
+		})
+	}
+	if prev.BundleSeq != wire.BundleSeq || prev.BundleSoftExpired != wire.BundleSoftExpired ||
+		!sameOptionalString(prev.BundleSoftExpiryAt, wire.BundleSoftExpiryAt) {
+		sw.events.Publish(spec.EventBundleUpdated, spec.BundleUpdatedData{
+			BundleSeq:          wire.BundleSeq,
+			BundleSoftExpired:  wire.BundleSoftExpired,
+			BundleSoftExpiryAt: wire.BundleSoftExpiryAt,
+		})
+	}
+	if wire.LastError != "" && wire.LastError != prev.LastError {
+		// wire.LastError is already reduced by localAPIError.
+		sw.events.Publish(spec.EventError, spec.MessageData{Code: "agent_error", Message: wire.LastError})
+	}
+}
+
+// statusKey is the comparison key of a wire status: everything but the fields
+// that change with time alone.
+func statusKey(r spec.StatusReport) string {
+	r.UpdatedAt = nil
+	r.UptimeSeconds = 0
+	b, err := json.Marshal(r)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func sameOptionalString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func newStatusWriter(stateDir, mode string, cfg *pathconf.File, bundleSeq uint64, log *slog.Logger) *statusWriter {
@@ -598,10 +685,18 @@ func (sw *statusWriter) checkSoftExpiryLocked(now time.Time) (uint64, time.Time)
 }
 
 func (sw *statusWriter) emitSoftExpiryWarn(seq uint64, softExpiryAt time.Time) {
-	if softExpiryAt.IsZero() || sw.log == nil {
+	if softExpiryAt.IsZero() {
 		return
 	}
-	sw.log.Warn(softExpiryWarning, "seq", seq, "soft_expiry_at", softExpiryAt.UTC().Format(time.RFC3339))
+	if sw.log != nil {
+		sw.log.Warn(softExpiryWarning, "seq", seq, "soft_expiry_at", softExpiryAt.UTC().Format(time.RFC3339))
+	}
+	sw.mu.Lock()
+	events := sw.events
+	sw.mu.Unlock()
+	if events != nil {
+		events.Publish(spec.EventWarning, spec.MessageData{Code: "bundle_soft_expired", Message: softExpiryWarning})
+	}
 }
 
 func (sw *statusWriter) writeLocked() {
@@ -615,6 +710,7 @@ func (sw *statusWriter) writeLocked() {
 	if err := writeStatusAtomic(sw.path, b); err != nil && sw.log != nil {
 		sw.log.Warn("status", "err", err.Error())
 	}
+	sw.publishLocked(sw.now())
 }
 
 func writeStatusAtomic(name string, data []byte) error {

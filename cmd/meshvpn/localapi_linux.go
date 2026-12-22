@@ -53,6 +53,7 @@ func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
 		return noop
 	}
 
+	sw.setEvents(srv)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -67,6 +68,7 @@ func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			sw.setEvents(nil)
 			if err := srv.Close(); err != nil && log != nil {
 				log.Warn("local api close failed", "err", err.Error())
 			}

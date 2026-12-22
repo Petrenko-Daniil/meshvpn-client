@@ -234,7 +234,6 @@ func TestServerCommandsAndAudit(t *testing.T) {
 	}{
 		{"c1", `{"v":1,"id":"c1","cmd":"connect","params":{}}`},
 		{"d1", `{"v":1,"id":"d1","cmd":"disconnect","params":{}}`},
-		{"e1", `{"v":1,"id":"e1","cmd":"events","params":{}}`},
 		{"i1", `{"v":1,"id":"i1","cmd":"import","params":{"kind":"invite","payload":"meshvpn-invite:abc","replace":false}}`},
 	} {
 		r, _ := exchange(t, conn, tc.req)

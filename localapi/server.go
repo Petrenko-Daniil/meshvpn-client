@@ -57,16 +57,23 @@ type Config struct {
 	// Defaults to spec.DefaultMaxRequestBytes (128 KiB), which is the stricter
 	// cap while `import` (bundle) is not implemented.
 	MaxRequestBytes uint32
+	// MaxEventStreams bounds concurrent events subscriptions (default: spec.DefaultMaxEventStream).
+	MaxEventStreams int
+	// EventQueueSize bounds the queue of each events subscriber (default: spec.DefaultEventQueueSize).
+	EventQueueSize int
+	// HeartbeatInterval is how often a heartbeat is queued for subscribers that
+	// asked for heartbeat events (default: spec.DefaultHeartbeatEvery).
+	HeartbeatInterval time.Duration
 	// Logger receives sanitized operational warnings (optional).
 	Logger *slog.Logger
 }
 
 // Server serves the v1 local agent IPC API over a supplied net.Listener.
 //
-// In this step only `status` is implemented; the remaining v1 commands return
+// `status` and `events` are implemented; the remaining v1 commands return
 // well-formed `unsupported` error responses (or `unauthorized` when forbidden by
-// AuthPolicy or ADR-0039 §12 D3). Every outgoing message is checked by
-// spec.AuditAgentMessage before transmission.
+// AuthPolicy or ADR-0039 §12 D3). Every outgoing message, including each event
+// frame, is checked by spec.AuditAgentMessage before transmission.
 type Server struct {
 	ln              net.Listener
 	peerFn          PeerFunc
@@ -77,6 +84,9 @@ type Server struct {
 	log             *slog.Logger
 	sem             chan struct{}
 	maxPerUID       int
+	maxStreams      int
+	queueSize       int
+	heartbeat       time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -84,6 +94,7 @@ type Server struct {
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
 	perUID map[uint32]int
+	subs   map[*subscriber]struct{}
 	closed bool
 	wg     sync.WaitGroup
 }
@@ -119,6 +130,18 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 	if maxReqBytes > spec.MaxBundleRequestBytes {
 		maxReqBytes = spec.MaxBundleRequestBytes
 	}
+	maxStreams := cfg.MaxEventStreams
+	if maxStreams <= 0 {
+		maxStreams = spec.DefaultMaxEventStream
+	}
+	queueSize := cfg.EventQueueSize
+	if queueSize <= 0 {
+		queueSize = spec.DefaultEventQueueSize
+	}
+	heartbeat := cfg.HeartbeatInterval
+	if heartbeat <= 0 {
+		heartbeat = spec.DefaultHeartbeatEvery
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -136,8 +159,12 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 		ctx:             ctx,
 		cancel:          cancel,
 		maxPerUID:       maxPerUID,
+		maxStreams:      maxStreams,
+		queueSize:       queueSize,
+		heartbeat:       heartbeat,
 		conns:           make(map[net.Conn]struct{}),
 		perUID:          make(map[uint32]int),
+		subs:            make(map[*subscriber]struct{}),
 	}, nil
 }
 
@@ -324,6 +351,19 @@ func (s *Server) handleConn(conn net.Conn, peer Peer) {
 			return
 		}
 
+		if req.Cmd == spec.CmdEvents {
+			// The subscription owns the connection until it ends (ADR-0039 §7.5).
+			sub, refusal := s.subscribe(req)
+			if refusal != nil {
+				if err := s.writeResponse(conn, *refusal); err != nil {
+					return
+				}
+				continue
+			}
+			s.serveEvents(conn, sub)
+			return
+		}
+
 		resp := s.dispatch(peer, req)
 		if err := s.writeResponse(conn, resp); err != nil {
 			return
@@ -360,7 +400,7 @@ func (s *Server) dispatch(peer Peer, req spec.Request) spec.Response {
 		}
 		return errorResponse(req.ID, spec.ErrUnsupported, "command is not yet supported", nil)
 
-	case spec.CmdConnect, spec.CmdDisconnect, spec.CmdEvents:
+	case spec.CmdConnect, spec.CmdDisconnect:
 		return errorResponse(req.ID, spec.ErrUnsupported, "command is not yet supported", nil)
 
 	default:
@@ -384,6 +424,12 @@ func (s *Server) writeResponse(conn net.Conn, resp spec.Response) error {
 			return auditErr
 		}
 	}
+	return s.writeBody(conn, body)
+}
+
+// writeBody writes one agent frame under a fresh write deadline. The deadline
+// covers a single frame only, so an idle events stream is never cut by it.
+func (s *Server) writeBody(conn net.Conn, body []byte) error {
 	if err := conn.SetWriteDeadline(time.Now().Add(s.frameTimeout)); err != nil {
 		return err
 	}
