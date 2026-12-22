@@ -6,6 +6,7 @@
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
 //	meshvpn down
 //	meshvpn status [--state-dir DIR] [--json]
+//	meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
 //	meshvpn service install|uninstall|start|stop   (Windows)
 //	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--explain-log FILE]
 //	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
@@ -64,6 +65,7 @@ usage:
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
   meshvpn down
   meshvpn status [--state-dir DIR] [--json]
+  meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
   meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
   meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
@@ -100,6 +102,8 @@ func dispatchIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdDown(args[1:], stderr)
 	case "status":
 		err = cmdStatus(args[1:], stdout, stderr)
+	case "doctor":
+		err = cmdDoctor(args[1:], stdout, stderr)
 	case "service":
 		err = cmdService(args[1:], stderr)
 	case "timeline":
