@@ -8,6 +8,14 @@ import (
 	"meshvpn.local/client/platform/linux/sysexec"
 )
 
+// noHostProbe stubs the OS route query so the test never reads the host
+// routing table: the route is reported present, so a netsh failure with
+// unrecognised output surfaces as an error.
+func noHostProbe(t *testing.T) {
+	t.Helper()
+	t.Cleanup(SetRouteAbsentProbe(func(Route) (bool, error) { return false, nil }))
+}
+
 func TestDefaultGateway(t *testing.T) {
 	gw := netip.MustParseAddr("192.168.1.1")
 	ifs := []Interface{
@@ -37,6 +45,7 @@ func TestDefaultGateway(t *testing.T) {
 }
 
 func TestRouteCommands(t *testing.T) {
+	noHostProbe(t)
 	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
 		if c.Args[2] == "delete" {
 			return "", &sysexec.ExitError{Cmd: c.String(), Code: 1, Stderr: "Element not found."}
@@ -80,6 +89,7 @@ func TestRouteCommands(t *testing.T) {
 }
 
 func TestDeleteRouteToleratesStdoutNotFound(t *testing.T) {
+	noHostProbe(t)
 	r := Route{Prefix: netip.MustParsePrefix("192.0.2.10/32"), IfIndex: 7, NextHop: netip.MustParseAddr("192.168.1.1")}
 	for name, stdout := range map[string]string{
 		"element_not_found":    "Element not found.\r\n",

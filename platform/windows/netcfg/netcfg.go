@@ -88,8 +88,19 @@ func DeleteRoute(ctx context.Context, run sysexec.Runner, r Route) error {
 }
 
 // checkRouteAbsent verifies whether r is absent via OS APIs when netsh output
-// cannot be parsed (e.g., OEM codepage on localized Windows).
+// cannot be parsed (e.g., OEM codepage on localized Windows). On Windows it
+// defaults to the IP Helper probe; tests replace it with SetRouteAbsentProbe.
 var checkRouteAbsent func(Route) (bool, error)
+
+// SetRouteAbsentProbe replaces the OS query used when netsh output cannot be
+// parsed and returns a function that restores the previous probe. Tests with
+// injected runners call it so they never query the host routing table; the
+// production default (set per platform) is left untouched by callers.
+func SetRouteAbsentProbe(probe func(Route) (bool, error)) (restore func()) {
+	prev := checkRouteAbsent
+	checkRouteAbsent = probe
+	return func() { checkRouteAbsent = prev }
+}
 
 // notFound recognises netsh's "Element not found." and "The system cannot
 // find the file specified." messages in English, Russian, and Ukrainian UIs,

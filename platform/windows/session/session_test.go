@@ -61,6 +61,9 @@ func interfaces() ([]netcfg.Interface, error) {
 
 func newSession(t *testing.T, w *world) *Session {
 	t.Helper()
+	// The world runner is not sysexec.Exec, so a failed route delete falls
+	// back to the OS route probe; stub it so tests never query the host.
+	t.Cleanup(netcfg.SetRouteAbsentProbe(func(netcfg.Route) (bool, error) { return false, nil }))
 	return &Session{
 		Runner: w, Firewall: w, Interfaces: interfaces,
 		Config: Config{
