@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,24 +25,39 @@ const serviceTimeout = 60 * time.Second
 // started by it: the configured arguments ("up ...") are dispatched as on
 // the command line, a Stop request is delivered to `up` as SIGTERM (a
 // clean stop), and the log goes to %ProgramData%\MeshVPN\meshvpn.log.
+// The state directory under %ProgramData% (and any configured --state-dir)
+// is created or tightened to SYSTEM and Administrators before opening files.
 func runAsService(args []string) (bool, int) {
 	if is, err := service.IsService(); err != nil || !is {
 		return false, 0
 	}
+	data := dataDir()
+	if err := service.EnsureDir(data); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "meshvpn service: %v\n", err)
+		return true, 1
+	}
 	logw := io.Discard
-	if err := os.MkdirAll(dataDir(), 0o750); err == nil {
-		lf, err := os.OpenFile(filepath.Join(dataDir(), "meshvpn.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err == nil {
-			defer func() { _ = lf.Close() }()
-			logw = lf
+	if lf, err := os.OpenFile(filepath.Join(data, "meshvpn.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // fixed name in restricted data dir
+		defer func() { _ = lf.Close() }()
+		logw = lf
+	}
+	if stateDir := stateDirFromArgs(args, data); !sameWindowsPath(stateDir, data) {
+		if err := service.EnsureDir(stateDir); err != nil {
+			_, _ = fmt.Fprintf(logw, "meshvpn service: %v\n", err)
+			return true, 1
 		}
 	}
 	serviceStop = make(chan os.Signal, 1)
 	code := 0
 	err := service.Run(service.DefaultName, func(stop <-chan struct{}) error {
+		done := make(chan struct{})
+		defer close(done)
 		go func() {
-			<-stop
-			serviceStop <- syscall.SIGTERM
+			select {
+			case <-stop:
+				serviceStop <- syscall.SIGTERM
+			case <-done:
+			}
 		}()
 		if code = dispatch(args, logw, logw); code != 0 {
 			return fmt.Errorf("exit code %d", code)
@@ -71,6 +87,15 @@ func cmdService(args []string, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		data := dataDir()
+		if err := service.EnsureDir(data); err != nil {
+			return err
+		}
+		if stateDir := stateDirFromArgs(args[1:], data); !sameWindowsPath(stateDir, data) {
+			if err := service.EnsureDir(stateDir); err != nil {
+				return err
+			}
+		}
 		if err := service.Install(service.Config{
 			Name:        service.DefaultName,
 			DisplayName: "MeshVPN client",
@@ -97,4 +122,34 @@ func cmdService(args []string, stderr io.Writer) error {
 		return service.Stop(service.DefaultName, serviceTimeout)
 	}
 	return fmt.Errorf("unknown service command %q", args[0])
+}
+
+// stateDirFromArgs extracts --state-dir (or -state-dir) from service `up`
+// arguments, returning fallback when absent or empty.
+func stateDirFromArgs(args []string, fallback string) string {
+	val := fallback
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--state-dir" || a == "-state-dir" {
+			if i+1 < len(args) && args[i+1] != "" {
+				val = args[i+1]
+				i++
+			}
+			continue
+		}
+		for _, pfx := range []string{"--state-dir=", "-state-dir="} {
+			if v, ok := strings.CutPrefix(a, pfx); ok && v != "" {
+				val = v
+				break
+			}
+		}
+	}
+	return val
+}
+
+func sameWindowsPath(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }

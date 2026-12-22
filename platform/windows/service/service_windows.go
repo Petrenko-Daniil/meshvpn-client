@@ -17,7 +17,10 @@ package service
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -26,6 +29,79 @@ import (
 
 // DefaultName is the service name.
 const DefaultName = "MeshVPN"
+
+// StateDirSDDL restricts the service state directory to NT AUTHORITY\SYSTEM
+// and BUILTIN\Administrators with a protected DACL (blocking inheritance from
+// %ProgramData%), inherited by all files and subdirectories inside it.
+const StateDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+// EnsureDir creates dir (and any missing parents) and applies StateDirSDDL.
+// A newly created leaf directory receives the restricted DACL at creation time
+// so it never briefly inherits permissive %ProgramData% permissions. Existing
+// directories are checked not to be reparse points before their DACL is set.
+func EnsureDir(dir string) error {
+	if dir == "" {
+		return errors.New("service: state directory path is empty")
+	}
+	dir = filepath.Clean(dir)
+	sd, err := windows.SecurityDescriptorFromString(StateDirSDDL)
+	if err != nil {
+		return fmt.Errorf("service: parse state dir SDDL: %w", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("service: state dir DACL: %w", err)
+	}
+	if dacl == nil {
+		return errors.New("service: state dir SDDL produced an empty DACL")
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})), //nolint:gosec // constant struct size
+		SecurityDescriptor: sd,
+	}
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return fmt.Errorf("service: state dir path %q: %w", dir, err)
+	}
+	err = windows.CreateDirectory(p, sa)
+	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		parent := filepath.Dir(dir)
+		if parent != dir {
+			if mkErr := os.MkdirAll(parent, 0o750); mkErr != nil {
+				return fmt.Errorf("service: create parent of %s: %w", dir, mkErr)
+			}
+			err = windows.CreateDirectory(p, sa)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return fmt.Errorf("service: create state dir %s: %w", dir, err)
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return fmt.Errorf("service: stat state dir %s: %w", dir, err)
+	}
+	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("service: state dir %s must not be a symlink or reparse point", dir)
+	}
+	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("service: state dir %s is not a directory", dir)
+	}
+	if err := windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("service: restrict ACL on %s: %w", dir, err)
+	}
+	return nil
+}
 
 // Config describes the service to install.
 type Config struct {
