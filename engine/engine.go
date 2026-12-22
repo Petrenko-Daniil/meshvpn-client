@@ -173,8 +173,13 @@ type Engine struct {
 
 	dropped atomic.Uint64
 
-	stopMonitor context.CancelFunc
-	monitorDone chan struct{}
+	lifeMu       sync.Mutex
+	shuttingDown bool
+	probeCtx     context.Context
+	stopProbes   context.CancelFunc
+	probeWG      sync.WaitGroup
+	stopMonitor  context.CancelFunc
+	monitorDone  chan struct{}
 }
 
 var _ path.Dataplane = (*Engine)(nil)
@@ -214,7 +219,15 @@ func New(cfg Config) (*Engine, error) {
 		cc.Listen = control
 		cfg.Control = &cc
 	}
-	e := &Engine{cfg: cfg, proxy: listen, control: control, events: make(chan path.Event, cfg.EventBuffer)}
+	probeCtx, stopProbes := context.WithCancel(context.Background())
+	e := &Engine{
+		cfg:        cfg,
+		proxy:      listen,
+		control:    control,
+		events:     make(chan path.Event, cfg.EventBuffer),
+		probeCtx:   probeCtx,
+		stopProbes: stopProbes,
+	}
 	b, m, err := newBox(e, listen)
 	if err != nil {
 		return nil, err
@@ -279,23 +292,46 @@ func (e *Engine) Start() error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	e.lifeMu.Lock()
+	if e.shuttingDown {
+		e.lifeMu.Unlock()
+		cancel()
+		return errors.New("engine: closed")
+	}
 	e.stopMonitor = cancel
-	e.monitorDone = make(chan struct{})
+	e.monitorDone = done
+	e.lifeMu.Unlock()
 	go func() {
-		defer close(e.monitorDone)
+		defer close(done)
 		e.mesh.monitor(ctx, e.cfg.SampleInterval)
 	}()
 	return nil
 }
 
-// Shutdown stops the engine, closes every connection and the Events channel.
-// (Close is taken by path.Dataplane: it closes one connection.)
+// Shutdown stops the engine, cancels and waits for active probes, closes
+// every connection and the Events channel. (Close is taken by
+// path.Dataplane: it closes one connection.)
 func (e *Engine) Shutdown() error {
-	if e.stopMonitor != nil {
-		e.stopMonitor()
-		<-e.monitorDone
+	e.lifeMu.Lock()
+	already := e.shuttingDown
+	e.shuttingDown = true
+	stopMonitor, monitorDone := e.stopMonitor, e.monitorDone
+	e.stopMonitor, e.monitorDone = nil, nil
+	stopProbes := e.stopProbes
+	e.lifeMu.Unlock()
+	if stopProbes != nil {
+		stopProbes()
 	}
-	err := e.box.close()
+	if stopMonitor != nil {
+		stopMonitor()
+		<-monitorDone
+	}
+	var err error
+	if !already {
+		err = e.box.close()
+	}
+	e.probeWG.Wait()
 	e.evMu.Lock()
 	if !e.closed {
 		e.closed = true
@@ -350,7 +386,24 @@ func (e *Engine) Probe(ctx context.Context, id path.PathID, spec path.ProbeSpec)
 	if pid == 0 {
 		pid = path.ProbeID(e.ids.Add(1))
 	}
-	go e.mesh.probe(context.WithoutCancel(ctx), pid, id, spec)
+	e.lifeMu.Lock()
+	if e.shuttingDown {
+		e.lifeMu.Unlock()
+		return 0, errors.New("engine: closed")
+	}
+	probeCtx := e.probeCtx
+	e.probeWG.Add(1)
+	e.lifeMu.Unlock()
+	pctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(probeCtx, cancel)
+	go func() {
+		defer e.probeWG.Done()
+		defer func() {
+			stop()
+			cancel()
+		}()
+		e.mesh.probe(pctx, pid, id, spec)
+	}()
 	return pid, nil
 }
 

@@ -38,10 +38,18 @@ func (d *socketDialer) DialContext(ctx context.Context, network string, destinat
 	}
 	sc := &socketConn{Conn: conn, id: path.SocketID(d.e.ids.Add(1)), raw: rawConnOf(conn), path: d.path}
 	d.path.mu.Lock()
+	if d.path.removed {
+		d.path.mu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
 	d.path.sockets[sc.id] = sc
 	d.path.mu.Unlock()
 	if rec := dialRecordFrom(ctx); rec != nil {
-		rec.add(sc)
+		if !rec.add(sc) {
+			_ = sc.Close()
+			return nil, net.ErrClosed
+		}
 	}
 	return sc, nil
 }
@@ -101,20 +109,28 @@ func rawConnOf(conn net.Conn) syscall.RawConn {
 // connection, mapping the connection to its sockets (when the transport does
 // not multiplex).
 type dialRecord struct {
-	mu      sync.Mutex
-	sockets []*socketConn
+	mu        sync.Mutex
+	closed    bool
+	hasOpened bool
+	sockets   []*socketConn
 }
 
-func (r *dialRecord) add(s *socketConn) {
+func (r *dialRecord) add(s *socketConn) bool {
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false
+	}
+	r.hasOpened = true
 	r.sockets = append(r.sockets, s)
 	r.mu.Unlock()
+	return true
 }
 
 func (r *dialRecord) opened() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.sockets) > 0
+	return r.hasOpened
 }
 
 func (r *dialRecord) closeAll() {
@@ -122,7 +138,9 @@ func (r *dialRecord) closeAll() {
 		return
 	}
 	r.mu.Lock()
-	socks := append([]*socketConn(nil), r.sockets...)
+	r.closed = true
+	socks := r.sockets
+	r.sockets = nil
 	r.mu.Unlock()
 	for _, s := range socks {
 		_ = s.Close()

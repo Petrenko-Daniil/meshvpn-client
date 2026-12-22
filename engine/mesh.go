@@ -63,6 +63,7 @@ type meshOutbound struct {
 	conns   map[path.ConnID]*trackedConn
 	stage   adapter.StartStage
 	started bool
+	closed  bool
 }
 
 // meshPath is one path and everything mesh owns for it.
@@ -277,6 +278,10 @@ func (m *meshOutbound) ensurePaths(specs []path.PathSpec) error {
 	m.setMu.Lock()
 	defer m.setMu.Unlock()
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("mesh: closed")
+	}
 	stage, started := m.stage, m.started
 	existing := m.paths
 	m.mu.Unlock()
@@ -374,8 +379,21 @@ func (m *meshOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) err
 }
 
 func (m *meshOutbound) closeAll() error {
+	m.setMu.Lock()
+	defer m.setMu.Unlock()
+	m.mu.Lock()
+	m.closed = true
+	paths := make([]*meshPath, 0, len(m.paths))
+	for _, p := range m.paths {
+		paths = append(paths, p)
+	}
+	m.paths = map[path.PathID]*meshPath{}
+	m.mu.Unlock()
 	var errs []error
-	for _, p := range m.allPaths() {
+	for _, p := range paths {
+		p.mu.Lock()
+		p.removed = true
+		p.mu.Unlock()
 		m.closePathConns(p, "shutdown")
 		errs = append(errs, closePathScope(p))
 	}
@@ -518,6 +536,7 @@ func dialCause(dctx context.Context, err error, rec *dialRecord) string {
 
 func (m *meshOutbound) track(id path.ConnID, r dialResult, hedged bool) net.Conn {
 	tc := &trackedConn{Conn: r.conn, id: id, path: r.p, rec: r.rec, owner: m}
+	tc.emitMu.Lock()
 	m.mu.Lock()
 	m.conns[id] = tc
 	m.mu.Unlock()
@@ -526,6 +545,7 @@ func (m *meshOutbound) track(id path.ConnID, r dialResult, hedged bool) net.Conn
 	removed := r.p.removed
 	r.p.mu.Unlock()
 	m.e.emit(path.Event{ConnOpened: &path.ConnOpened{Conn: id, Path: r.path, DialTime: r.elapsed, Hedged: hedged}})
+	tc.emitMu.Unlock()
 	if removed {
 		// EnsurePaths dropped the path while this dial was in flight.
 		_ = tc.closeWith(path.ReasonPathsChanged)
@@ -540,7 +560,9 @@ func (m *meshOutbound) connClosed(tc *trackedConn, reason path.ReasonCode) {
 	m.mu.Lock()
 	delete(m.conns, tc.id)
 	m.mu.Unlock()
+	tc.emitMu.Lock()
 	m.e.emit(path.Event{ConnClosed: &path.ConnClosed{Conn: tc.id, Path: tc.path.id, Reason: reason}})
+	tc.emitMu.Unlock()
 }
 
 func (m *meshOutbound) liveConns() []path.ConnID {

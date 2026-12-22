@@ -29,6 +29,7 @@ type trackedConn struct {
 	tx, rx       atomic.Uint64
 	lastRx       atomic.Int64 // unix nanos
 	pendingSince atomic.Int64 // unix nanos of first write not followed by a read
+	emitMu       sync.Mutex   // serialises ConnOpened before ConnClosed
 	closeOnce    sync.Once
 }
 

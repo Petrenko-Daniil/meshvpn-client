@@ -29,12 +29,24 @@ const (
 // ClientHello drop (lab sni-block) such a probe still sees the established
 // flow work, like the application's connections do.
 type probeConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	used time.Time
+	conn     net.Conn
+	br       *bufio.Reader
+	used     time.Time
+	usedWall time.Time // monotonic-stripped wall time to detect host sleep
 }
 
 func (c *probeConn) close() { _ = c.conn.Close() }
+
+// expired reports whether c has been idle longer than idle on either the
+// monotonic clock or the wall clock (the monotonic clock pauses across OS
+// suspend on Linux).
+func (c *probeConn) expired(idle time.Duration) bool {
+	now := time.Now()
+	if now.Sub(c.used) > idle {
+		return true
+	}
+	return !c.usedWall.IsZero() && now.Round(0).Sub(c.usedWall) > idle
+}
 
 // takeProbeConn removes the pooled probe connection of the path, if any and
 // not idle for longer than idle.
@@ -43,7 +55,7 @@ func (p *meshPath) takeProbeConn(idle time.Duration) *probeConn {
 	c := p.probeConn
 	p.probeConn = nil
 	p.mu.Unlock()
-	if c != nil && time.Since(c.used) > idle {
+	if c != nil && c.expired(idle) {
 		c.close()
 		return nil
 	}
@@ -55,16 +67,23 @@ func (p *meshPath) takeProbeConn(idle time.Duration) *probeConn {
 // connections (or is warm) keeps one: the kernel sends probes without a
 // handshake only to such paths, and a removed path keeps nothing.
 func (p *meshPath) putProbeConn(c *probeConn) {
-	c.used = time.Now()
+	now := time.Now()
+	c.used, c.usedWall = now, now.Round(0)
 	p.mu.Lock()
 	old := p.probeConn
-	p.probeConn = c
+	var drop *probeConn
 	if p.removed || (len(p.conns) == 0 && !p.warm) {
-		p.probeConn, old = nil, c
+		p.probeConn = nil
+		drop = c
+	} else {
+		p.probeConn = c
 	}
 	p.mu.Unlock()
 	if old != nil {
 		old.close()
+	}
+	if drop != nil && drop != old {
+		drop.close()
 	}
 }
 
@@ -80,7 +99,7 @@ func (p *meshPath) dropProbeConn() {
 func (p *meshPath) expireProbeConn(idle time.Duration) {
 	p.mu.Lock()
 	c := p.probeConn
-	if c == nil || time.Since(c.used) <= idle {
+	if c == nil || !c.expired(idle) {
 		p.mu.Unlock()
 		return
 	}
