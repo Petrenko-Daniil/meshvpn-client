@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -156,12 +157,12 @@ func TestStatusWriterNoSecretsAndLifecycle(t *testing.T) {
 	sw.now = func() time.Time { return now }
 	sw.rep.StartedAt = now
 
-	// Check initial mode and file permissions (0600).
+	// Check initial mode and file permissions (0600 on Unix; Windows uses ACLs).
 	fi, err := os.Stat(statusFilePath(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("status.json mode = %o, want 0600", fi.Mode().Perm())
 	}
 
