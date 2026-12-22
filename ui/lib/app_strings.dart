@@ -122,8 +122,209 @@ class AppStrings {
 
   // Navigation labels.
   String get navStatus => isRussian ? 'Статус' : 'Status';
+  String get navDiagnostics => isRussian ? 'Диагностика' : 'Diagnostics';
   String get navImportBundle => isRussian ? 'Импорт бандла' : 'Import bundle';
   String get navSettings => isRussian ? 'Настройки' : 'Settings';
+
+  // Diagnostics screen strings.
+  String get diagnosticsTitle => isRussian ? 'Диагностика' : 'Diagnostics';
+  String get diagnosticsSubtitle => isRussian
+      ? 'Только чтение: маршруты, причины выбора и бандл'
+      : 'Read-only: paths, selection reasons, and bundle';
+  String get diagnosticsPrivacyNotice => isRussian
+      ? 'Режим только для чтения: секреты, сырые детали ошибок и копирование в буфер отключены.'
+      : 'Read-only view: secrets, raw dial details, and clipboard export are disabled.';
+  String get diagnosticsFreshBadge => isRussian ? 'Актуально' : 'Fresh';
+  String get diagnosticsEmptyBadge => isRussian ? 'Пусто' : 'Empty';
+  String get diagnosticsUnconfiguredBadge =>
+      isRussian ? 'Не задано' : 'Not set';
+  String get diagnosticsErrorBadge => isRussian ? 'Ошибка' : 'Error';
+  String get diagnosticsExpiredBadge => isRussian ? 'Истёк' : 'Expired';
+  String get diagnosticsExpiringSoonBadge =>
+      isRussian ? 'Скоро истечёт' : 'Expiring soon';
+  String get diagnosticsValidBadge => isRussian ? 'Действителен' : 'Valid';
+  String get diagnosticsNoDataBadge => isRussian ? 'Нет данных' : 'No data';
+
+  String get explainLogLabel =>
+      isRussian ? 'Файл снимка (explain-log)' : 'Snapshot file (explain-log)';
+  String get explainLogHint => isRussian
+      ? 'Путь к файлу от --explain-log для вызова meshvpn explain --json.'
+      : 'Path written by --explain-log passed to meshvpn explain --json.';
+  String get explainLogPlaceholder => '/path/to/explain.json';
+  String get diagnosticsRefreshAction => isRussian ? 'Обновить' : 'Refresh';
+  String get diagnosticsLoading =>
+      isRussian ? 'Загрузка снимка...' : 'Loading snapshot...';
+  String get diagnosticsUnconfiguredTitle => isRussian
+      ? 'Файл диагностики не указан'
+      : 'No explain snapshot configured';
+  String get diagnosticsUnconfiguredBody => isRussian
+      ? 'Запустите meshvpn с флагом --explain-log FILE и укажите этот путь выше, чтобы просмотреть маршруты и причины выбора.'
+      : 'Start meshvpn with --explain-log FILE and enter that path above to inspect paths and selection reasons.';
+  String get diagnosticsEmptyTitle =>
+      isRussian ? 'Снимок пуст' : 'Snapshot is empty';
+  String get diagnosticsEmptyBody => isRussian
+      ? 'Файл прочитан, но в нём нет маршрутов, переключений и истории.'
+      : 'The snapshot was read, but contains no paths, switches, or transitions.';
+  String get diagnosticsErrorTitle =>
+      isRussian ? 'Не удалось прочитать снимок' : 'Could not read snapshot';
+  String diagnosticsStaleTitle(Duration age) {
+    final formatted = formatDuration(age);
+    return isRussian
+        ? 'Снимок устарел ($formatted назад)'
+        : 'Snapshot is stale ($formatted old)';
+  }
+
+  String get diagnosticsStaleBody => isRussian
+      ? 'Снимок обновляется работающим клиентом каждые 5 с. Проверьте, запущен ли клиент с --explain-log.'
+      : 'The snapshot is refreshed every 5s while running. Check that the client is active with --explain-log.';
+  String get snapshotAtLabel => isRussian ? 'Время снимка' : 'Snapshot at';
+  String get snapshotAgeLabel => isRussian ? 'Возраст снимка' : 'Snapshot age';
+
+  String get bundleSectionTitle =>
+      isRussian ? 'Бандл и срок действия' : 'Bundle & expiry';
+  String get bundleSoftExpiryLabel =>
+      isRussian ? 'Мягкое истечение' : 'Soft expiry';
+  String get bundleOverdueLabel => isRussian ? 'Просрочен на' : 'Overdue by';
+  String get bundleExpiresInLabel => isRussian ? 'Истекает через' : 'Expires in';
+  String get statusAgeLabel =>
+      isRussian ? 'Возраст статуса' : 'Status report age';
+  String get bundleNoMetadata => isRussian
+      ? 'Клиент не передал метаданные бандла.'
+      : 'No bundle metadata reported by status.';
+  String get bundleSoftExpiryWarning => isRussian
+      ? 'Срок действия активного бандла истёк (soft expiry); выполните «meshvpn bundle update» при появлении сети.'
+      : 'Active bundle is past soft expiry; run \'meshvpn bundle update\' when online.';
+  String get bundleExpiringSoonWarning => isRussian
+      ? 'Срок действия бандла скоро истечёт; обновите его при возможности.'
+      : 'Active bundle is approaching soft expiry; update it when online.';
+
+  String get selectionSectionTitle =>
+      isRussian ? 'Входы / выходы и выбор' : 'Entries / exits & selection';
+  String get entryLabel => isRussian ? 'Вход' : 'Entry';
+  String get exitLabel => isRussian ? 'Выход' : 'Exit';
+  String get whyChosenLabel => isRussian ? 'Почему выбран' : 'Why chosen';
+  String get switchedFromLabel => isRussian ? 'Вместо' : 'Switched from';
+  String get noSelectionReported => isRussian
+      ? 'Активный вход или выход пока не выбран.'
+      : 'No active entry or exit is currently reported.';
+  String get noSwitchesRecorded => isRussian
+      ? 'Переключений ещё не зафиксировано.'
+      : 'No primary switches recorded yet.';
+
+  String get pathsSectionTitle =>
+      isRussian ? 'Кандидаты маршрутов' : 'Candidate paths';
+  String get verifiedLabel => isRussian ? 'Проверен' : 'Verified';
+  String get unverifiedLabel => isRussian ? 'Не проверен' : 'Unverified';
+  String get probeInFlightLabel => isRussian ? 'Идёт проба' : 'Probing';
+  String get connsLabel => isRussian ? 'Соединения' : 'Conns';
+  String get rttLabel => 'RTT';
+  String get baselineLabel => isRussian ? 'Базовый RTT' : 'Baseline';
+  String get outerRttLabel => isRussian ? 'Внешний RTT' : 'Outer RTT';
+  String get costLabel => isRussian ? 'Стоимость' : 'Cost';
+  String get dialTimeLabel => isRussian ? 'Время набора' : 'Dial time';
+  String get flapsLabel => isRussian ? 'Сбои' : 'Flaps';
+  String correlationWarning(int count, String otherPath) => isRussian
+      ? 'Общие домены отказа ($count) с $otherPath'
+      : 'Shares $count failure domain(s) with $otherPath';
+
+  String get switchesSectionTitle =>
+      isRussian ? 'История переключений' : 'Primary switches';
+  String get historySectionTitle =>
+      isRussian ? 'Переходы состояний' : 'State transitions';
+  String get statsSectionTitle =>
+      isRussian ? 'Счётчики проб' : 'Probe stats';
+  String get probesLabel => isRussian ? 'Пробы' : 'Probes';
+  String get deepProbesLabel => isRussian ? 'Глубокие пробы' : 'Deep probes';
+  String get newHandshakesLabel =>
+      isRussian ? 'Новые рукопожатия' : 'New handshakes';
+  String get deepBytesLabel =>
+      isRussian ? 'Байт в глубоких пробах' : 'Deep probe bytes';
+
+  String pathReadinessLabel(String canonical) {
+    return switch (canonical) {
+      'healthy' => isRussian ? 'здоров' : 'healthy',
+      'suspect' => isRussian ? 'под подозрением' : 'suspect',
+      'failed' => isRussian ? 'отказ' : 'failed',
+      'recovering' => isRussian ? 'восстановление' : 'recovering',
+      _ => isRussian ? 'неизвестно' : 'unknown',
+    };
+  }
+
+  String explainReasonLabel(String code) {
+    if (code.isEmpty) {
+      return unsetValue;
+    }
+    return switch (code) {
+      'primary' => isRussian ? 'Лучший здоровый маршрут' : 'Best healthy path',
+      'backup' => isRussian
+          ? 'Резерв: основной маршрут нестабилен'
+          : 'Backup: primary path degraded',
+      'exit-pinned' => isRussian
+          ? 'Закреплённый выход для назначения'
+          : 'Exit pinned for destination',
+      'upgrade' => isRussian
+          ? 'Найден более выгодный маршрут'
+          : 'Better path held gain',
+      'dial-failed' =>
+        isRussian ? 'Ошибка подключения' : 'Dial failed',
+      'stall' => isRussian ? 'Зависание соединения' : 'Connection stalled',
+      'latency' => isRussian ? 'Рост задержки' : 'Latency regression',
+      'probe-failed' => isRussian ? 'Проба не прошла' : 'Probe failed',
+      'recovered' => isRussian ? 'Стабилен после восстановления' : 'Recovered',
+      'no-path' => isRussian ? 'Нет подходящего маршрута' : 'No viable path',
+      'paths-changed' =>
+        isRussian ? 'Набор маршрутов изменён' : 'Candidate set changed',
+      'closed' => isRussian ? 'Соединение закрыто' : 'Connection closed',
+      'all-failed' => isRussian
+          ? 'Все маршруты в отказе; пробуем лучший из них'
+          : 'All paths failed; trying least bad',
+      'dial-slow' =>
+        isRussian ? 'Выиграл резервный набор' : 'Hedged backup won dial',
+      'pin-expired' =>
+        isRussian ? 'Срок закрепления выхода истёк' : 'Exit pin expired',
+      'exit-down' =>
+        isRussian ? 'Закреплённый выход недоступен' : 'Pinned exit down',
+      'keepalive' => isRussian ? 'Плановая проверка' : 'Keepalive check',
+      'warm-check' =>
+        isRussian ? 'Проверка тёплого резерва' : 'Warm standby check',
+      'verify' => isRussian ? 'Первичная проверка' : 'Initial verification',
+      'rx-gap' => isRussian ? 'Пауза входящего трафика' : 'Receive silence gap',
+      'probe-lost' => isRussian ? 'Ответ на пробу потерян' : 'Probe timed out',
+      'recovering' =>
+        isRussian ? 'Проба после отказа успешна' : 'Probe recovered path',
+      'stable-check' =>
+        isRussian ? 'Проверка стабильности' : 'Stability check',
+      'correlated' =>
+        isRussian ? 'Общий домен отказа' : 'Shared failure domain',
+      _ => code,
+    };
+  }
+
+  String formatMillis(Duration? duration) {
+    if (duration == null) {
+      return unsetValue;
+    }
+    final ms = duration.inMicroseconds / 1000.0;
+    if (ms >= 1000) {
+      return '${(ms / 1000.0).toStringAsFixed(2)} ${isRussian ? 'с' : 's'}';
+    }
+    if (ms >= 10) {
+      return '${ms.round()} ${isRussian ? 'мс' : 'ms'}';
+    }
+    return '${ms.toStringAsFixed(1)} ${isRussian ? 'мс' : 'ms'}';
+  }
+
+  String formatBytes(int bytes) {
+    if (bytes < 1024) {
+      return '$bytes ${isRussian ? 'Б' : 'B'}';
+    }
+    final kib = bytes / 1024.0;
+    if (kib < 1024) {
+      return '${kib.toStringAsFixed(1)} ${isRussian ? 'КиБ' : 'KiB'}';
+    }
+    final mib = kib / 1024.0;
+    return '${mib.toStringAsFixed(1)} ${isRussian ? 'МиБ' : 'MiB'}';
+  }
 
   // Settings screen strings.
   String get settingsTitle => isRussian ? 'Настройки' : 'Settings';
@@ -148,8 +349,8 @@ class AppStrings {
   String get binaryPathLabel =>
       isRussian ? 'Путь к meshvpn' : 'meshvpn binary path';
   String get binaryPathHint => isRussian
-      ? 'Имя исполняемого файла или полный путь для status --json.'
-      : 'Executable name or full path passed to status --json.';
+      ? 'Имя исполняемого файла или полный путь для status/explain --json.'
+      : 'Executable name or full path passed to status/explain --json.';
   String get binaryPathApply => isRussian ? 'Применить' : 'Apply';
   String get binaryPathReset => isRussian ? 'Сбросить' : 'Reset';
   String get languageLabel => isRussian ? 'Язык интерфейса' : 'Language';

@@ -5,8 +5,8 @@ import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/status_glyph.dart';
 import 'package:meshvpn_ui/ui_theme.dart';
 
-/// Persistent top navigation shell shared by Status, Import bundle, and
-/// Settings screens.
+/// Persistent top navigation shell shared by Status, Diagnostics, Import
+/// bundle, and Settings screens.
 class AppShell extends StatelessWidget {
   const AppShell({
     super.key,
@@ -38,10 +38,10 @@ class AppShell extends StatelessWidget {
               bottom: false,
               child: Center(
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 520),
+                  constraints: const BoxConstraints(maxWidth: 600),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
+                      horizontal: 16,
                       vertical: 6,
                     ),
                     child: Row(
@@ -55,7 +55,18 @@ class AppShell extends StatelessWidget {
                             onPressed: () => onPageSelected(AppPage.status),
                           ),
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _NavTab(
+                            key: const Key('nav_diagnostics_tab'),
+                            label: s.navDiagnostics,
+                            glyphKind: NavGlyphKind.diagnostics,
+                            selected: activePage == AppPage.diagnostics,
+                            onPressed: () =>
+                                onPageSelected(AppPage.diagnostics),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
                         Expanded(
                           child: _NavTab(
                             key: const Key('nav_import_tab'),
@@ -66,7 +77,7 @@ class AppShell extends StatelessWidget {
                                 onPageSelected(AppPage.importBundle),
                           ),
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
                         Expanded(
                           child: _NavTab(
                             key: const Key('nav_settings_tab'),
@@ -89,7 +100,7 @@ class AppShell extends StatelessWidget {
               child: Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 480),
+                  constraints: const BoxConstraints(maxWidth: 520),
                   child: child,
                 ),
               ),

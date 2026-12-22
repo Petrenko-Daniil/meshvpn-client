@@ -89,6 +89,9 @@ class VpnStatus {
     this.pathState = '',
     this.lastError = '',
     this.bundleSeq,
+    this.bundleSoftExpired = false,
+    this.bundleSoftExpiryAt,
+    this.warning = '',
   });
 
   /// Constructs a [VpnStatus] from decoded `meshvpn status --json` output.
@@ -109,6 +112,11 @@ class VpnStatus {
       pathState: _readString(json['path_state']),
       lastError: _readString(json['last_error']),
       bundleSeq: _readInt(json['bundle_seq']),
+      bundleSoftExpired: json['bundle_soft_expired'] is bool
+          ? json['bundle_soft_expired']! as bool
+          : false,
+      bundleSoftExpiryAt: _readDateTime(json['bundle_soft_expiry_at']),
+      warning: _readString(json['warning']),
     );
   }
 
@@ -154,8 +162,28 @@ class VpnStatus {
   /// Applied bundle sequence number (`"bundle_seq"`, omitted when unset or zero).
   final int? bundleSeq;
 
+  /// Whether the active bundle is past its soft expiry (`"bundle_soft_expired"`).
+  final bool bundleSoftExpired;
+
+  /// Active bundle soft expiry timestamp in UTC (`"bundle_soft_expiry_at"`).
+  final DateTime? bundleSoftExpiryAt;
+
+  /// Non-fatal runtime warning such as soft expiry (`"warning"`).
+  final String warning;
+
   /// Parsed enum form of [state].
   VpnState get vpnState => VpnState.fromWire(state);
+
+  /// Whether the active bundle should be treated as past soft expiry at [now].
+  bool isBundleSoftExpiredAt({required DateTime now}) {
+    if (bundleSoftExpired) {
+      return true;
+    }
+    if (isZeroTime(bundleSoftExpiryAt)) {
+      return false;
+    }
+    return now.toUtc().isAfter(bundleSoftExpiryAt!.toUtc());
+  }
 
   /// Whether this report represents an absent `status.json` (no runtime data
   /// recorded yet, matching `readStatus` returning `statusReport{State: "stopped"}`
@@ -173,7 +201,10 @@ class VpnStatus {
       transport.isEmpty &&
       pathState.isEmpty &&
       lastError.isEmpty &&
-      (bundleSeq == null || bundleSeq! <= 0);
+      (bundleSeq == null || bundleSeq! <= 0) &&
+      !bundleSoftExpired &&
+      isZeroTime(bundleSoftExpiryAt) &&
+      warning.isEmpty;
 
   /// Elapsed time since [updatedAt], or `null` when [updatedAt] is unset/zero.
   Duration? statusAge({required DateTime now}) {
@@ -256,6 +287,10 @@ class VpnStatus {
       if (pathState.isNotEmpty) 'path_state': pathState,
       'last_error': lastError,
       if (bundleSeq != null && bundleSeq! > 0) 'bundle_seq': bundleSeq,
+      if (bundleSoftExpired) 'bundle_soft_expired': bundleSoftExpired,
+      if (!isZeroTime(bundleSoftExpiryAt))
+        'bundle_soft_expiry_at': bundleSoftExpiryAt!.toUtc().toIso8601String(),
+      if (warning.isNotEmpty) 'warning': warning,
     };
     return out;
   }
@@ -279,6 +314,10 @@ class VpnStatus {
     String? lastError,
     int? bundleSeq,
     bool clearBundleSeq = false,
+    bool? bundleSoftExpired,
+    DateTime? bundleSoftExpiryAt,
+    bool clearBundleSoftExpiryAt = false,
+    String? warning,
   }) {
     return VpnStatus(
       state: state ?? this.state,
@@ -295,6 +334,11 @@ class VpnStatus {
       pathState: pathState ?? this.pathState,
       lastError: lastError ?? this.lastError,
       bundleSeq: clearBundleSeq ? null : (bundleSeq ?? this.bundleSeq),
+      bundleSoftExpired: bundleSoftExpired ?? this.bundleSoftExpired,
+      bundleSoftExpiryAt: clearBundleSoftExpiryAt
+          ? null
+          : (bundleSoftExpiryAt ?? this.bundleSoftExpiryAt),
+      warning: warning ?? this.warning,
     );
   }
 
@@ -317,7 +361,10 @@ class VpnStatus {
         other.transport == transport &&
         other.pathState == pathState &&
         other.lastError == lastError &&
-        other.bundleSeq == bundleSeq;
+        other.bundleSeq == bundleSeq &&
+        other.bundleSoftExpired == bundleSoftExpired &&
+        other.bundleSoftExpiryAt == bundleSoftExpiryAt &&
+        other.warning == warning;
   }
 
   @override
@@ -336,6 +383,9 @@ class VpnStatus {
         pathState,
         lastError,
         bundleSeq,
+        bundleSoftExpired,
+        bundleSoftExpiryAt,
+        warning,
       );
 
   @override

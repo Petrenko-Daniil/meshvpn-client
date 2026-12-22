@@ -3,6 +3,8 @@ import 'package:meshvpn_ui/app_settings.dart';
 import 'package:meshvpn_ui/app_shell.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
+import 'package:meshvpn_ui/diagnostics_screen.dart';
+import 'package:meshvpn_ui/explain_client.dart';
 import 'package:meshvpn_ui/fake_vpn_client.dart';
 import 'package:meshvpn_ui/import_bundle_screen.dart';
 import 'package:meshvpn_ui/settings_screen.dart';
@@ -15,10 +17,14 @@ const String _defaultBinaryPath = String.fromEnvironment(
   'MESHVPN_BIN',
   defaultValue: CliVpnClient.defaultBinaryPath,
 );
+const String _defaultExplainLogPath = String.fromEnvironment(
+  'MESHVPN_EXPLAIN_LOG',
+);
 
 void main(List<String> args) {
   var useFake = _defaultUseFake;
   var binaryPath = _defaultBinaryPath;
+  var explainLogPath = _defaultExplainLogPath;
   for (var i = 0; i < args.length; i++) {
     final arg = args[i];
     if (arg == '--fake') {
@@ -33,9 +39,25 @@ void main(List<String> args) {
       if (value.isNotEmpty) {
         binaryPath = value;
       }
+    } else if (arg.startsWith('--explain-log=')) {
+      final value = arg.substring('--explain-log='.length);
+      if (value.isNotEmpty) {
+        explainLogPath = value;
+      }
+    } else if (arg == '--explain-log' && i + 1 < args.length) {
+      final value = args[++i];
+      if (value.isNotEmpty) {
+        explainLogPath = value;
+      }
     }
   }
-  runApp(MeshVpnApp(useFake: useFake, binaryPath: binaryPath));
+  runApp(
+    MeshVpnApp(
+      useFake: useFake,
+      binaryPath: binaryPath,
+      explainLogPath: explainLogPath,
+    ),
+  );
 }
 
 /// Root widget for the MeshVPN desktop UI.
@@ -47,18 +69,23 @@ class MeshVpnApp extends StatefulWidget {
   const MeshVpnApp({
     super.key,
     this.client,
+    this.explainClient,
     this.useFake = _defaultUseFake,
     this.binaryPath = _defaultBinaryPath,
+    this.explainLogPath = _defaultExplainLogPath,
     this.locale,
     this.now,
     this.initiallyExpandedDetails = false,
     this.initialPage = AppPage.status,
     this.cliClientFactory,
+    this.explainClientFactory,
   });
 
   final VpnClient? client;
+  final ExplainClient? explainClient;
   final bool useFake;
   final String binaryPath;
+  final String explainLogPath;
 
   /// Optional locale override for tests; defaults to system locale.
   final Locale? locale;
@@ -76,12 +103,17 @@ class MeshVpnApp extends StatefulWidget {
   /// switch to the real CLI source or change binary path.
   final VpnClient Function(String binaryPath)? cliClientFactory;
 
+  /// Optional factory for creating [ExplainClient] instances when binary path
+  /// changes.
+  final ExplainClient Function(String binaryPath)? explainClientFactory;
+
   @override
   State<MeshVpnApp> createState() => _MeshVpnAppState();
 }
 
 class _MeshVpnAppState extends State<MeshVpnApp> {
   VpnClient? _ownedClient;
+  ExplainClient? _ownedExplainClient;
   late AppPage _activePage;
   late AppSettings _settings;
 
@@ -91,6 +123,7 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
     _activePage = widget.initialPage;
     _settings = AppSettings(
       binaryPath: widget.binaryPath,
+      explainLogPath: widget.explainLogPath,
       dataSource: widget.useFake ? DataSource.fake : DataSource.cli,
     );
   }
@@ -101,12 +134,18 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
     if (oldWidget.client != widget.client && widget.client != null) {
       _disposeOwnedClient();
     }
+    if (oldWidget.explainClient != widget.explainClient &&
+        widget.explainClient != null) {
+      _ownedExplainClient = null;
+    }
     if (oldWidget.useFake != widget.useFake ||
-        oldWidget.binaryPath != widget.binaryPath) {
+        oldWidget.binaryPath != widget.binaryPath ||
+        oldWidget.explainLogPath != widget.explainLogPath) {
       final nextSource = widget.useFake ? DataSource.fake : DataSource.cli;
       _applySettings(
         _settings.copyWith(
           binaryPath: widget.binaryPath,
+          explainLogPath: widget.explainLogPath,
           dataSource: nextSource,
         ),
       );
@@ -115,12 +154,21 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
 
   VpnClient get _client => widget.client ?? (_ownedClient ??= _createClient());
 
+  ExplainClient get _explainClient =>
+      widget.explainClient ??
+      (_ownedExplainClient ??= _createExplainClient());
+
   VpnClient _createClient() {
     return switch (_settings.dataSource) {
       DataSource.fake => FakeVpnClient(),
       DataSource.cli => widget.cliClientFactory?.call(_settings.binaryPath) ??
           CliVpnClient(binaryPath: _settings.binaryPath),
     };
+  }
+
+  ExplainClient _createExplainClient() {
+    return widget.explainClientFactory?.call(_settings.binaryPath) ??
+        ExplainClient(binaryPath: _settings.binaryPath);
   }
 
   void _disposeOwnedClient() {
@@ -139,6 +187,9 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
         _disposeOwnedClient();
         _ownedClient = _createClient();
       }
+      if (widget.explainClient == null && binaryChanged) {
+        _ownedExplainClient = _createExplainClient();
+      }
     });
   }
 
@@ -156,6 +207,15 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
           client: _client,
           now: widget.now,
           initiallyExpandedDetails: widget.initiallyExpandedDetails,
+        ),
+      AppPage.diagnostics => DiagnosticsScreen(
+          client: _client,
+          explainClient: _explainClient,
+          explainLogPath: _settings.explainLogPath,
+          now: widget.now,
+          onExplainLogPathChanged: (nextPath) {
+            _applySettings(_settings.copyWith(explainLogPath: nextPath));
+          },
         ),
       AppPage.importBundle => const ImportBundleScreen(),
       AppPage.settings => SettingsScreen(

@@ -228,6 +228,7 @@ class NavGlyph extends StatelessWidget {
 
 enum NavGlyphKind {
   status,
+  diagnostics,
   importBundle,
   settings,
 }
@@ -258,6 +259,18 @@ class _NavGlyphPainter extends CustomPainter {
           ..lineTo(s * 0.70, s * 0.52)
           ..lineTo(s * 0.88, s * 0.52);
         canvas.drawPath(line, paint);
+
+      case NavGlyphKind.diagnostics:
+        canvas.drawCircle(
+          Offset(s * 0.44, s * 0.44),
+          s * 0.24,
+          paint,
+        );
+        canvas.drawLine(
+          Offset(s * 0.62, s * 0.62),
+          Offset(s * 0.82, s * 0.82),
+          paint,
+        );
 
       case NavGlyphKind.importBundle:
         final arrow = Path()
