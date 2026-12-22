@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"meshvpn.local/client/rules"
 	"meshvpn.local/core/path"
 )
 
@@ -87,6 +88,13 @@ type Config struct {
 	// geo-split). The client reaches its authorities through it when they
 	// are not reachable directly (issue #19); see Engine.ControlAddr.
 	Control *ControlConfig
+	// Rules, if non-nil and non-empty, adds local routing override rules
+	// (direct/tunnel by domain suffix and CIDR) ahead of the built-in
+	// geo-split rules and after the control-proxy, sniff, DNS-hijack, and
+	// port-853 rules. Under TUN mode, any direct rule requires GeoSplit
+	// (so direct sockets carry DirectMark and pass the kill switch) and
+	// rejects IPv6 CIDRs when IPv4Only is set.
+	Rules *rules.RuleSet
 
 	// defaultInterface is test-only (see export_test.go); production leaves
 	// it empty so sing-box tracks the host's default interface normally.

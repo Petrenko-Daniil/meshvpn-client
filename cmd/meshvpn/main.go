@@ -3,12 +3,12 @@
 //	meshvpn keygen [--state-dir DIR] [--force] [--json]
 //	meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
 //	meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
-//	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
+//	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--rules FILE] [--explain-log FILE]
 //	meshvpn down
 //	meshvpn status [--state-dir DIR] [--json]
 //	meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
 //	meshvpn service install|uninstall|start|stop   (Windows)
-//	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--explain-log FILE]
+//	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--rules FILE] [--explain-log FILE]
 //	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
 //	meshvpn timeline [--since 1h] [--session ID] [--json]
 //	meshvpn fixture-config <client.json> [--sni NAME]... [--server ADDR]... [--transports LIST] > paths.json
@@ -62,12 +62,12 @@ usage:
   meshvpn keygen [--state-dir DIR] [--force] [--json]
   meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
   meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
-  meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
+  meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--rules FILE] [--explain-log FILE]
   meshvpn down
   meshvpn status [--state-dir DIR] [--json]
   meshvpn doctor [--state-dir DIR] [--timeout 5s] [--json]
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
-  meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
+  meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--rules FILE] [--explain-log FILE] [--log-level LEVEL]
   meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
   meshvpn timeline [--since 1h] [--session ID] [--json] [--dir DIR]
   meshvpn fixture-config CLIENT_JSON [--sni NAME]... [--server ADDR]... [--transports LIST]
@@ -262,12 +262,17 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 	fs.SetOutput(stderr)
 	cf := addConfigFlags(fs)
 	listen := fs.String("listen", "127.0.0.1:1080", "local mixed SOCKS5/HTTP inbound")
+	rulesFile := addRulesFlag(fs)
 	kf := addKernelFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return errors.New("no positional arguments")
+	}
+	overrideRules, err := loadRulesFile(*rulesFile)
+	if err != nil {
+		return err
 	}
 	log := newLogger(stderr, *kf.logLevel)
 	stateDir := resolveStateDir(*cf.stateDir)
@@ -307,9 +312,13 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 		DialTimeout:    kf.config().DialTimeout,
 		SampleInterval: kf.config().SampleInterval,
 		LogLevel:       *kf.logLevel,
+		Rules:          overrideRules,
 	})
 	if err != nil {
 		return err
+	}
+	if overrideRules != nil {
+		log.Info("local override rules loaded", "count", overrideRules.Len())
 	}
 	if err := eng.Start(); err != nil {
 		_ = eng.Shutdown()

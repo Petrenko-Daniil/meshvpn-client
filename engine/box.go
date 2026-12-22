@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
 
+	"meshvpn.local/client/rules"
 	"meshvpn.local/engine/meshbox"
 )
 
@@ -96,12 +97,130 @@ func boxConfig(c *Config, listen string) (map[string]any, error) {
 	if t := c.TUN; t != nil {
 		addTUN(cfg, route, t)
 	}
+	if err := addLocalRules(cfg, route, c); err != nil {
+		return nil, err
+	}
 	if ctl := c.Control; ctl != nil {
 		if err := addControl(cfg, route, ctl); err != nil {
 			return nil, err
 		}
 	}
 	return cfg, nil
+}
+
+// ValidateLocalRules verifies that rs can be honoured without weakening the
+// kill switch for the given TUN configuration. A nil or empty rs or a nil tun
+// (proxy mode with no kill switch) is always accepted.
+func ValidateLocalRules(tun *TUNConfig, rs *rules.RuleSet) error {
+	if tun == nil || rs == nil || rs.Len() == 0 {
+		return nil
+	}
+	for _, r := range rs.Rules() {
+		if r.Action != rules.ActionDirect {
+			continue
+		}
+		if tun.GeoSplit == nil || tun.GeoSplit.DirectMark == 0 {
+			return fmt.Errorf("engine: rules: direct rule %s cannot be honoured under the kill switch without geo-split direct mark", ruleLabel(r))
+		}
+		if tun.IPv4Only {
+			for _, p := range r.IPCIDR {
+				if !p.Addr().Is4() {
+					return fmt.Errorf("engine: rules: direct rule %s contains IPv6 CIDR %s, which cannot be honoured while IPv6 is blocked by the kill switch", ruleLabel(r), p)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func ruleLabel(r rules.Rule) string {
+	if r.ID != "" {
+		return fmt.Sprintf("%q", r.ID)
+	}
+	return fmt.Sprintf("index %d", r.Index)
+}
+
+// addLocalRules translates local override rules into sing-box route (and, when
+// TUN geo-split is active, DNS) rules ahead of the built-in geo-split rules.
+// Within each rule, domain_suffix is emitted before ip_cidr to match
+// rules.RuleSet.Match semantics (OR, domain_suffix first, strict order).
+func addLocalRules(cfg, route map[string]any, c *Config) error {
+	if c.Rules == nil || c.Rules.Len() == 0 {
+		return nil
+	}
+	if err := ValidateLocalRules(c.TUN, c.Rules); err != nil {
+		return err
+	}
+	directOut := "direct"
+	hasGeoSplit := c.TUN != nil && c.TUN.GeoSplit != nil
+	if c.TUN != nil {
+		directOut = geoDirectTag
+	}
+
+	var routeOverrides []any
+	var dnsOverrides []any
+	for _, r := range c.Rules.Rules() {
+		outbound := meshTag
+		dnsServer := "tunnel"
+		if r.Action == rules.ActionDirect {
+			outbound = directOut
+			dnsServer = geoResolverTag
+		}
+		if len(r.DomainSuffix) > 0 {
+			routeOverrides = append(routeOverrides, map[string]any{
+				"domain_suffix": r.DomainSuffix,
+				"action":        "route",
+				"outbound":      outbound,
+			})
+			if hasGeoSplit {
+				dnsOverrides = append(dnsOverrides, map[string]any{
+					"domain_suffix": r.DomainSuffix,
+					"action":        "route",
+					"server":        dnsServer,
+				})
+			}
+		}
+		if len(r.IPCIDR) > 0 {
+			cidrs := make([]string, len(r.IPCIDR))
+			for i, p := range r.IPCIDR {
+				cidrs[i] = p.String()
+			}
+			routeOverrides = append(routeOverrides, map[string]any{
+				"ip_cidr":  cidrs,
+				"action":   "route",
+				"outbound": outbound,
+			})
+		}
+	}
+
+	existing, _ := route["rules"].([]any)
+	if hasGeoSplit && len(existing) > 0 {
+		// Insert ahead of the trailing built-in geo-split rule, keeping
+		// sniff, hijack-dns, and port-853 rules first.
+		split := len(existing) - 1
+		merged := make([]any, 0, len(existing)+len(routeOverrides))
+		merged = append(merged, existing[:split]...)
+		merged = append(merged, routeOverrides...)
+		merged = append(merged, existing[split:]...)
+		route["rules"] = merged
+	} else {
+		merged := make([]any, 0, len(existing)+len(routeOverrides))
+		merged = append(merged, existing...)
+		merged = append(merged, routeOverrides...)
+		route["rules"] = merged
+	}
+
+	if hasGeoSplit && len(dnsOverrides) > 0 {
+		dns, _ := cfg["dns"].(map[string]any)
+		if dns != nil {
+			existingDNS, _ := dns["rules"].([]any)
+			mergedDNS := make([]any, 0, len(dnsOverrides)+len(existingDNS))
+			mergedDNS = append(mergedDNS, dnsOverrides...)
+			mergedDNS = append(mergedDNS, existingDNS...)
+			dns["rules"] = mergedDNS
+		}
+	}
+	return nil
 }
 
 // controlTag is the tag of the control proxy inbound.

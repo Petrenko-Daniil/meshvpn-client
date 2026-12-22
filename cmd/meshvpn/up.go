@@ -73,6 +73,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	lan := fs.String("lan", "auto", "LAN reachable outside the tunnel: auto (private subnets of this host's interfaces), off, or a comma list of CIDRs")
 	dnsServer := fs.String("dns", "1.1.1.1", "resolver reached through the tunnel (DNS over TCP), host[:port]")
 	inbound := fs.Bool("inbound-replies", true, "allow replies to connections opened from outside (e.g. SSH from the LAN)")
+	rulesFile := addRulesFlag(fs)
 	sf := addSysFlags(fs) // includes the geo-split flags
 	kf := addKernelFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -88,6 +89,10 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		}
 	})
 	if err := sf.validate(); err != nil {
+		return err
+	}
+	overrideRules, err := loadRulesFile(*rulesFile)
+	if err != nil {
 		return err
 	}
 	log := newLogger(stderr, *kf.logLevel)
@@ -128,6 +133,16 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		return err
 	}
 	geo := s.geo
+	tunCfg := &engine.TUNConfig{
+		Name:      s.tun,
+		Address:   s.tunAddr,
+		DNSServer: *dnsServer,
+		IPv4Only:  s.ipv4Only,
+		GeoSplit:  geo.engine(),
+	}
+	if err := engine.ValidateLocalRules(tunCfg, overrideRules); err != nil {
+		return err
+	}
 	sys := func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), sysTimeout)
 	}
@@ -145,6 +160,9 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		return err
 	}
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
+	if overrideRules != nil {
+		log.Info("local override rules loaded", "count", overrideRules.Len())
+	}
 	failClosed := func(err error) error {
 		return fmt.Errorf("%w (the kill switch stays; `meshvpn down` opens the network)", err)
 	}
@@ -173,13 +191,8 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		DialTimeout:    kf.config().DialTimeout,
 		SampleInterval: kf.config().SampleInterval,
 		LogLevel:       *kf.logLevel,
-		TUN: &engine.TUNConfig{
-			Name:      s.tun,
-			Address:   s.tunAddr,
-			DNSServer: *dnsServer,
-			IPv4Only:  s.ipv4Only,
-			GeoSplit:  geo.engine(),
-		},
+		Rules:          overrideRules,
+		TUN:            tunCfg,
 	})
 	if err != nil {
 		return failClosed(err)
