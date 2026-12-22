@@ -256,13 +256,23 @@ func TestMatchIDNAndNilReceiver(t *testing.T) {
 		t.Fatalf("nil RuleSet matched")
 	}
 
-	rs, err := Parse([]byte(`{"version":1,"rules":[{"domain_suffix":["рф"],"action":"direct"}]}`))
+	rs, err := Parse([]byte(`{"version":1,"rules":[{"domain_suffix":["сайт.рф"],"action":"direct"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, ok := rs.Match(Target{Domain: "сайт.РФ"})
-	if !ok || d.Matched != "xn--p1ai" || d.Action != ActionDirect {
+	d, ok := rs.Match(Target{Domain: "sub.сайт.РФ"})
+	if !ok || d.Matched != "xn--80aswg.xn--p1ai" || d.Action != ActionDirect {
 		t.Fatalf("IDN match failed: ok=%v decision=%+v", ok, d)
+	}
+
+	// Single-label IDN suffix remains allowed on tunnel rules.
+	tunRS, err := Parse([]byte(`{"version":1,"rules":[{"domain_suffix":["рф"],"action":"tunnel"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	td, ok := tunRS.Match(Target{Domain: "сайт.РФ"})
+	if !ok || td.Matched != "xn--p1ai" || td.Action != ActionTunnel {
+		t.Fatalf("tunnel IDN match failed: ok=%v decision=%+v", ok, td)
 	}
 }
 
@@ -343,6 +353,17 @@ func TestParseStrictRejections(t *testing.T) {
 		{"mapped ipv6 cidr", `{"version":1,"rules":[{"ip_cidr":["::ffff:192.0.2.0/120"],"action":"direct"}]}`, "IPv4-mapped"},
 		{"direct /0 v4", `{"version":1,"rules":[{"ip_cidr":["0.0.0.0/0"],"action":"direct"}]}`, "all traffic direct"},
 		{"direct /0 v6", `{"version":1,"rules":[{"ip_cidr":["::/0"],"action":"direct"}]}`, "all traffic direct"},
+		{"direct /1 v4", `{"version":1,"rules":[{"ip_cidr":["0.0.0.0/1"],"action":"direct"}]}`, "/8"},
+		{"direct /7 v4", `{"version":1,"rules":[{"ip_cidr":["128.0.0.0/7"],"action":"direct"}]}`, "/8"},
+		{"direct /1 v6", `{"version":1,"rules":[{"ip_cidr":["8000::/1"],"action":"direct"}]}`, "/16"},
+		{"direct /15 v6", `{"version":1,"rules":[{"ip_cidr":["2000::/15"],"action":"direct"}]}`, "/16"},
+		{"direct split /1 v4", `{"version":1,"rules":[{"ip_cidr":["0.0.0.0/1","128.0.0.0/1"],"action":"direct"}]}`, "/8"},
+		{"direct single-label com", `{"version":1,"rules":[{"domain_suffix":["com"],"action":"direct"}]}`, "single-label"},
+		{"direct single-label trailing dot", `{"version":1,"rules":[{"domain_suffix":["com."],"action":"direct"}]}`, "single-label"},
+		{"direct single-label wildcard", `{"version":1,"rules":[{"domain_suffix":["*.com"],"action":"direct"}]}`, "single-label"},
+		{"direct single-label leading dot", `{"version":1,"rules":[{"domain_suffix":[".net"],"action":"direct"}]}`, "single-label"},
+		{"direct single-label idn", `{"version":1,"rules":[{"domain_suffix":["рф"],"action":"direct"}]}`, "single-label"},
+		{"direct single-label localhost", `{"version":1,"rules":[{"domain_suffix":["localhost"],"action":"direct"}]}`, "single-label"},
 		{"id too long", fmt.Sprintf(`{"version":1,"rules":[{"id":"%s","domain_suffix":["a.example"],"action":"direct"}]}`, strings.Repeat("a", MaxRuleIDBytes+1)), "exceeds limit"},
 	}
 
@@ -356,6 +377,101 @@ func TestParseStrictRejections(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestDirectMinimumPrefixesAndCoverageLimit(t *testing.T) {
+	// Boundary prefixes (/8 for IPv4, /16 for IPv6) are allowed on direct rules,
+	// and broad prefixes / single-label suffixes remain allowed on tunnel rules.
+	okDoc := `{
+		"version": 1,
+		"rules": [
+			{"id": "d", "ip_cidr": ["10.0.0.0/8", "2001:db8::/16"], "action": "direct"},
+			{"id": "t", "domain_suffix": ["com"], "ip_cidr": ["0.0.0.0/1", "::/1"], "action": "tunnel"}
+		]
+	}`
+	if _, err := Parse([]byte(okDoc)); err != nil {
+		t.Fatalf("boundary direct /8 and /16 or tunnel broad rules rejected: %v", err)
+	}
+
+	makeSlash8s := func(start, count int) []string {
+		out := make([]string, count)
+		for i := 0; i < count; i++ {
+			out[i] = fmt.Sprintf("%d.0.0.0/8", start+i)
+		}
+		return out
+	}
+
+	// Exactly half of IPv4 (128 disjoint /8s = 2^31 addresses) is allowed.
+	halfDoc, err := json.Marshal(map[string]any{
+		"version": 1,
+		"rules":   []map[string]any{{"action": "direct", "ip_cidr": makeSlash8s(0, 128)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(halfDoc); err != nil {
+		t.Fatalf("exactly half of IPv4 rejected: %v", err)
+	}
+
+	// Half + 1 address (128 /8s plus 128.0.0.1/32) must be rejected.
+	overOneDoc, err := json.Marshal(map[string]any{
+		"version": 1,
+		"rules": []map[string]any{
+			{"action": "direct", "ip_cidr": append(makeSlash8s(0, 128), "128.0.0.1/32")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(overOneDoc); err == nil || !strings.Contains(err.Error(), "half") {
+		t.Fatalf("expected coverage limit error for half+1, got %v", err)
+	}
+
+	// 129 disjoint /8s split across two direct rules must be rejected.
+	splitDoc, err := json.Marshal(map[string]any{
+		"version": 1,
+		"rules": []map[string]any{
+			{"id": "d1", "action": "direct", "ip_cidr": makeSlash8s(0, 65)},
+			{"id": "d2", "action": "direct", "ip_cidr": makeSlash8s(65, 64)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(splitDoc); err == nil || !strings.Contains(err.Error(), "half") {
+		t.Fatalf("expected coverage limit error across multiple rules, got %v", err)
+	}
+
+	// Overlapping and duplicate prefixes across rules must be deduplicated/merged.
+	overlapDoc, err := json.Marshal(map[string]any{
+		"version": 1,
+		"rules": []map[string]any{
+			{"id": "d1", "action": "direct", "ip_cidr": makeSlash8s(0, 100)},
+			{"id": "d2", "action": "direct", "ip_cidr": makeSlash8s(0, 100)},
+			{"id": "d3", "action": "direct", "ip_cidr": []string{"10.1.0.0/16", "10.2.3.0/24"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(overlapDoc); err != nil {
+		t.Fatalf("overlapping direct prefixes wrongly exceeded coverage limit: %v", err)
+	}
+
+	// Tunnel catch-all does not count toward direct coverage.
+	mixedDoc, err := json.Marshal(map[string]any{
+		"version": 1,
+		"rules": []map[string]any{
+			{"id": "d", "action": "direct", "ip_cidr": []string{"10.0.0.0/8"}},
+			{"id": "t", "action": "tunnel", "ip_cidr": []string{"0.0.0.0/0"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(mixedDoc); err != nil {
+		t.Fatalf("tunnel /0 counted toward direct coverage: %v", err)
 	}
 }
 

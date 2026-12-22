@@ -543,23 +543,53 @@ func TestDoctorLocalRules(t *testing.T) {
 		}
 	}
 
-	// Windows warns on direct rules.
+	// Windows warns on direct rules without leaking rule IDs or CIDRs.
 	winCheck := evaluateLocalRules(validPath, "windows")
 	if winCheck.Status != doctorWarn || winCheck.Hint == "" {
 		t.Fatalf("expected windows warn for direct rule, got %+v", winCheck)
 	}
+	for _, forbidden := range []string{"my-secret-rule", "192.0.2.0/24", validPath} {
+		if strings.Contains(winCheck.Detail, forbidden) {
+			t.Fatalf("windows local_rules leaked %q: %s", forbidden, winCheck.Detail)
+		}
+	}
 
-	// Linux warns on direct IPv6 CIDRs.
+	// Windows accepts tunnel-only rules.
+	tunOnlyPath := filepath.Join(rulesDir, "tunnel-only.json")
+	if err := os.WriteFile(tunOnlyPath, []byte(`{
+		"version": 1,
+		"rules": [{"id": "t1", "ip_cidr": ["0.0.0.0/0"], "action": "tunnel"}]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := evaluateLocalRules(tunOnlyPath, "windows"); got.Status != doctorOK {
+		t.Fatalf("expected windows ok for tunnel-only rule, got %+v", got)
+	}
+
+	// Linux warns on direct IPv6 CIDRs without leaking rule ID or CIDR.
 	v6Path := filepath.Join(rulesDir, "v6.json")
 	if err := os.WriteFile(v6Path, []byte(`{
 		"version": 1,
-		"rules": [{"id": "d6", "ip_cidr": ["2001:db8::/32"], "action": "direct"}]
+		"rules": [{"id": "secret-v6-id", "ip_cidr": ["2001:db8::/32"], "action": "direct"}]
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	linCheck := evaluateLocalRules(v6Path, "linux")
 	if linCheck.Status != doctorWarn || linCheck.Hint == "" || !strings.Contains(linCheck.Detail, "IPv6") {
 		t.Fatalf("expected linux IPv6 warn, got %+v", linCheck)
+	}
+	for _, forbidden := range []string{"secret-v6-id", "2001:db8::/32", v6Path} {
+		if strings.Contains(linCheck.Detail, forbidden) {
+			t.Fatalf("linux IPv6 local_rules leaked %q: %s", forbidden, linCheck.Detail)
+		}
+	}
+
+	// Direct delegation to engine.ValidateLocalRules: a config with zero
+	// DirectMark must warn even when GOOS is not Windows.
+	zeroMarkCfg := defaultUpTUNConfig("linux")
+	zeroMarkCfg.GeoSplit.DirectMark = 0
+	if got := evaluateLocalRulesForTUN(validPath, zeroMarkCfg, "linux"); got.Status != doctorWarn {
+		t.Fatalf("expected warn when DirectMark is 0, got %+v", got)
 	}
 
 	// Invalid file fails with hint and redacted IP.

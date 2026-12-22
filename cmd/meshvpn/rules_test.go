@@ -115,7 +115,7 @@ func TestRulesCheckCLI(t *testing.T) {
 		"version": 1,
 		"rules": [
 			{"id": "api-tunnel", "domain_suffix": ["api.example.com"], "action": "tunnel"},
-			{"id": "work-direct", "domain_suffix": ["example.com", "рф"], "ip_cidr": ["192.0.2.0/24", "2001:db8::/32"], "action": "direct"},
+			{"id": "work-direct", "domain_suffix": ["example.com", "сайт.рф"], "ip_cidr": ["192.0.2.0/24", "2001:db8::/32"], "action": "direct"},
 			{"ip_cidr": ["0.0.0.0/0"], "action": "tunnel"}
 		]
 	}`), 0o600); err != nil {
@@ -169,7 +169,7 @@ func TestRulesCheckCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &idnRep); err != nil {
 		t.Fatalf("idn json: %v", err)
 	}
-	if idnRep.Matched == nil || !*idnRep.Matched || idnRep.Match == nil || idnRep.Match.RuleIndex != 1 || idnRep.Match.RuleID != "work-direct" || idnRep.Match.Action != "direct" || idnRep.Match.Matched != "xn--p1ai" {
+	if idnRep.Matched == nil || !*idnRep.Matched || idnRep.Match == nil || idnRep.Match.RuleIndex != 1 || idnRep.Match.RuleID != "work-direct" || idnRep.Match.Action != "direct" || idnRep.Match.Matched != "xn--80aswg.xn--p1ai" {
 		t.Fatalf("unexpected idn report: %+v", idnRep)
 	}
 

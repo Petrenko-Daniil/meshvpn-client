@@ -306,3 +306,49 @@ func TestLocalRulesAcceptedByMeshbox(t *testing.T) {
 		t.Fatalf("Shutdown: %v", err)
 	}
 }
+
+func TestLocalRulesLocateGeoSplitExplicitly(t *testing.T) {
+	rs := mustParseRules(t, `{
+		"version": 1,
+		"rules": [{"id": "t", "domain_suffix": ["override.example"], "action": "tunnel"}]
+	}`)
+	geoRule := map[string]any{"rule_set": []string{geoIPTag, geoDomainTag}, "action": "route", "outbound": geoDirectTag}
+	trailingRule := map[string]any{"ip_cidr": []string{"192.0.2.0/24"}, "action": "route", "outbound": meshTag}
+	cfg := map[string]any{
+		"dns": map[string]any{"rules": []any{}},
+	}
+	route := map[string]any{
+		"rules": []any{
+			map[string]any{"inbound": []string{tunTag}, "action": "sniff", "sniffer": []string{"tls", "http", "quic"}},
+			map[string]any{"inbound": []string{tunTag}, "port": []int{53}, "action": "hijack-dns"},
+			map[string]any{"port": []int{853}, "action": "route", "outbound": meshTag},
+			geoRule,
+			trailingRule,
+		},
+	}
+	if err := addLocalRules(cfg, route, &Config{TUN: testGeoTUN(true), Rules: rs}); err != nil {
+		t.Fatalf("addLocalRules: %v", err)
+	}
+	got, _ := json.Marshal(route["rules"])
+	want, _ := json.Marshal([]any{
+		map[string]any{"action": "sniff", "inbound": []string{"tun"}, "sniffer": []string{"tls", "http", "quic"}},
+		map[string]any{"action": "hijack-dns", "inbound": []string{"tun"}, "port": []int{53}},
+		map[string]any{"action": "route", "outbound": "mesh", "port": []int{853}},
+		map[string]any{"action": "route", "domain_suffix": []string{"override.example"}, "outbound": "mesh"},
+		geoRule,
+		trailingRule,
+	})
+	if string(got) != string(want) {
+		t.Fatalf("local rule was not inserted immediately before geo-split rule:\ngot:  %s\nwant: %s", got, want)
+	}
+
+	// Missing geo-split rule must return an explicit error instead of guessing len-1.
+	badRoute := map[string]any{
+		"rules": []any{
+			map[string]any{"inbound": []string{tunTag}, "port": []int{53}, "action": "hijack-dns"},
+		},
+	}
+	if err := addLocalRules(map[string]any{}, badRoute, &Config{TUN: testGeoTUN(true), Rules: rs}); err == nil {
+		t.Fatal("expected error when geo-split route rule is missing")
+	}
+}

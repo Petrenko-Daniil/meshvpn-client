@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -194,10 +195,13 @@ func addLocalRules(cfg, route map[string]any, c *Config) error {
 	}
 
 	existing, _ := route["rules"].([]any)
-	if hasGeoSplit && len(existing) > 0 {
-		// Insert ahead of the trailing built-in geo-split rule, keeping
-		// sniff, hijack-dns, and port-853 rules first.
-		split := len(existing) - 1
+	if hasGeoSplit {
+		// Insert ahead of the built-in geo-split rule, keeping sniff,
+		// hijack-dns, and port-853 rules first and any trailing rules after.
+		split := findGeoSplitRule(existing)
+		if split < 0 {
+			return errors.New("engine: geo-split route rule not found")
+		}
 		merged := make([]any, 0, len(existing)+len(routeOverrides))
 		merged = append(merged, existing[:split]...)
 		merged = append(merged, routeOverrides...)
@@ -221,6 +225,25 @@ func addLocalRules(cfg, route map[string]any, c *Config) error {
 		}
 	}
 	return nil
+}
+
+// findGeoSplitRule locates the built-in geo-split route rule emitted by
+// addGeoSplit, returning -1 if absent.
+func findGeoSplitRule(existing []any) int {
+	want := []string{geoIPTag, geoDomainTag}
+	for i, entry := range existing {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["action"] != "route" || m["outbound"] != geoDirectTag {
+			continue
+		}
+		if rs, ok := m["rule_set"].([]string); ok && slices.Equal(rs, want) {
+			return i
+		}
+	}
+	return -1
 }
 
 // controlTag is the tag of the control proxy inbound.

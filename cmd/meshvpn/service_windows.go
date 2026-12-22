@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -96,12 +97,16 @@ func cmdService(args []string, stderr io.Writer) error {
 				return err
 			}
 		}
+		upArgs, err := absRulesArg(args[1:], filepath.Abs)
+		if err != nil {
+			return err
+		}
 		if err := service.Install(service.Config{
 			Name:        service.DefaultName,
 			DisplayName: "MeshVPN client",
 			Description: "MeshVPN system-wide tunnel with kill switch (meshvpn up).",
 			Exe:         exe,
-			Args:        append([]string{"up"}, args[1:]...),
+			Args:        append([]string{"up"}, upArgs...),
 		}); err != nil {
 			return err
 		}
@@ -148,6 +153,41 @@ func stateDirFromArgs(args []string, fallback string) string {
 		}
 	}
 	return val
+}
+
+// absRulesArg returns a copy of args with every non-empty --rules (or -rules)
+// flag value before "--" resolved to an absolute path using abs. Services run
+// with System32 as their working directory, so relative paths would fail at start.
+func absRulesArg(args []string, abs func(string) (string, error)) ([]string, error) {
+	out := slices.Clone(args)
+	for i := 0; i < len(out); i++ {
+		a := out[i]
+		if a == "--" {
+			break
+		}
+		if a == "--rules" || a == "-rules" {
+			if i+1 < len(out) && out[i+1] != "" {
+				p, err := abs(out[i+1])
+				if err != nil {
+					return nil, fmt.Errorf("--rules: %w", err)
+				}
+				out[i+1] = p
+				i++
+			}
+			continue
+		}
+		for _, pfx := range []string{"--rules=", "-rules="} {
+			if v, ok := strings.CutPrefix(a, pfx); ok && v != "" {
+				p, err := abs(v)
+				if err != nil {
+					return nil, fmt.Errorf("--rules: %w", err)
+				}
+				out[i] = pfx + p
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func sameWindowsPath(a, b string) bool {

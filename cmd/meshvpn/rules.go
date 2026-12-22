@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"meshvpn.local/client/engine"
 	"meshvpn.local/client/rules"
 )
 
@@ -43,13 +44,12 @@ func loadRulesFile(path string) (*rules.RuleSet, error) {
 }
 
 type rulesSummary struct {
-	Version    int
-	Rules      int
-	Direct     int
-	Tunnel     int
-	Domains    int
-	CIDRs      int
-	DirectIPv6 int
+	Version int
+	Rules   int
+	Direct  int
+	Tunnel  int
+	Domains int
+	CIDRs   int
 }
 
 func summarizeRules(rs *rules.RuleSet) rulesSummary {
@@ -64,11 +64,6 @@ func summarizeRules(rs *rules.RuleSet) rulesSummary {
 		switch r.Action {
 		case rules.ActionDirect:
 			s.Direct++
-			for _, p := range r.IPCIDR {
-				if !p.Addr().Is4() {
-					s.DirectIPv6++
-				}
-			}
 		case rules.ActionTunnel:
 			s.Tunnel++
 		}
@@ -233,9 +228,38 @@ func formatRulesCheck(w io.Writer, rep rulesCheckReport) {
 		rep.Match.RuleIndex, idPart, rep.Match.Action, rep.Match.MatchKind, rep.Match.Matched, rep.Match.Source)
 }
 
+// defaultUpTUNConfig returns the engine TUNConfig that `meshvpn up` builds
+// with default flags on goos, or nil where `up` is unsupported.
+func defaultUpTUNConfig(goos string) *engine.TUNConfig {
+	switch goos {
+	case "linux":
+		return &engine.TUNConfig{
+			Name:      "mvtun0",
+			Address:   netip.MustParsePrefix("198.18.0.1/29"),
+			DNSServer: "1.1.1.1",
+			IPv4Only:  true,
+			GeoSplit: &engine.GeoSplitConfig{
+				DirectMark:  defaultDirectMark,
+				DomesticDNS: netip.MustParseAddr("77.88.8.8"),
+			},
+		}
+	case "windows":
+		return &engine.TUNConfig{
+			IPv4Only: true,
+		}
+	default:
+		return nil
+	}
+}
+
 // evaluateLocalRules validates a user-supplied rules file for `meshvpn doctor`
-// without printing rule IDs, domains, CIDRs, or file paths.
+// against the default `meshvpn up` TUN config for goos without printing rule
+// IDs, domains, CIDRs, or file paths.
 func evaluateLocalRules(path, goos string) doctorCheck {
+	return evaluateLocalRulesForTUN(path, defaultUpTUNConfig(goos), goos)
+}
+
+func evaluateLocalRulesForTUN(path string, tunCfg *engine.TUNConfig, goos string) doctorCheck {
 	rs, err := readRulesFile(path)
 	if err != nil {
 		msg := err.Error()
@@ -253,20 +277,35 @@ func evaluateLocalRules(path, goos string) doctorCheck {
 	sum := summarizeRules(rs)
 	detail := fmt.Sprintf("valid (version=%d, rules=%d, direct=%d, tunnel=%d, domains=%d, cidrs=%d)",
 		sum.Version, sum.Rules, sum.Direct, sum.Tunnel, sum.Domains, sum.CIDRs)
-	if sum.Direct > 0 && goos == "windows" {
-		return doctorCheck{
-			Name:   "local_rules",
-			Status: doctorWarn,
-			Detail: detail + "; direct rules require geo-split direct marking (not yet supported on Windows 'up')",
-			Hint:   "use 'meshvpn run --rules <file>' for proxy mode, or remove direct rules for 'meshvpn up'",
-		}
-	}
-	if sum.DirectIPv6 > 0 && (goos == "linux" || goos == "windows") {
-		return doctorCheck{
-			Name:   "local_rules",
-			Status: doctorWarn,
-			Detail: fmt.Sprintf("%s; %d direct IPv6 CIDR(s) will be rejected by 'meshvpn up' while IPv6 is blocked", detail, sum.DirectIPv6),
-			Hint:   "remove IPv6 CIDRs from direct rules for 'meshvpn up', or use 'meshvpn run --rules <file>'",
+	if err := engine.ValidateLocalRules(tunCfg, rs); err != nil {
+		// Map engine validation errors without forwarding rule IDs or CIDRs.
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "geo-split direct mark"):
+			reason := "; direct rules require geo-split direct marking (unavailable under 'up')"
+			if goos == "windows" {
+				reason = "; direct rules require geo-split direct marking (not yet supported on Windows 'up')"
+			}
+			return doctorCheck{
+				Name:   "local_rules",
+				Status: doctorWarn,
+				Detail: detail + reason,
+				Hint:   "use 'meshvpn run --rules <file>' for proxy mode, or remove direct rules for 'meshvpn up'",
+			}
+		case strings.Contains(msg, "IPv6"):
+			return doctorCheck{
+				Name:   "local_rules",
+				Status: doctorWarn,
+				Detail: detail + "; direct IPv6 CIDR(s) will be rejected by 'meshvpn up' while IPv6 is blocked",
+				Hint:   "remove IPv6 CIDRs from direct rules for 'meshvpn up', or use 'meshvpn run --rules <file>'",
+			}
+		default:
+			return doctorCheck{
+				Name:   "local_rules",
+				Status: doctorWarn,
+				Detail: detail + "; rejected by engine rule validation for 'meshvpn up'",
+				Hint:   "run 'meshvpn rules check <file>' to inspect and fix the rules file",
+			}
 		}
 	}
 	return doctorCheck{

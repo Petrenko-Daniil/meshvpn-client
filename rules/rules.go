@@ -26,13 +26,17 @@
 //	}
 //
 // Rules are evaluated strictly in document order; the first matching rule
-// wins. Within a rule, domain_suffix is checked before ip_cidr. A /0 prefix
-// is rejected on "direct" rules to avoid accidentally bypassing the tunnel for
-// all traffic, while remaining allowed on "tunnel" rules.
+// wins. Within a rule, domain_suffix is checked before ip_cidr. To prevent a
+// direct rule from accidentally bypassing the tunnel for most or all traffic,
+// "direct" rules reject IPv4 prefixes broader than /8, IPv6 prefixes broader
+// than /16, single-label domain suffixes, and combined direct IPv4 sets that
+// cover more than half of the IPv4 address space; "tunnel" rules allow /0 and
+// single-label suffixes.
 package rules
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +71,12 @@ const (
 	// MaxTotalMatchers bounds total raw domain_suffix and ip_cidr entries
 	// across all rules before deduplication.
 	MaxTotalMatchers = 65536
+	// MinDirectIPv4Bits is the broadest IPv4 prefix length allowed on a direct rule.
+	MinDirectIPv4Bits = 8
+	// MinDirectIPv6Bits is the broadest IPv6 prefix length allowed on a direct rule.
+	MinDirectIPv6Bits = 16
+	// maxDirectIPv4Addrs is half of the IPv4 address space (2^31).
+	maxDirectIPv4Addrs uint64 = 1 << 31
 )
 
 // Action is a local override routing action supported in stage 1 of ADR-0040.
@@ -323,6 +333,9 @@ func decodeRulesArray(dec *json.Decoder) ([]Rule, error) {
 	if err := expectDelim(dec, ']', "rules"); err != nil {
 		return nil, err
 	}
+	if err := validateDirectIPv4Coverage(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -396,7 +409,7 @@ func decodeRule(dec *json.Decoder, idx int, seenIDs map[string]struct{}, totalMa
 		return Rule{}, fmt.Errorf("rules: %s: rule must specify domain_suffix or ip_cidr", ctx)
 	}
 
-	domains, err := normalizeDomains(rawDomains, ctx+".domain_suffix")
+	domains, err := normalizeDomains(rawDomains, action, ctx+".domain_suffix")
 	if err != nil {
 		return Rule{}, err
 	}
@@ -445,14 +458,14 @@ func validateRuleID(id string) error {
 	return nil
 }
 
-func normalizeDomains(raw []string, ctx string) ([]string, error) {
+func normalizeDomains(raw []string, action Action, ctx string) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for i, s := range raw {
-		d, err := normalizeDomainSuffix(s)
+		d, err := normalizeDomainSuffix(s, action)
 		if err != nil {
 			return nil, fmt.Errorf("rules: %s[%d]: %w", ctx, i, err)
 		}
@@ -465,7 +478,7 @@ func normalizeDomains(raw []string, ctx string) ([]string, error) {
 	return out, nil
 }
 
-func normalizeDomainSuffix(s string) (string, error) {
+func normalizeDomainSuffix(s string, action Action) (string, error) {
 	s = strings.TrimSpace(s)
 	switch {
 	case strings.HasPrefix(s, "*."):
@@ -486,6 +499,9 @@ func normalizeDomainSuffix(s string) (string, error) {
 	}
 	if _, err := netip.ParseAddr(a); err == nil {
 		return "", fmt.Errorf("IP literal %q is not a valid domain suffix", s)
+	}
+	if action == ActionDirect && !strings.Contains(a, ".") {
+		return "", fmt.Errorf("single-label domain suffix %q is too broad for a direct rule", a)
 	}
 	return a, nil
 }
@@ -563,10 +579,81 @@ func normalizeCIDR(s string, action Action) (netip.Prefix, error) {
 		}
 		p = parsed.Masked()
 	}
-	if p.Bits() == 0 && action == ActionDirect {
-		return netip.Prefix{}, fmt.Errorf("prefix %s would send all traffic direct", p)
+	if action == ActionDirect {
+		if p.Bits() == 0 {
+			return netip.Prefix{}, fmt.Errorf("prefix %s would send all traffic direct", p)
+		}
+		if p.Addr().Is4() && p.Bits() < MinDirectIPv4Bits {
+			return netip.Prefix{}, fmt.Errorf("prefix %s is broader than minimum /%d for a direct rule", p, MinDirectIPv4Bits)
+		}
+		if p.Addr().Is6() && p.Bits() < MinDirectIPv6Bits {
+			return netip.Prefix{}, fmt.Errorf("prefix %s is broader than minimum /%d for a direct rule", p, MinDirectIPv6Bits)
+		}
 	}
 	return p, nil
+}
+
+type ipv4Range struct {
+	start uint64
+	end   uint64 // exclusive, at most 1<<32
+}
+
+// validateDirectIPv4Coverage rejects documents whose direct IPv4 CIDRs, taken
+// together (after merging overlaps), cover more than half of IPv4 space.
+func validateDirectIPv4Coverage(parsed []Rule) error {
+	var ranges []ipv4Range
+	for _, r := range parsed {
+		if r.Action != ActionDirect {
+			continue
+		}
+		for _, p := range r.IPCIDR {
+			if !p.Addr().Is4() {
+				continue
+			}
+			a := p.Addr().As4()
+			start := uint64(binary.BigEndian.Uint32(a[:]))
+			size := uint64(1) << (32 - p.Bits())
+			ranges = append(ranges, ipv4Range{start: start, end: start + size})
+		}
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	slices.SortFunc(ranges, func(a, b ipv4Range) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	curStart, curEnd := ranges[0].start, ranges[0].end
+	var covered uint64
+	for _, r := range ranges[1:] {
+		if r.start <= curEnd {
+			if r.end > curEnd {
+				curEnd = r.end
+			}
+			continue
+		}
+		covered += curEnd - curStart
+		if covered > maxDirectIPv4Addrs {
+			return fmt.Errorf("rules: direct IPv4 CIDRs cover more than half of IPv4 address space (%d/%d addresses)", covered, uint64(1)<<32)
+		}
+		curStart, curEnd = r.start, r.end
+	}
+	covered += curEnd - curStart
+	if covered > maxDirectIPv4Addrs {
+		return fmt.Errorf("rules: direct IPv4 CIDRs cover more than half of IPv4 address space (%d/%d addresses)", covered, uint64(1)<<32)
+	}
+	return nil
 }
 
 func expectDelim(dec *json.Decoder, want json.Delim, ctx string) error {
