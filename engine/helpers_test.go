@@ -21,6 +21,52 @@ import (
 	"meshvpn.local/core/path"
 )
 
+const (
+	testPortMin = 24000
+	testPortMax = 30000
+)
+
+var (
+	usedTestPortsMu sync.Mutex
+	nextTestTCPPort uint16 = testPortMin
+	usedTestTCP            = map[uint16]bool{}
+)
+
+// freeTCPPort reserves a free loopback TCP port outside the kernel's ephemeral
+// outbound range (32768..60999) so concurrent outbound dials cannot steal it
+// before sing-box or Xray binds it. The reservation is released on test cleanup.
+func freeTCPPort(t *testing.T) uint16 {
+	t.Helper()
+	for range testPortMax - testPortMin {
+		usedTestPortsMu.Lock()
+		p := nextTestTCPPort
+		nextTestTCPPort++
+		if nextTestTCPPort >= testPortMax {
+			nextTestTCPPort = testPortMin
+		}
+		if usedTestTCP[p] {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		_ = ln.Close()
+		usedTestTCP[p] = true
+		usedTestPortsMu.Unlock()
+		t.Cleanup(func() {
+			usedTestPortsMu.Lock()
+			delete(usedTestTCP, p)
+			usedTestPortsMu.Unlock()
+		})
+		return p
+	}
+	t.Fatal("no free TCP test port in reserved range")
+	return 0
+}
+
 // socksHop is a minimal SOCKS5 server (CONNECT, no auth) used as a hop.
 // A blackholed hop accepts TCP and never answers (a censor's freeze).
 type socksHop struct {
@@ -254,6 +300,7 @@ func newBenchWith(t *testing.T, custom map[path.PathID]string, ids ...path.PathI
 	}
 	b.dec.set(path.Decision{Path: ids[0], Reason: path.ReasonPrimary})
 	eng, err := engine.New(engine.Config{
+		Listen:  fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t)),
 		Decider: b.dec,
 		Resolver: func(s path.PathSpec) ([]json.RawMessage, error) {
 			if raw, ok := custom[s.ID]; ok {

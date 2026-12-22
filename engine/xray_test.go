@@ -97,12 +97,7 @@ func tlsTarget(t *testing.T, sni string) string {
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port
+	return int(freeTCPPort(t))
 }
 
 // xrayInbound is one VLESS+Reality inbound of the test server: Vision over
