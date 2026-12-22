@@ -57,7 +57,7 @@ type upSystem struct {
 // A clean stop (SIGINT/SIGTERM) removes everything and opens the network.
 // Any failure after the kill switch is installed leaves it in place
 // (fail-closed) until `meshvpn down`; so does kill -9.
-func cmdUp(args []string, stderr io.Writer) error {
+func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pathsFile := fs.String("paths", defaultPathsFile(), "path config v0 (JSON)")
@@ -123,6 +123,9 @@ func cmdUp(args []string, stderr io.Writer) error {
 		return context.WithTimeout(context.Background(), sysTimeout)
 	}
 
+	sw := newStatusWriter(stateDirPath, "tun", cfg, startSeq, log)
+	defer func() { sw.finish(retErr) }()
+
 	ctx, cancel := sys()
 	err = s.Lock(ctx)
 	cancel()
@@ -143,7 +146,8 @@ func cmdUp(args []string, stderr io.Writer) error {
 			IgnoreIface: s.tun,
 		}
 	}
-	a := kf.agent(log, cfg, telCfg)
+	a := kf.agent(log, cfg, telCfg, sw)
+	sw.setAgent(a)
 	at := newAuthorityTunnel(stateDirPath, log)
 	live := newLiveConfig(cfg)
 	eng, err := engine.New(engine.Config{
@@ -186,8 +190,9 @@ func cmdUp(args []string, stderr io.Writer) error {
 		_ = eng.Shutdown()
 		return failClosed(err)
 	}
+	sw.refresh()
 	at.publish(eng, log)
-	applier := &bundleApplier{live: live, agent: a, log: log}
+	applier := &bundleApplier{live: live, agent: a, status: sw, log: log}
 	if s.allowEndpoints != nil {
 		applier.allow = s.allowEndpoints
 	} else {
@@ -204,12 +209,14 @@ func cmdUp(args []string, stderr io.Writer) error {
 	if geo != nil {
 		reload = func() {
 			if err := geo.reload(log); err != nil {
+				sw.setError("geo-split reload: " + err.Error())
 				log.Warn("geo-split reload failed; the previous lists stay", "err", err.Error())
 			}
 		}
 	}
-	sig := waitForSignal(log, a, *kf.explainLog, reload)
+	sig := waitForSignal(log, a, *kf.explainLog, sw, reload)
 
+	sw.setState(statusStopping)
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
 	stopUpdates()

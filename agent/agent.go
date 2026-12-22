@@ -379,6 +379,18 @@ func (a *Agent) Snapshot() Snapshot {
 	}
 }
 
+// Primary returns the kernel's current primary path for key ("tcp" or "udp"),
+// or empty when none is selected or the kernel does not expose Primary.
+func (a *Agent) Primary(key string) path.PathID {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.k.(interface{ Primary(string) path.PathID })
+	if !ok {
+		return ""
+	}
+	return p.Primary(key)
+}
+
 func (a *Agent) observe(ev path.Event) {
 	now := a.clock.Now()
 	ev.At = time.UnixMilli(now).UTC()

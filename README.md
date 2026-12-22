@@ -16,4 +16,10 @@ defined in the umbrella repository: [AGENTS.md](https://github.com/Petrenko-Dani
 [CONTRIBUTING.md](https://github.com/Petrenko-Daniil/meshvpn/blob/main/CONTRIBUTING.md).
 Issues and decisions are tracked in the umbrella repository.
 
+## Headless Linux service
+
+Install/uninstall instructions for the systemd unit live in
+[packaging/systemd/README.md](packaging/systemd/README.md). Check runtime state without
+secrets via `meshvpn status --json`.
+
 Status: pre-alpha, under active development.

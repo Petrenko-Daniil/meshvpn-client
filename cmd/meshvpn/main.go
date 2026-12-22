@@ -5,6 +5,7 @@
 //	meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
 //	meshvpn down
+//	meshvpn status [--state-dir DIR] [--json]
 //	meshvpn service install|uninstall|start|stop   (Windows)
 //	meshvpn run [--bundle FILE | --paths paths.json] [--state-dir DIR] [--listen 127.0.0.1:1080] [--explain-log FILE]
 //	meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
@@ -62,6 +63,7 @@ usage:
   meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
   meshvpn down
+  meshvpn status [--state-dir DIR] [--json]
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)
   meshvpn run [--bundle FILE | --paths FILE] [--state-dir DIR] [--listen HOST:PORT] [--explain-log FILE] [--log-level LEVEL]
   meshvpn paths dump [--bundle FILE | --paths FILE] [--state-dir DIR] [--transport LIST]
@@ -92,6 +94,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		err = cmdUp(args[1:], stderr)
 	case "down":
 		err = cmdDown(args[1:], stderr)
+	case "status":
+		err = cmdStatus(args[1:], stdout, stderr)
 	case "service":
 		err = cmdService(args[1:], stderr)
 	case "timeline":
@@ -229,11 +233,11 @@ func (k *kernelFlags) config() path.Config {
 	return c
 }
 
-func (k *kernelFlags) agent(log *slog.Logger, cfg *pathconf.File, tel *agent.TelemetryConfig) *agent.Agent {
-	return newAgent(log, cfg, k.config(), tel)
+func (k *kernelFlags) agent(log *slog.Logger, cfg *pathconf.File, tel *agent.TelemetryConfig, sw *statusWriter) *agent.Agent {
+	return newAgent(log, cfg, k.config(), tel, sw)
 }
 
-func cmdRun(args []string, stderr io.Writer) error {
+func cmdRun(args []string, stderr io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cf := addConfigFlags(fs)
@@ -253,12 +257,15 @@ func cmdRun(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	sw := newStatusWriter(stateDir, "proxy", cfg, startSeq, log)
+	defer func() { sw.finish(retErr) }()
 	var telCfg *agent.TelemetryConfig
 	if rec := openTelemetry(log, *kf.telemetryDir); rec != nil {
 		defer func() { _ = rec.Close() }()
 		telCfg = &agent.TelemetryConfig{Recorder: rec, Mode: "proxy"}
 	}
-	a := kf.agent(log, cfg, telCfg)
+	a := kf.agent(log, cfg, telCfg, sw)
+	sw.setAgent(a)
 	at := newAuthorityTunnel(stateDir, log)
 	live := newLiveConfig(cfg)
 	eng, err := engine.New(engine.Config{
@@ -285,13 +292,15 @@ func cmdRun(args []string, stderr io.Writer) error {
 		_ = eng.Shutdown()
 		return err
 	}
+	sw.refresh()
 	at.publish(eng, log)
 	stopUpdates := startBundleUpdater(bundleUpdaterSetup{
 		stateDir: stateDir, enabled: fromBundle, seq: startSeq, tunnel: at,
-		applier: &bundleApplier{live: live, agent: a, log: log}, log: log,
+		applier: &bundleApplier{live: live, agent: a, status: sw, log: log}, log: log,
 	})
 	log.Info("started", "listen", eng.ProxyAddr(), "paths", len(cfg.Paths))
-	sig := waitForSignal(log, a, *kf.explainLog, nil)
+	sig := waitForSignal(log, a, *kf.explainLog, sw, nil)
+	sw.setState(statusStopping)
 	log.Info("stopping", "signal", signalDetail(sig))
 	stopUpdates()
 	at.withdraw(log)
@@ -303,8 +312,8 @@ func cmdRun(args []string, stderr io.Writer) error {
 }
 
 // waitForSignal blocks until SIGINT or SIGTERM, writing the explain log
-// every 5 s, and returns the received signal.
-func waitForSignal(log *slog.Logger, a *agent.Agent, explainLog string, reload func()) os.Signal {
+// and refreshing runtime status every 5 s, and returns the received signal.
+func waitForSignal(log *slog.Logger, a *agent.Agent, explainLog string, sw *statusWriter, reload func()) os.Signal {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -328,6 +337,7 @@ func waitForSignal(log *slog.Logger, a *agent.Agent, explainLog string, reload f
 			}
 		case <-t.C:
 			dumpSnapshot(log, a, explainLog)
+			sw.refresh()
 		}
 	}
 }
@@ -372,13 +382,14 @@ func formatTraceNum(num map[string]float64) string {
 }
 
 // newAgent builds the kernel loop with logging hooks and flight-recorder telemetry.
-func newAgent(log *slog.Logger, cfg *pathconf.File, kcfg path.Config, tel *agent.TelemetryConfig) *agent.Agent {
+func newAgent(log *slog.Logger, cfg *pathconf.File, kcfg path.Config, tel *agent.TelemetryConfig, sw *statusWriter) *agent.Agent {
 	return agent.New(agent.Config{
 		Kernel:       &kcfg,
 		TickInterval: kcfg.TickInterval,
 		Telemetry:    tel,
 		OnSwitch: func(s path.Switch) {
 			log.Info("switch", "at", s.At, "key", s.Key, "from", s.From, "to", s.To, "reason", s.Reason)
+			sw.refresh()
 		},
 		OnAction: func(act path.Action) {
 			switch act.Kind {
@@ -397,6 +408,8 @@ func newAgent(log *slog.Logger, cfg *pathconf.File, kcfg path.Config, tel *agent
 		OnTransition: func(t path.Transition) {
 			log.Info("path", "at", t.At, "path", t.Path, "from", t.From.String(), "to", t.To.String(),
 				"reason", t.Reason, "detail", t.Detail)
+			sw.noteTransition(t)
+			sw.refresh()
 		},
 		OnTrace: func(recs []path.TraceRecord, dropped uint64) {
 			if !log.Enabled(context.Background(), slog.LevelDebug) {

@@ -55,8 +55,9 @@ type bundleApplier struct {
 	// fixed, if set (`up` where the kill switch cannot be changed at run
 	// time: Windows), are the only endpoints paths may use; paths to
 	// other entries wait for a restart.
-	fixed []pathconf.Endpoint
-	log   *slog.Logger
+	fixed  []pathconf.Endpoint
+	status *statusWriter
+	log    *slog.Logger
 	// compile defaults to pathconf.FromBundle (tests replace it).
 	compile func(*enroll.ActiveBundle) (*pathconf.File, error)
 }
@@ -79,11 +80,19 @@ func (b *bundleApplier) apply(ctx context.Context, active *enroll.ActiveBundle) 
 		// the running client closes every path and keeps the kill switch.
 		b.log.Error("bundle grants this device no entry (revoked?): closing every path; the kill switch stays",
 			"seq", active.Verified.Bundle.Seq)
+		b.status.setError(fmt.Sprintf("bundle seq %d grants this device no entry", active.Verified.Bundle.Seq))
 		next = &pathconf.File{Version: pathconf.Version}
 	case err != nil:
-		return fmt.Errorf("compile bundle seq %d: %w", active.Verified.Bundle.Seq, err)
+		err = fmt.Errorf("compile bundle seq %d: %w", active.Verified.Bundle.Seq, err)
+		b.status.setError(err.Error())
+		return err
 	}
-	return b.switchTo(ctx, next)
+	if err := b.switchTo(ctx, next); err != nil {
+		b.status.setError("bundle update: " + err.Error())
+		return err
+	}
+	b.status.setConfig(next, active.Verified.Bundle.Seq)
+	return nil
 }
 
 // switchTo replaces the running configuration with next. Under the kill
