@@ -3,7 +3,17 @@ import 'package:flutter/widgets.dart';
 import 'package:meshvpn_ui/app_settings.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
+import 'package:meshvpn_ui/error_guidance.dart';
 import 'package:meshvpn_ui/ui_theme.dart';
+
+/// Error categories listed in the troubleshooting card, in the order a user is
+/// most likely to hit them.
+const List<ErrorKind> _troubleshootingKinds = <ErrorKind>[
+  ErrorKind.cliMissing,
+  ErrorKind.permissionDenied,
+  ErrorKind.notEnrolled,
+  ErrorKind.staleBundle,
+];
 
 /// In-memory settings screen for binary path, language override, and fake/real
 /// data source selection.
@@ -274,6 +284,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
+            if (trimmedPath.isEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                s.binaryPathEmptyHint,
+                key: const Key('settings_binary_path_empty_hint'),
+                style: const TextStyle(
+                  fontSize: 12,
+                  height: 1.35,
+                  color: UiPalette.red,
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             Row(
               children: [
@@ -382,6 +404,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ],
             ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        UiCard(
+          key: const Key('settings_troubleshooting'),
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text(
+              s.troubleshootingTitle,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: UiPalette.text,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              s.troubleshootingHint,
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: UiPalette.muted,
+              ),
+            ),
+            for (final kind in _troubleshootingKinds) ...[
+              const UiDivider(),
+              Text(
+                s.errorTitle(kind),
+                key: Key('settings_guide_title_${kind.name}'),
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: UiPalette.secondaryText,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                s.errorNextStep(kind),
+                style: const TextStyle(
+                  fontSize: 12,
+                  height: 1.35,
+                  color: UiPalette.muted,
+                ),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 12),

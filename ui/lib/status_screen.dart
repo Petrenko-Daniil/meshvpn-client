@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
+import 'package:meshvpn_ui/error_guidance.dart';
 import 'package:meshvpn_ui/status_glyph.dart';
 import 'package:meshvpn_ui/ui_theme.dart';
 import 'package:meshvpn_ui/vpn_client.dart';
@@ -145,6 +146,10 @@ class _StatusScreenState extends State<StatusScreen> {
             : s.connectAction;
 
     final uptimeSeconds = _status.running ? _status.uptimeSeconds : 0;
+    final guidanceKind = _guidanceKind(visualKind, rawError, _status, now);
+    final guidanceDetail = hasError
+        ? rawError
+        : (_status.warning.isNotEmpty ? _status.warning : null);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -246,6 +251,14 @@ class _StatusScreenState extends State<StatusScreen> {
           message: lastErrorDisplay,
           hasError: hasError,
         ),
+        if (guidanceKind != ErrorKind.none) ...[
+          const SizedBox(height: 10),
+          ErrorGuidanceCard(
+            key: const Key('status_guidance_card'),
+            kind: guidanceKind,
+            detail: guidanceDetail,
+          ),
+        ],
         const SizedBox(height: 12),
         UiActionButton(
           key: const Key('connect_disconnect_button'),
@@ -282,6 +295,31 @@ class _StatusScreenState extends State<StatusScreen> {
         ),
       ],
     );
+  }
+
+  /// Picks the single most useful guidance card: explicit errors first, then
+  /// bundle soft expiry, then stale or missing status reports.
+  static ErrorKind _guidanceKind(
+    VisualStatusKind visualKind,
+    String rawError,
+    VpnStatus status,
+    DateTime now,
+  ) {
+    final fromError = classifyErrorText(rawError);
+    if (fromError != ErrorKind.none) {
+      return fromError;
+    }
+    if (visualKind == VisualStatusKind.error) {
+      return ErrorKind.unknown;
+    }
+    if (status.warning.isNotEmpty || status.isBundleSoftExpiredAt(now: now)) {
+      return ErrorKind.staleBundle;
+    }
+    return switch (visualKind) {
+      VisualStatusKind.stale => ErrorKind.staleStatus,
+      VisualStatusKind.missing => ErrorKind.missingStatus,
+      _ => ErrorKind.none,
+    };
   }
 
   static String? _localizeDisabledReason(AppStrings s, String? reason) {
@@ -859,12 +897,16 @@ class _DetailsToggleHeaderState extends State<_DetailsToggleHeader> {
                       children: [
                         Row(
                           children: [
-                            Text(
-                              widget.title,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: UiPalette.text,
+                            Flexible(
+                              child: Text(
+                                widget.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: UiPalette.text,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
