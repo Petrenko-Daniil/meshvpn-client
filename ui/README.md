@@ -25,16 +25,15 @@ dependencies.
 
 ## Development
 
-Using the workspace-local Flutter SDK at `/nvme/projects/MeshVpn/.tools/flutter`:
+With Flutter on your `PATH` (or using the workspace-local SDK at `.tools/flutter`):
 
 ```sh
-FLUTTER=/nvme/projects/MeshVpn/.tools/flutter/bin/flutter
 cd client/ui
 
-"$FLUTTER" pub get
-"$FLUTTER" analyze
-"$FLUTTER" test
-"$FLUTTER" build linux
+flutter pub get
+flutter analyze
+flutter test
+flutter build linux
 ```
 
 On Windows, build with `flutter build windows`.
