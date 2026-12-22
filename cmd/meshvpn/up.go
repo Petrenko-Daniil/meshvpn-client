@@ -98,6 +98,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		DeviceID:      *deviceID,
 	}, log)
 	if err != nil {
+		newStatusWriter(stateDirPath, "tun", nil, startSeq, log).finish(err)
 		return err
 	}
 	if !systemSupported() {
@@ -321,6 +322,11 @@ func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error
 					"seq", active.Verified.Bundle.Seq)
 			}
 			return pathconf.FromBundle(active.Verified.View, active.Verified.Creds, active.NowHLC)
+		}
+		if st.HasState() {
+			if _, err := st.LoadState(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return pathconf.Load(opts.PathsFile)

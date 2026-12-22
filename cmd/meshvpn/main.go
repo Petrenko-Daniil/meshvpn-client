@@ -255,6 +255,7 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 	startSeq := activeSeq(stateDir)
 	cfg, err := cf.load(log)
 	if err != nil {
+		newStatusWriter(stateDir, "proxy", nil, startSeq, log).finish(err)
 		return err
 	}
 	sw := newStatusWriter(stateDir, "proxy", cfg, startSeq, log)

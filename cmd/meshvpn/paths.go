@@ -38,7 +38,13 @@ func addConfigFlags(fs *flag.FlagSet) *configFlags {
 // load resolves the configuration after fs.Parse.
 func (c *configFlags) load(log *slog.Logger) (*pathconf.File, error) {
 	stateDir := resolveStateDir(*c.stateDir)
-	if *c.paths == "" && *c.bundle == "" && !enroll.NewStore(stateDir).HasActiveBundle() {
+	st := enroll.NewStore(stateDir)
+	if *c.paths == "" && *c.bundle == "" && !st.HasActiveBundle() {
+		if st.HasState() {
+			if _, err := st.LoadState(); err != nil {
+				return nil, err
+			}
+		}
 		return nil, fmt.Errorf("need --paths FILE or --bundle FILE (no enrolled bundle in %s)", stateDir)
 	}
 	return loadUpConfig(upConfigOptions{
