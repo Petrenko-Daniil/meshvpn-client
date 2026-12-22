@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"meshvpn.local/client/platform/linux/sysexec"
 )
@@ -234,5 +235,114 @@ func TestRemoveToleratesAbsentAndSurfacesErrors(t *testing.T) {
 	f = &sysexec.Fake{Respond: func(sysexec.Call) (string, error) { return "", emptyErr }}
 	if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); !errors.Is(err, emptyErr) {
 		t.Fatalf("empty-stderr error swallowed: %v", err)
+	}
+}
+
+type ctxFakeRunner struct {
+	calls   []sysexec.Call
+	respond func(ctx context.Context, c sysexec.Call) (string, error)
+}
+
+func (r *ctxFakeRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	c := sysexec.Call{Name: name, Args: append([]string(nil), args...), Stdin: stdin}
+	r.calls = append(r.calls, c)
+	if r.respond != nil {
+		return r.respond(ctx, c)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+func (r *ctxFakeRunner) lines() []string {
+	out := make([]string, len(r.calls))
+	for i, c := range r.calls {
+		out[i] = c.String()
+	}
+	return out
+}
+
+func TestApplyRollbackSurvivesCancel(t *testing.T) {
+	type ctxKey struct{}
+	cases := []struct {
+		name      string
+		failCmd   string
+		ipv6      bool
+		wantLines []string
+		wantRB    int
+	}{
+		{
+			name:    "ipv4",
+			failCmd: "ip -4 -batch -",
+			ipv6:    false,
+			wantLines: []string{
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+				"ip -4 -batch -",
+				"ip -4 -force -batch -",
+			},
+			wantRB: 1,
+		},
+		{
+			name:    "ipv6",
+			failCmd: "ip -6 -batch -",
+			ipv6:    true,
+			wantLines: []string{
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+				"ip -4 -batch -",
+				"ip -6 -batch -",
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+			},
+			wantRB: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep"))
+			defer cancel()
+
+			rbChecked := 0
+			failed := false
+			f := &ctxFakeRunner{}
+			f.respond = func(callCtx context.Context, c sysexec.Call) (string, error) {
+				if c.String() == tc.failCmd {
+					failed = true
+					cancel()
+					return "", callCtx.Err()
+				}
+				if failed && strings.Contains(c.String(), "-force -batch -") {
+					if callCtx.Err() != nil {
+						return "", callCtx.Err()
+					}
+					d, ok := callCtx.Deadline()
+					if !ok || time.Until(d) <= 0 || time.Until(d) > rollbackTimeout {
+						t.Errorf("rollback ctx missing bounded deadline: ok=%v", ok)
+					}
+					if callCtx.Value(ctxKey{}) != "keep" {
+						t.Errorf("rollback ctx lost parent value")
+					}
+					rbChecked++
+				}
+				if err := callCtx.Err(); err != nil {
+					return "", err
+				}
+				return "", nil
+			}
+
+			err := (Routes{Runner: f}).Apply(ctx, Config{TUN: "mvtun0", Mark: 7, IPv6: tc.ipv6})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want context.Canceled, got %v", err)
+			}
+			if rbChecked != tc.wantRB {
+				t.Fatalf("rollback ran %d times with live ctx, want %d", rbChecked, tc.wantRB)
+			}
+			if got := strings.Join(f.lines(), "\n"); got != strings.Join(tc.wantLines, "\n") {
+				t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(tc.wantLines, "\n"))
+			}
+		})
 	}
 }

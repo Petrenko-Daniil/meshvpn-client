@@ -14,9 +14,13 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"time"
 
 	"meshvpn.local/client/platform/linux/sysexec"
 )
+
+// rollbackTimeout bounds the revert after a partial Configure failure.
+const rollbackTimeout = 5 * time.Second
 
 // Mode says how DNS is kept inside the tunnel.
 type Mode int
@@ -100,7 +104,10 @@ func (r Resolved) Configure(ctx context.Context, link string, servers []netip.Ad
 		if _, err := r.Runner.Run(ctx, "", "resolvectl", c...); err != nil {
 			cfgErr := fmt.Errorf("dns: resolvectl %v: %w", c, err)
 			if i > 0 {
-				if revErr := r.Revert(ctx, link); revErr != nil {
+				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+				revErr := r.Revert(rbCtx, link)
+				cancel()
+				if revErr != nil {
 					return errors.Join(cfgErr, revErr)
 				}
 			}

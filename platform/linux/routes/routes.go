@@ -32,9 +32,13 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"meshvpn.local/client/platform/linux/sysexec"
 )
+
+// rollbackTimeout bounds route cleanup after a partial Apply failure.
+const rollbackTimeout = 5 * time.Second
 
 // Defaults: "MV" in ASCII.
 const (
@@ -147,7 +151,10 @@ func (r Routes) Apply(ctx context.Context, cfg Config) error {
 	}
 	if _, err := r.Runner.Run(ctx, v4, "ip", "-4", "-batch", "-"); err != nil {
 		applyErr := fmt.Errorf("routes: apply ipv4: %w", err)
-		if rbErr := r.removeFamily(ctx, c, "-4"); rbErr != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		rbErr := r.removeFamily(rbCtx, c, "-4")
+		cancel()
+		if rbErr != nil {
 			return errors.Join(applyErr, fmt.Errorf("routes: rollback: %w", rbErr))
 		}
 		return applyErr
@@ -155,7 +162,10 @@ func (r Routes) Apply(ctx context.Context, cfg Config) error {
 	if v6 != "" {
 		if _, err := r.Runner.Run(ctx, v6, "ip", "-6", "-batch", "-"); err != nil {
 			applyErr := fmt.Errorf("routes: apply ipv6: %w", err)
-			if rbErr := r.remove(ctx, c); rbErr != nil {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+			rbErr := r.remove(rbCtx, c)
+			cancel()
+			if rbErr != nil {
 				return errors.Join(applyErr, fmt.Errorf("routes: rollback: %w", rbErr))
 			}
 			return applyErr

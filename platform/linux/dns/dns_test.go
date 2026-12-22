@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"meshvpn.local/client/platform/linux/sysexec"
 )
@@ -130,5 +131,71 @@ func TestSetupInvalidInputDoesNotProbe(t *testing.T) {
 	}
 	if len(f.Calls) != 0 {
 		t.Fatalf("probed resolved on invalid input: %v", f.Lines())
+	}
+}
+
+type ctxFakeRunner struct {
+	calls   []sysexec.Call
+	respond func(ctx context.Context, c sysexec.Call) (string, error)
+}
+
+func (r *ctxFakeRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	c := sysexec.Call{Name: name, Args: append([]string(nil), args...), Stdin: stdin}
+	r.calls = append(r.calls, c)
+	if r.respond != nil {
+		return r.respond(ctx, c)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+func (r *ctxFakeRunner) lines() []string {
+	out := make([]string, len(r.calls))
+	for i, c := range r.calls {
+		out[i] = c.String()
+	}
+	return out
+}
+
+func TestConfigureRevertSurvivesCancel(t *testing.T) {
+	type ctxKey struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep"))
+	defer cancel()
+
+	var revertSawLiveCtx, revertSawDeadline, revertSawVal bool
+	f := &ctxFakeRunner{}
+	f.respond = func(callCtx context.Context, c sysexec.Call) (string, error) {
+		if len(c.Args) > 0 && c.Args[0] == "domain" {
+			cancel()
+			return "", callCtx.Err()
+		}
+		if len(c.Args) > 0 && c.Args[0] == "revert" {
+			revertSawLiveCtx = callCtx.Err() == nil
+			d, ok := callCtx.Deadline()
+			revertSawDeadline = ok && time.Until(d) > 0 && time.Until(d) <= rollbackTimeout
+			revertSawVal = callCtx.Value(ctxKey{}) == "keep"
+		}
+		if err := callCtx.Err(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+
+	err := (Resolved{Runner: f}).Configure(ctx, "mvtun0", servers)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if !revertSawLiveCtx || !revertSawDeadline || !revertSawVal {
+		t.Fatalf("revert ctx live=%v deadline=%v val=%v", revertSawLiveCtx, revertSawDeadline, revertSawVal)
+	}
+	want := []string{
+		"resolvectl dns mvtun0 198.51.100.53 2001:db8::53",
+		"resolvectl domain mvtun0 ~.",
+		"resolvectl revert mvtun0",
+	}
+	if got := strings.Join(f.lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
 	}
 }

@@ -20,12 +20,16 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"meshvpn.local/client/platform/linux/dns"
 	"meshvpn.local/client/platform/linux/killswitch"
 	"meshvpn.local/client/platform/linux/routes"
 	"meshvpn.local/client/platform/linux/sysexec"
 )
+
+// rollbackTimeout bounds route cleanup after Attach fails DNS setup.
+const rollbackTimeout = 5 * time.Second
 
 // Defaults of `meshvpn up`.
 const (
@@ -148,7 +152,10 @@ func (s *Session) Attach(ctx context.Context) error {
 	mode, err := dns.Setup(ctx, s.Runner, s.Config.TUN, []netip.Addr{s.Config.DNSAddr})
 	s.DNSMode = mode
 	if err != nil {
-		if rmErr := (routes.Routes{Runner: s.Runner}).Remove(ctx, s.Config.Routes()); rmErr != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		rmErr := (routes.Routes{Runner: s.Runner}).Remove(rbCtx, s.Config.Routes())
+		cancel()
+		if rmErr != nil {
 			return errors.Join(err, rmErr)
 		}
 		return err

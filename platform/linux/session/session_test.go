@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"meshvpn.local/client/platform/linux/dns"
 	"meshvpn.local/client/platform/linux/killswitch"
@@ -314,6 +315,118 @@ func TestDownSurfacesErrorsAndContinues(t *testing.T) {
 			}}
 			if err := Down(ctx, f, Config{}); err != nil {
 				t.Fatalf("disappeared link treated as error: %v", err)
+			}
+		})
+	}
+}
+
+type ctxFakeRunner struct {
+	calls   []sysexec.Call
+	respond func(ctx context.Context, c sysexec.Call) (string, error)
+}
+
+func (r *ctxFakeRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	c := sysexec.Call{Name: name, Args: append([]string(nil), args...), Stdin: stdin}
+	r.calls = append(r.calls, c)
+	if r.respond != nil {
+		return r.respond(ctx, c)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+func (r *ctxFakeRunner) lines() []string {
+	out := make([]string, len(r.calls))
+	for i, c := range r.calls {
+		out[i] = c.String()
+	}
+	return out
+}
+
+func TestAttachRollbackSurvivesCancel(t *testing.T) {
+	type ctxKey struct{}
+	cases := []struct {
+		name      string
+		cancelCmd string
+		wantLines []string
+	}{
+		{
+			name:      "during_dns_probe",
+			cancelCmd: "resolvectl --no-pager status",
+			wantLines: []string{
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+				"ip -4 -batch -",
+				"resolvectl --no-pager status",
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+			},
+		},
+		{
+			name:      "during_dns_configure",
+			cancelCmd: "resolvectl domain mvtun0 ~.",
+			wantLines: []string{
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+				"ip -4 -batch -",
+				"resolvectl --no-pager status",
+				"resolvectl dns mvtun0 198.18.0.3",
+				"resolvectl domain mvtun0 ~.",
+				"resolvectl revert mvtun0",
+				"ip -4 -force -batch -",
+				"ip -6 -force -batch -",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep"))
+			defer cancel()
+
+			canceled := false
+			rmCalls := 0
+			f := &ctxFakeRunner{}
+			f.respond = func(callCtx context.Context, c sysexec.Call) (string, error) {
+				if c.String() == tc.cancelCmd {
+					canceled = true
+					cancel()
+					return "", callCtx.Err()
+				}
+				if canceled {
+					if callCtx.Err() != nil {
+						return "", callCtx.Err()
+					}
+					d, ok := callCtx.Deadline()
+					if !ok || time.Until(d) <= 0 || time.Until(d) > rollbackTimeout {
+						t.Errorf("rollback %q ctx missing bounded deadline: ok=%v", c.String(), ok)
+					}
+					if callCtx.Value(ctxKey{}) != "keep" {
+						t.Errorf("rollback %q ctx lost parent value", c.String())
+					}
+					if strings.Contains(c.String(), "-force -batch -") {
+						rmCalls++
+					}
+					return "", nil
+				}
+				if err := callCtx.Err(); err != nil {
+					return "", err
+				}
+				return "", nil
+			}
+
+			s := &Session{Runner: f, Config: testConfig()}
+			err := s.Attach(ctx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want context.Canceled, got %v", err)
+			}
+			if rmCalls != 2 {
+				t.Fatalf("expected 2 live-ctx route rollback calls, got %d", rmCalls)
+			}
+			if got := strings.Join(f.lines(), "\n"); got != strings.Join(tc.wantLines, "\n") {
+				t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(tc.wantLines, "\n"))
 			}
 		})
 	}
