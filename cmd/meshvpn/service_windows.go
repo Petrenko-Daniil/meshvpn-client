@@ -85,6 +85,11 @@ func runAsService(args []string) (bool, int) {
 			}
 		}()
 		if code = dispatch(args, logw, logw); code != 0 {
+			// The WFP filters are persistent and there is no console: the
+			// log is where the operator finds the way back online.
+			exe, _ := os.Executable()
+			_, _ = fmt.Fprintf(logw, "meshvpn service: up failed; the kill switch may still block the network. "+
+				"To open it run from an elevated PowerShell: & '%s' down\n", exe)
 			return fmt.Errorf("exit code %d", code)
 		}
 		return nil

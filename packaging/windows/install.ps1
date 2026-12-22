@@ -602,6 +602,70 @@ if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
     Ensure-PrivateStateDir -Path $StateDir
 }
 
+# A meshvpn.exe built before --keep-kill-switch ignores the argument: its stop
+# removes the kill switch and its uninstall also runs `down`. The binary is
+# only read, never run; an unreadable one counts as old.
+function Test-SupportsKeepKillSwitch {
+    param([string]$Exe)
+    if ([string]::IsNullOrWhiteSpace($Exe) -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+        return $false
+    }
+    $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Exe))
+    return $text.Contains('keep-kill-switch')
+}
+
+# The executable the service is registered with (it may differ from InstallDir).
+function Get-ServiceExe {
+    param([string]$Name)
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    if ($null -eq $svc -or $svc.PathName -notmatch '^\s*(?:"([^"]+)"|(\S+))') {
+        return ''
+    }
+    if ($Matches.ContainsKey(1)) { return $Matches[1] }
+    return $Matches[2]
+}
+
+# Removes an old service without letting its own code open the network: kill
+# the process (the persistent WFP filters stay) and delete the registration.
+# Disabled first, so the recovery actions cannot restart it.
+function Stop-LegacyService {
+    param([string]$Name)
+    Set-Service -Name $Name -StartupType Disabled
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'"
+    if ($svc.ProcessId -gt 0) {
+        Stop-Process -Id $svc.ProcessId -Force
+    }
+    Wait-ServiceStopped -Name $Name -TimeoutSeconds 60
+    & sc.exe delete $Name | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "sc.exe delete $Name failed (exit code $LASTEXITCODE)."
+    }
+}
+
+# The service reports Running before `up` has done anything, so ask `up`
+# itself: true once this service process stays connected.
+function Wait-VpnUp {
+    param([string]$Name, [string]$Exe, [string]$StateDir, [int]$TimeoutSeconds)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $good = 0
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 3
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'"
+        if ($null -eq $svc -or $svc.ProcessId -eq 0) {
+            return $false
+        }
+        $json = & $Exe status --state-dir $StateDir --json
+        if ($LASTEXITCODE -ne 0) { continue }
+        $st = ($json -join "`n") | ConvertFrom-Json
+        # A status left by an earlier run has another pid.
+        if ($null -eq $st.PSObject.Properties['pid'] -or $st.pid -ne $svc.ProcessId) { continue }
+        if ($st.state -eq 'error') { return $false }
+        if ($st.state -eq 'connected' -or $st.state -eq 'degraded') { $good++ } else { $good = 0 }
+        if ($good -ge 2) { return $true }
+    }
+    return $false
+}
+
 # Stop and remove any existing service registration so reinstall/upgrade is idempotent.
 # The replacement keeps the kill switch armed (--keep-kill-switch): a plain
 # stop or uninstall would remove it and open the network until the new service
@@ -617,23 +681,32 @@ trap {
 }
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
-    $helperExe = if (Test-Path -LiteralPath $installedExe -PathType Leaf) { $installedExe } else { $sourceExe }
+    $oldExe = Get-ServiceExe -Name $ServiceName
     Write-Host "Existing service '$ServiceName' found (status: $($existing.Status)); replacing registration (kill switch stays armed)..."
-    if ($existing.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-        & $helperExe service stop --keep-kill-switch
-        if ($LASTEXITCODE -ne 0) {
-            # Nothing changed yet: the old service keeps running.
-            throw "Failed to stop existing service '$ServiceName' (exit code $LASTEXITCODE); it was left running and nothing was replaced."
+    Write-Host "If this installation is interrupted and the machine stays offline, run: & '$sourceExe' down" -ForegroundColor Yellow
+    if (-not (Test-SupportsKeepKillSwitch -Exe $oldExe)) {
+        Write-Warning "The installed service is an older build that cannot hand the kill switch over; stopping its process instead."
+        $script:keptKillSwitch = $true
+        Stop-LegacyService -Name $ServiceName
+        Wait-ServiceAbsent -Name $ServiceName -TimeoutSeconds 30
+    } else {
+        $helperExe = $oldExe
+        if ($existing.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            & $helperExe service stop --keep-kill-switch
+            if ($LASTEXITCODE -ne 0) {
+                # Nothing changed yet: the old service keeps running.
+                throw "Failed to stop existing service '$ServiceName' (exit code $LASTEXITCODE); it was left running and nothing was replaced."
+            }
+            $script:keptKillSwitch = $true
+            Wait-ServiceStopped -Name $ServiceName -TimeoutSeconds 60
         }
         $script:keptKillSwitch = $true
-        Wait-ServiceStopped -Name $ServiceName -TimeoutSeconds 60
+        & $helperExe service uninstall --keep-kill-switch
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to uninstall existing service '$ServiceName' (exit code $LASTEXITCODE)."
+        }
+        Wait-ServiceAbsent -Name $ServiceName -TimeoutSeconds 30
     }
-    $script:keptKillSwitch = $true
-    & $helperExe service uninstall --keep-kill-switch
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to uninstall existing service '$ServiceName' (exit code $LASTEXITCODE)."
-    }
-    Wait-ServiceAbsent -Name $ServiceName -TimeoutSeconds 30
 }
 
 # Copy binaries and package scripts into InstallDir.
@@ -746,6 +819,12 @@ if ($NoStart) {
     }
     # The new service took the kill switch over when it locked the network.
     $script:keptKillSwitch = $false
+    Write-Host "To open the network if the VPN does not work: & '$installedExe' service stop; & '$installedExe' down"
+    if (-not (Wait-VpnUp -Name $ServiceName -Exe $installedExe -StateDir $StateDir -TimeoutSeconds 90)) {
+        Write-Warning "Installed, but the VPN did not come up. The kill switch may be blocking the network. Log: $DefaultDataDir\meshvpn.log"
+        Write-Warning "To restore network access run: & '$installedExe' service stop; & '$installedExe' down"
+        exit 1
+    }
     Write-Host "Installed and started '$ServiceName'."
 } else {
     Write-Host "Installed to '$InstallDir' (state dir: '$StateDir')."
@@ -761,7 +840,11 @@ if ($NoStart) {
 # now, as the user asked for no VPN, instead of leaving the host offline.
 if ($script:keptKillSwitch) {
     Write-Host "No VPN service is running; restoring network access (meshvpn down)..."
-    & $installedExe down
+    $downArgs = @('down')
+    if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
+        $downArgs += @('--state', (Join-Path $StateDir 'routes.json'))
+    }
+    & $installedExe @downArgs
     if ($LASTEXITCODE -ne 0) {
         throw "meshvpn.exe down failed (exit code $LASTEXITCODE). The kill switch may still be armed; run it again."
     }

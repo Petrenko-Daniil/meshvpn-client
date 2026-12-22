@@ -35,6 +35,14 @@
    If the upgrade stops midway, or no service is started afterwards, the
    installer prints the recovery step; it is always `meshvpn.exe down`.
 
+   A service installed by an older build ignores `--keep-kill-switch`. The
+   installer detects it, disables the service, kills its process (the
+   persistent WFP filters stay) and deletes the registration instead.
+
+   After starting the service the installer waits up to 90 s for `status` to
+   report a connected tunnel. Otherwise it prints the recovery commands and
+   exits with code 1; the service stays installed and running.
+
 4. Generate a device key and enroll with the invite sent by the operator:
 
    ```powershell
@@ -69,7 +77,8 @@
 - `-InstallDir` (default: `%ProgramFiles%\MeshVPN`)
 - `-StateDir` (default: `%ProgramData%\MeshVPN`; passes `--state-dir` and `--state <StateDir>\routes.json` when customized)
 - `-Tun` (default: `mvtun0`; passes `--tun`)
-- `-Lan` (default: `auto`; passes `--lan auto|off|CIDR,...`)
+- `-Lan` (default: `auto`; passes `--lan auto|off|CIDR,...`; `auto` may be part
+  of the list, e.g. `auto,10.20.0.0/16`)
 - `-Dns` (default: `1.1.1.1`; passes `--dns HOST[:PORT]`)
 - `-Paths` (optional legacy config; passes `--paths`)
 - `-Bundle` (optional signed bundle file; passes `--bundle`)
