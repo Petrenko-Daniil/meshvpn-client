@@ -109,37 +109,76 @@ func TestSystemdInstallDryRun(t *testing.T) {
 	}
 	assertDirEmpty(t, destdir)
 
-	// Verify unit files have early boot protection and shutdown-safe ExecStopPost.
+	// Verify unit files have firewall ordering (H1), fail-safe boot guards (H2),
+	// and shutdown-safe ExecStopPost.
 	bootUnit, err := os.ReadFile(filepath.Join("systemd", "meshvpn-boot.service"))
 	if err != nil {
 		t.Fatalf("read meshvpn-boot.service: %v", err)
 	}
 	bootText := string(bootUnit)
+	afterLine := findUnitDirective(bootText, "After")
+	for _, want := range []string{
+		"local-fs.target",
+		"nftables.service",
+		"firewalld.service",
+		"iptables.service",
+		"ip6tables.service",
+	} {
+		if !containsWord(afterLine, want) {
+			t.Fatalf("meshvpn-boot.service After=%q missing %q", afterLine, want)
+		}
+	}
+	beforeLine := findUnitDirective(bootText, "Before")
+	if !containsWord(beforeLine, "network-pre.target") {
+		t.Fatalf("meshvpn-boot.service Before=%q missing network-pre.target", beforeLine)
+	}
 	for _, want := range []string{
 		"DefaultDependencies=no",
-		"Before=network-pre.target",
+		"Before=network-pre.target shutdown.target",
 		"ConditionPathExists=/var/lib/meshvpn/killswitch.nft",
+		"ConditionPathExists=/usr/bin/meshvpn",
+		"ConditionFileIsExecutable=/usr/bin/meshvpn",
+		"ConditionPathExists=!/etc/meshvpn/no-boot-lock",
+		"ConditionPathExists=|/etc/systemd/system/multi-user.target.wants/meshvpn.service",
+		"ConditionPathExists=|/run/systemd/system/multi-user.target.wants/meshvpn.service",
+		"ConditionPathExists=|/usr/lib/systemd/system/multi-user.target.wants/meshvpn.service",
 		"WantedBy=sysinit.target",
 	} {
 		if !strings.Contains(bootText, want) {
 			t.Fatalf("meshvpn-boot.service missing %q:\n%s", want, bootText)
 		}
 	}
-	if strings.Contains(bootText, "ExecStop=") {
-		t.Fatalf("meshvpn-boot.service must not have ExecStop:\n%s", bootText)
+	for _, forbid := range []string{
+		"ExecStop=",
+		"Requisite=meshvpn.service",
+		"PartOf=meshvpn.service",
+	} {
+		if strings.Contains(bootText, forbid) {
+			t.Fatalf("meshvpn-boot.service must not contain %q:\n%s", forbid, bootText)
+		}
 	}
 	mainUnit, err := os.ReadFile(filepath.Join("systemd", "meshvpn.service"))
 	if err != nil {
 		t.Fatalf("read meshvpn.service: %v", err)
 	}
-	if !strings.Contains(string(mainUnit), "is-system-running") || !strings.Contains(string(mainUnit), "stopping") {
-		t.Fatalf("meshvpn.service ExecStopPost must skip down during system shutdown:\n%s", mainUnit)
+	mainText := string(mainUnit)
+	if !strings.Contains(mainText, "is-system-running") || !strings.Contains(mainText, "stopping") {
+		t.Fatalf("meshvpn.service ExecStopPost must skip down during system shutdown:\n%s", mainText)
+	}
+	if !strings.Contains(mainText, "Also=meshvpn-boot.service") {
+		t.Fatalf("meshvpn.service [Install] must declare Also=meshvpn-boot.service:\n%s", mainText)
 	}
 
-	// Stage into a temp DESTDIR (no --dry-run) to verify generated unit contents.
+	// Stage into a temp DESTDIR (no --dry-run) with custom paths and unit name
+	// to verify all generated unit paths and enablement/disablement symlinks.
 	staged := t.TempDir()
 	stdout, stderr, err = runBashScript(t, script, env,
-		"--destdir", staged, "--binary", fakeBin, "--state-dir", "/var/lib/meshvpn-custom")
+		"--destdir", staged,
+		"--binary", fakeBin,
+		"--bin-dest", "/usr/local/bin/meshvpn",
+		"--config-dir", "/etc/meshvpn-custom",
+		"--state-dir", "/var/lib/meshvpn-custom",
+		"--unit-dest", "/etc/systemd/system/meshvpn-custom.service")
 	if err != nil {
 		t.Fatalf("install.sh staged install failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
@@ -147,15 +186,51 @@ func TestSystemdInstallDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read staged meshvpn-boot.service: %v", err)
 	}
-	if !strings.Contains(string(stagedBoot), "/var/lib/meshvpn-custom/killswitch.nft") {
-		t.Fatalf("staged boot unit did not rewrite state-dir:\n%s", stagedBoot)
+	stagedBootText := string(stagedBoot)
+	for _, want := range []string{
+		"ConditionPathExists=/var/lib/meshvpn-custom/killswitch.nft",
+		"ConditionPathExists=/usr/local/bin/meshvpn",
+		"ConditionFileIsExecutable=/usr/local/bin/meshvpn",
+		"ConditionPathExists=!/etc/meshvpn-custom/no-boot-lock",
+		"ConditionPathExists=|/etc/systemd/system/multi-user.target.wants/meshvpn-custom.service",
+		"ConditionPathExists=|/run/systemd/system/multi-user.target.wants/meshvpn-custom.service",
+		"ConditionPathExists=|/usr/lib/systemd/system/multi-user.target.wants/meshvpn-custom.service",
+	} {
+		if !strings.Contains(stagedBootText, want) {
+			t.Fatalf("staged boot unit missing %q:\n%s", want, stagedBootText)
+		}
 	}
-	stagedDropin, err := os.ReadFile(filepath.Join(staged, "etc/systemd/system/meshvpn.service.d/10-meshvpn.conf")) //nolint:gosec // temp test path
+	stagedDropin, err := os.ReadFile(filepath.Join(staged, "etc/systemd/system/meshvpn-custom.service.d/10-meshvpn.conf")) //nolint:gosec // temp test path
 	if err != nil {
 		t.Fatalf("read staged drop-in: %v", err)
 	}
 	if !strings.Contains(string(stagedDropin), "is-system-running") || !strings.Contains(string(stagedDropin), "--state-dir /var/lib/meshvpn-custom") {
 		t.Fatalf("staged drop-in missing shutdown guard or state-dir:\n%s", stagedDropin)
+	}
+	mainWants := filepath.Join(staged, "etc/systemd/system/multi-user.target.wants/meshvpn-custom.service")
+	bootWants := filepath.Join(staged, "etc/systemd/system/sysinit.target.wants/meshvpn-boot.service")
+	for _, link := range []string{mainWants, bootWants} {
+		if _, err := os.Lstat(link); err != nil {
+			t.Fatalf("expected enablement symlink %s: %v", link, err)
+		}
+	}
+
+	// Re-running staged install with --no-enable must remove both enablement symlinks.
+	stdout, stderr, err = runBashScript(t, script, env,
+		"--destdir", staged,
+		"--binary", fakeBin,
+		"--bin-dest", "/usr/local/bin/meshvpn",
+		"--config-dir", "/etc/meshvpn-custom",
+		"--state-dir", "/var/lib/meshvpn-custom",
+		"--unit-dest", "/etc/systemd/system/meshvpn-custom.service",
+		"--no-enable")
+	if err != nil {
+		t.Fatalf("install.sh staged --no-enable failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	for _, link := range []string{mainWants, bootWants} {
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatalf("expected --no-enable to remove %s, err=%v", link, err)
+		}
 	}
 
 	// Custom flags with --paths, --no-enable, --no-start, custom --state-dir and --explain-log.
@@ -342,4 +417,71 @@ func TestSystemdUninstallPurgeGuards(t *testing.T) {
 	if !strings.Contains(stdout, "pass --purge to remove them") {
 		t.Fatalf("missing kept notice:\n%s", stdout)
 	}
+}
+
+func TestSystemdStagedUninstallRemovesBootUnitAndState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd packaging scripts require Unix/bash")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+
+	env := safeScriptEnv(t)
+	installScript := filepath.Join("systemd", "install.sh")
+	uninstallScript := filepath.Join("systemd", "uninstall.sh")
+
+	srcDir := t.TempDir()
+	fakeBin := filepath.Join(srcDir, "meshvpn")
+	if err := os.WriteFile(fakeBin, []byte("stub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	staged := t.TempDir()
+	if out, errOut, err := runBashScript(t, installScript, env,
+		"--destdir", staged, "--binary", fakeBin); err != nil {
+		t.Fatalf("staged install failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	killswitchFile := filepath.Join(staged, "var/lib/meshvpn/killswitch.nft")
+	if err := os.WriteFile(killswitchFile, []byte("table inet meshvpn_client {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if out, errOut, err := runBashScript(t, uninstallScript, env, "--destdir", staged); err != nil {
+		t.Fatalf("staged uninstall failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	for _, rel := range []string{
+		"usr/bin/meshvpn",
+		"etc/systemd/system/meshvpn.service",
+		"etc/systemd/system/meshvpn-boot.service",
+		"etc/systemd/system/meshvpn.service.d/10-meshvpn.conf",
+		"etc/systemd/system/multi-user.target.wants/meshvpn.service",
+		"etc/systemd/system/sysinit.target.wants/meshvpn-boot.service",
+		"var/lib/meshvpn/killswitch.nft",
+	} {
+		p := filepath.Join(staged, rel)
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected uninstall to remove %s, err=%v", p, err)
+		}
+	}
+}
+
+func findUnitDirective(unitText, key string) string {
+	prefix := key + "="
+	for line := range strings.SplitSeq(unitText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(trimmed, prefix); ok {
+			return after
+		}
+	}
+	return ""
+}
+
+func containsWord(line, want string) bool {
+	for w := range strings.FieldsSeq(line) {
+		if w == want {
+			return true
+		}
+	}
+	return false
 }

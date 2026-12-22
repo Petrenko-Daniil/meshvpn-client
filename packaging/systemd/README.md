@@ -11,8 +11,30 @@ This archive contains:
 
 The kill switch (`nftables` table `inet meshvpn_client`) is fail-closed: on a crash,
 `SIGKILL`, or system shutdown/reboot, traffic stays blocked until `systemd` restarts
-`meshvpn` or you run `sudo meshvpn down` (if the binary is gone:
-`sudo nft delete table inet meshvpn_client && sudo rm -f /var/lib/meshvpn/killswitch.nft`).
+`meshvpn` or you run `sudo meshvpn down`. `meshvpn-boot.service` is ordered after
+`nftables.service`, `firewalld.service`, `iptables.service`, and `ip6tables.service` so
+boot-time `flush ruleset` runs first, and skips arming if the `meshvpn` binary is missing
+or non-executable, `meshvpn.service` is disabled, or `/etc/meshvpn/no-boot-lock` exists.
+`systemctl disable meshvpn` also disables `meshvpn-boot.service` (`Also=`). Note that a
+manual runtime `systemctl restart nftables` whose ruleset starts with `flush ruleset`
+will still remove `inet meshvpn_client`.
+
+## No network after reboot (recovery)
+
+If the machine comes up offline (for example after a broken config, manual `meshvpn up`
+crash, or downgrade):
+
+```sh
+# 1. Preferred: remove the kill switch, routes, DNS rules, and killswitch.nft
+sudo meshvpn down
+
+# 2. If the meshvpn binary is unavailable or broken:
+sudo nft delete table inet meshvpn_client && sudo rm -f /var/lib/meshvpn/killswitch.nft
+
+# 3. Escape hatch from recovery/live boot (disables early-boot lock without nft):
+sudo touch /etc/meshvpn/no-boot-lock
+# Remove /etc/meshvpn/no-boot-lock once fixed to re-enable the early-boot lock.
+```
 
 ## Install
 

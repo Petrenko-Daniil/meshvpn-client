@@ -411,6 +411,10 @@ write_file_atomic "$TARGET_UNIT" 0644 "${unit_content}"$'\n'
 
 boot_unit_content="$(cat "$BOOT_UNIT_SRC")"
 boot_unit_content="${boot_unit_content//\/var\/lib\/meshvpn\/killswitch.nft/${STATE_DIR}/killswitch.nft}"
+boot_unit_content="${boot_unit_content//\/usr\/bin\/meshvpn/${BIN_DEST}}"
+boot_unit_content="${boot_unit_content//\/etc\/meshvpn\/no-boot-lock/${CONFIG_DIR}/no-boot-lock}"
+boot_unit_content="${boot_unit_content//\/etc\/systemd\/system\/multi-user.target.wants\/meshvpn.service/$(dirname "$UNIT_DEST")/multi-user.target.wants/${UNIT_NAME}}"
+boot_unit_content="${boot_unit_content//multi-user.target.wants\/meshvpn.service/multi-user.target.wants/${UNIT_NAME}}"
 write_file_atomic "$TARGET_BOOT_UNIT" 0644 "${boot_unit_content}"$'\n'
 
 # Write a deterministic drop-in that overrides ExecStart/ExecStopPost with the
