@@ -22,18 +22,18 @@
 // v6) of a sublayer with the maximum weight. Inside it, the first matching
 // filter by weight decides:
 //
-//	16 permit MonitorApp, if set (opt-in): an external measurement
+//	15 permit MonitorApp, if set (opt-in): an external measurement
 //	   service, by executable path, unrestricted (DNS and IPv6 included)
-//	15 permit loopback
-//	14 permit the TUN interface (by LUID, once the TUN exists); IPv6 only
+//	14 permit loopback
+//	13 permit the TUN interface (by LUID, once the TUN exists); IPv6 only
 //	   with IPv6Tunnel
-//	13 permit the client executable to each entry endpoint (address AND
+//	12 permit the client executable to each entry endpoint (address AND
 //	   port AND protocol)
-//	12 block DNS (TCP/UDP port 53 and 853) anywhere else: this also
+//	11 block DNS (TCP/UDP port 53 and 853) anywhere else: this also
 //	   defeats Smart Multi-Homed Name Resolution, which asks the DNS
 //	   servers of every adapter in parallel
-//	11 permit DHCPv4, DHCPv6 and IPv6 neighbour discovery (link upkeep)
-//	10 permit the LAN allow-list (IPv6 prefixes only with IPv6Tunnel)
+//	10 permit DHCPv4, DHCPv6 and IPv6 neighbour discovery (link upkeep)
+//	 9 permit the LAN allow-list (IPv6 prefixes only with IPv6Tunnel)
 //	 0 block everything else outbound; inbound accepts are blocked too
 //	   unless InboundReplies (IPv6 inbound is always blocked under the
 //	   IPv6 block)
@@ -51,15 +51,21 @@ import (
 	"strings"
 )
 
+// MaxFilterWeight is the maximum explicit FWP_UINT8 filter weight allowed by
+// Windows Filtering Platform (0..15).
+const MaxFilterWeight = 15
+
 // Weights of the filters inside the sublayer (higher is evaluated first).
+// WFP requires FWP_UINT8 filter weights to be in 0..15; values above 15 fail
+// FwpmFilterAdd0 with FWP_E_INVALID_WEIGHT.
 const (
-	WeightMonitor  = 16
-	WeightLoopback = 15
-	WeightTUN      = 14
-	WeightEndpoint = 13
-	WeightDNSBlock = 12
-	WeightLink     = 11
-	WeightLAN      = 10
+	WeightMonitor  = 15
+	WeightLoopback = 14
+	WeightTUN      = 13
+	WeightEndpoint = 12
+	WeightDNSBlock = 11
+	WeightLink     = 10
+	WeightLAN      = 9
 	WeightBlockAll = 0
 )
 

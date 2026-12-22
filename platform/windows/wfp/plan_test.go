@@ -83,6 +83,9 @@ func TestPlanInvariants(t *testing.T) {
 		}
 		blockAll := map[Layer]bool{}
 		for i, f := range fs {
+			if f.Weight > MaxFilterWeight {
+				t.Errorf("filter %d (%s) weight %d exceeds MaxFilterWeight %d", i, f, f.Weight, MaxFilterWeight)
+			}
 			if i > 0 && f.Weight > fs[i-1].Weight {
 				t.Errorf("filter %d (%s) out of weight order", i, f)
 			}

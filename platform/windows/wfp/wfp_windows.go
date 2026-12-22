@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -253,7 +254,9 @@ func appID(path string) (*fwpByteBlob, error) {
 		return nil, err
 	}
 	var blob *fwpByteBlob
-	if err := call(procGetAppIDFromFileName0, uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&blob))); err != nil {
+	err = call(procGetAppIDFromFileName0, uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&blob)))
+	runtime.KeepAlive(p)
+	if err != nil {
 		return nil, fmt.Errorf("wfp: app id of %s: %w", path, err)
 	}
 	return blob, nil
@@ -268,16 +271,28 @@ var layerKeys = map[Layer]*windows.GUID{
 	RecvAcceptV6: &layerALEAuthRecvAcceptV6,
 }
 
-func newFilter(name *uint16, f Filter, conds []fwpmFilterCondition0) fwpmFilter0 {
-	action := uint32(fwpActionPermit)
-	if f.Action == Block {
+func newFilter(name *uint16, f Filter, conds []fwpmFilterCondition0) (fwpmFilter0, error) {
+	if f.Weight > MaxFilterWeight {
+		return fwpmFilter0{}, fmt.Errorf("wfp: filter weight %d exceeds FWP_UINT8 maximum %d", f.Weight, MaxFilterWeight)
+	}
+	layerKey, ok := layerKeys[f.Layer]
+	if !ok {
+		return fwpmFilter0{}, fmt.Errorf("wfp: unknown layer %d", f.Layer)
+	}
+	var action uint32
+	switch f.Action {
+	case Permit:
+		action = fwpActionPermit
+	case Block:
 		action = fwpActionBlock
+	default:
+		return fwpmFilter0{}, fmt.Errorf("wfp: unknown action %d", f.Action)
 	}
 	wf := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: name},
 		flags:               fwpmFilterFlagPersistent,
 		providerKey:         &ProviderKey,
-		layerKey:            *layerKeys[f.Layer],
+		layerKey:            *layerKey,
 		subLayerKey:         SublayerKey,
 		weight:              fwpValue0{typ: fwpUint8, value: uintptr(f.Weight)},
 		numFilterConditions: uint32(len(conds)), //nolint:gosec // a handful of conditions
@@ -286,10 +301,10 @@ func newFilter(name *uint16, f Filter, conds []fwpmFilterCondition0) fwpmFilter0
 	if len(conds) > 0 {
 		wf.filterCondition = &conds[0]
 	}
-	return wf
+	return wf, nil
 }
 
-func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
+func buildConditions(f Filter, apps map[string]*fwpByteBlob) ([]fwpmFilterCondition0, []any, error) {
 	var keep []any // Go memory referenced through uintptr fields
 	conds := make([]fwpmFilterCondition0, len(f.Conditions))
 	for i, c := range f.Conditions {
@@ -308,11 +323,14 @@ func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 		case FieldAppID:
 			app := apps[c.App]
 			if app == nil {
-				return fmt.Errorf("no app id for %s", c.App)
+				return nil, nil, fmt.Errorf("no app id for %s", c.App)
 			}
 			fc.fieldKey = condAppID
 			fc.value = fwpValue0{typ: fwpByteBlobType, value: uintptr(unsafe.Pointer(app))}
 		case FieldRemoteAddr:
+			if !c.Prefix.IsValid() {
+				return nil, nil, fmt.Errorf("invalid remote prefix %v", c.Prefix)
+			}
 			fc.fieldKey = condRemoteAddress
 			a := c.Prefix.Addr()
 			switch {
@@ -338,23 +356,43 @@ func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 				fc.value = fwpValue0{typ: fwpV6AddrMaskType, value: uintptr(unsafe.Pointer(m))}
 			}
 		case FieldRemotePort:
+			if c.Num > math.MaxUint16 {
+				return nil, nil, fmt.Errorf("remote port %d out of range", c.Num)
+			}
 			fc.fieldKey = condRemotePort
 			fc.value = fwpValue0{typ: fwpUint16, value: uintptr(c.Num)}
 		case FieldLocalPort, FieldICMPType: // the ICMP type is carried in the local port field
+			if c.Num > math.MaxUint16 {
+				return nil, nil, fmt.Errorf("local port/ICMP type %d out of range", c.Num)
+			}
 			fc.fieldKey = condLocalPort
 			fc.value = fwpValue0{typ: fwpUint16, value: uintptr(c.Num)}
 		case FieldProtocol:
+			if c.Num > math.MaxUint8 {
+				return nil, nil, fmt.Errorf("protocol %d out of range", c.Num)
+			}
 			fc.fieldKey = condProtocol
 			fc.value = fwpValue0{typ: fwpUint8, value: uintptr(c.Num)}
 		default:
-			return fmt.Errorf("unknown field %d", c.Field)
+			return nil, nil, fmt.Errorf("unknown field %d", c.Field)
 		}
+	}
+	return conds, keep, nil
+}
+
+func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
+	conds, keep, err := buildConditions(f, apps)
+	if err != nil {
+		return err
 	}
 	name, err := windows.UTF16PtrFromString("MeshVPN " + f.Name)
 	if err != nil {
 		return err
 	}
-	wf := newFilter(name, f, conds)
+	wf, err := newFilter(name, f, conds)
+	if err != nil {
+		return err
+	}
 	var id uint64
 	err = call(procFilterAdd0, h, uintptr(unsafe.Pointer(&wf)), 0, uintptr(unsafe.Pointer(&id)))
 	runtime.KeepAlive(keep)
