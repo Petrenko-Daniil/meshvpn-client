@@ -112,6 +112,12 @@ check_no_ctrl_or_space() {
     die "$name contains unsupported whitespace or special characters: $val"
 }
 
+check_bin_dest() {
+  local val="$1" LC_ALL=C
+  [[ "$val" =~ ^[A-Za-z0-9/._-]+$ ]] || \
+    die "--bin-dest must contain only [A-Za-z0-9/._-]: $val"
+}
+
 parse_uint32() {
   local name="$1" raw="$2" val
   if [[ "$raw" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
@@ -195,7 +201,7 @@ require_abs_path "--state-dir" "$STATE_DIR"
 CONFIG_DIR="${CONFIG_DIR%/}"
 STATE_DIR="${STATE_DIR%/}"
 
-check_no_ctrl_or_space "--bin-dest" "$BIN_DEST"
+check_bin_dest "$BIN_DEST"
 check_no_ctrl_or_space "--config-dir" "$CONFIG_DIR"
 check_no_ctrl_or_space "--state-dir" "$STATE_DIR"
 check_no_ctrl_or_space "--lan" "$LAN"

@@ -27,6 +27,16 @@ $ErrorActionPreference = 'Stop'
 $ServiceName = 'MeshVPN'
 $WfpProviderGuid = '1c2d152e-7342-429d-a123-dc05a934df44'
 $DefaultDataDir = Join-Path $env:ProgramData 'MeshVPN'
+$PackageFiles = @(
+    'meshvpn.exe',
+    'meshctl.exe',
+    'install.ps1',
+    'uninstall.ps1',
+    'fetch-wintun.ps1',
+    'README.md',
+    'wintun.dll',
+    'wintun-LICENSE.txt'
+)
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -124,6 +134,64 @@ function Remove-DirWithRetry {
     }
 }
 
+function Remove-InstalledFilesAndEmptyDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [Parameter(Mandatory = $true)][string[]]$Files,
+        [int]$Attempts = 5,
+        [int]$DelayMs = 500
+    )
+    if (-not (Test-Path -LiteralPath $Dir)) {
+        return
+    }
+    Assert-SafeRemoveDir -Path $Dir
+    foreach ($name in $Files) {
+        $target = Join-Path $Dir $name
+        $item = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) {
+            continue
+        }
+        if ($item.PSIsContainer) {
+            Write-Warning "Skipping unexpected directory '$target' inside install directory."
+            continue
+        }
+        for ($i = 1; $i -le $Attempts; $i++) {
+            try {
+                Remove-Item -LiteralPath $target -Force
+                break
+            } catch {
+                if ($i -eq $Attempts) {
+                    throw
+                }
+                Start-Sleep -Milliseconds $DelayMs
+            }
+        }
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $Dir -Force)
+    if ($remaining.Count -eq 0) {
+        for ($i = 1; $i -le $Attempts; $i++) {
+            try {
+                [System.IO.Directory]::Delete($Dir, $false)
+                return
+            } catch {
+                if (-not (Test-Path -LiteralPath $Dir)) {
+                    return
+                }
+                if (@(Get-ChildItem -LiteralPath $Dir -Force).Count -gt 0) {
+                    Write-Host "Keeping non-empty install directory '$Dir'."
+                    return
+                }
+                if ($i -eq $Attempts) {
+                    throw
+                }
+                Start-Sleep -Milliseconds $DelayMs
+            }
+        }
+    } else {
+        Write-Host "Keeping non-empty install directory '$Dir' ($($remaining.Count) unrelated item(s) remain)."
+    }
+}
+
 Assert-Administrator
 
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
@@ -208,13 +276,13 @@ if ($helperExe -ne '') {
     }
 }
 
-# 3. Remove installation directory.
+# 3. Remove installed package files, and InstallDir only if empty.
 if (Test-Path -LiteralPath $InstallDir) {
-    Write-Host "Removing install directory '$InstallDir'..."
+    Write-Host "Removing installed files from '$InstallDir'..."
     try {
-        Remove-DirWithRetry -Path $InstallDir
+        Remove-InstalledFilesAndEmptyDir -Dir $InstallDir -Files $PackageFiles
     } catch {
-        $cleanupErrors.Add("Failed to remove '$InstallDir': $($_.Exception.Message)")
+        $cleanupErrors.Add("Failed to clean '$InstallDir': $($_.Exception.Message)")
     }
 }
 

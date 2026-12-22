@@ -183,6 +183,45 @@ safe_rm_rf() {
   fi
 }
 
+remove_if_file_or_link() {
+  local target="$1"
+  if [[ -f "$target" || -L "$target" ]]; then
+    run_cmd rm -f "$target"
+  fi
+}
+
+rmdir_if_empty() {
+  local dir="$1"
+  if [[ -d "$dir" && ! -L "$dir" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '[dry-run] rmdir --ignore-fail-on-non-empty %q\n' "$dir"
+    else
+      rmdir --ignore-fail-on-non-empty "$dir"
+    fi
+  fi
+}
+
+remove_run_dir() {
+  local run_dir="$1"
+  [[ -n "$run_dir" && "$run_dir" != "/" ]] || die "refusing to clean unsafe path: $run_dir"
+  if [[ -L "$run_dir" ]]; then
+    warn "refusing to traverse symlink runtime dir: ${run_dir}"
+    return 0
+  fi
+  if [[ ! -d "$run_dir" ]]; then
+    return 0
+  fi
+  local geo_dir="${run_dir}/geo"
+  if [[ -L "$geo_dir" ]]; then
+    warn "refusing to traverse symlink runtime geo dir: ${geo_dir}"
+  elif [[ -d "$geo_dir" ]]; then
+    remove_if_file_or_link "${geo_dir}/geo-ip.json"
+    remove_if_file_or_link "${geo_dir}/geo-domain.json"
+    rmdir_if_empty "$geo_dir"
+  fi
+  rmdir_if_empty "$run_dir"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --destdir) [[ $# -ge 2 ]] || die "--destdir requires a value"; DESTDIR="$2"; shift 2 ;;
@@ -257,20 +296,14 @@ fi
 if [[ -e "$TARGET_DROPIN" || -L "$TARGET_DROPIN" ]]; then
   run_cmd rm -f "$TARGET_DROPIN"
 fi
-if [[ -d "$TARGET_DROPIN_DIR" ]]; then
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] rmdir --ignore-fail-on-non-empty %q\n' "$TARGET_DROPIN_DIR"
-  else
-    rmdir --ignore-fail-on-non-empty "$TARGET_DROPIN_DIR"
-  fi
-fi
+rmdir_if_empty "$TARGET_DROPIN_DIR"
 if [[ -e "$TARGET_UNIT" || -L "$TARGET_UNIT" ]]; then
   run_cmd rm -f "$TARGET_UNIT"
 fi
 if [[ -e "$TARGET_BIN" || -L "$TARGET_BIN" ]]; then
   run_cmd rm -f "$TARGET_BIN"
 fi
-safe_rm_rf "$TARGET_RUN_DIR"
+remove_run_dir "$TARGET_RUN_DIR"
 
 if [[ "$PURGE" -eq 1 ]]; then
   safe_rm_rf "$TARGET_CONFIG_DIR"

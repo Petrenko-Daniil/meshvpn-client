@@ -52,8 +52,8 @@ function Assert-Administrator {
 
 function Assert-NotReparseOrFile {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
         if (-not $item.PSIsContainer) {
             throw "Path '$Path' exists and is not a directory."
         }
@@ -61,6 +61,66 @@ function Assert-NotReparseOrFile {
             throw "Path '$Path' must not be a symlink or reparse point."
         }
     }
+}
+
+function Test-IsUnderDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Parent
+    )
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $fullParent = [System.IO.Path]::GetFullPath($Parent).TrimEnd('\', '/')
+    if ($fullPath -eq '' -or $fullParent -eq '') {
+        return $false
+    }
+    if ([string]::Equals($fullPath, $fullParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+    $prefix = $fullParent + [System.IO.Path]::DirectorySeparatorChar
+    return $fullPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-PathChainNoReparse {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $current = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($current)
+    while ($current -ne '') {
+        Assert-NotReparseOrFile -Path $current
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ($null -eq $parent -or $parent -eq '' -or [string]::Equals($parent, $current, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $current = $parent.TrimEnd('\', '/')
+        if ([string]::Equals($current + '\', $root, [System.StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($current, $root.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+    }
+}
+
+function Assert-SafeInstallDir {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $allowedRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432)) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $fullRoot = [System.IO.Path]::GetFullPath($candidate)
+            if ($allowedRoots -notcontains $fullRoot) {
+                $allowedRoots.Add($fullRoot)
+            }
+        }
+    }
+    $isUnderProgramFiles = $false
+    foreach ($root in $allowedRoots) {
+        if (Test-IsUnderDirectory -Path $full -Parent $root) {
+            $isUnderProgramFiles = $true
+            break
+        }
+    }
+    if (-not $isUnderProgramFiles) {
+        throw "InstallDir '$full' must be a subdirectory under Program Files ($($allowedRoots -join ', ')) because the MeshVPN service runs as SYSTEM."
+    }
+    Assert-PathChainNoReparse -Path $full
 }
 
 function Set-PrivateStateDirAcl {
@@ -146,7 +206,7 @@ if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
 }
 
 # Validate directories before making changes.
-Assert-NotReparseOrFile -Path $InstallDir
+Assert-SafeInstallDir -Path $InstallDir
 Ensure-PrivateStateDir -Path $DefaultDataDir
 if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
     Ensure-PrivateStateDir -Path $StateDir
@@ -175,7 +235,7 @@ if ($null -ne $existing) {
 if (-not (Test-Path -LiteralPath $InstallDir)) {
     [void][System.IO.Directory]::CreateDirectory($InstallDir)
 }
-Assert-NotReparseOrFile -Path $InstallDir
+Assert-SafeInstallDir -Path $InstallDir
 
 $packageFiles = @(
     'meshvpn.exe',
