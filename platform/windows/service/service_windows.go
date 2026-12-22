@@ -27,14 +27,6 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// DefaultName is the service name.
-const DefaultName = "MeshVPN"
-
-// StateDirSDDL restricts the service state directory to NT AUTHORITY\SYSTEM
-// and BUILTIN\Administrators with a protected DACL (blocking inheritance from
-// %ProgramData%), inherited by all files and subdirectories inside it.
-const StateDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-
 // EnsureDir creates dir (and any missing parents) and applies StateDirSDDL.
 // A newly created leaf directory receives the restricted DACL at creation time
 // so it never briefly inherits permissive %ProgramData% permissions. Existing
@@ -103,24 +95,39 @@ func EnsureDir(dir string) error {
 	return nil
 }
 
-// Config describes the service to install.
-type Config struct {
-	Name        string
-	DisplayName string
-	Description string
-	// Exe is the full path of meshvpn.exe; Args follow it (e.g. "up",
-	// "--paths", ...).
-	Exe  string
-	Args []string
-}
-
 // IsService reports whether the process was started by the service
 // control manager.
 func IsService() (bool, error) { return svc.IsWindowsService() }
 
+func mgrRecoveryActions(p RecoveryPolicy) ([]mgr.RecoveryAction, error) {
+	if len(p.Actions) == 0 {
+		return nil, errors.New("service: recovery policy has no actions")
+	}
+	actions := make([]mgr.RecoveryAction, len(p.Actions))
+	for i, a := range p.Actions {
+		switch a.Kind {
+		case RecoveryRestart:
+			if a.Delay < 0 {
+				return nil, fmt.Errorf("service: negative recovery delay %v", a.Delay)
+			}
+			actions[i] = mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: a.Delay}
+		default:
+			return nil, fmt.Errorf("service: unknown recovery action kind %d", a.Kind)
+		}
+	}
+	return actions, nil
+}
+
 // Install registers the service: automatic start, restart 5 s after a
-// crash or a non-zero exit (three times a day, the counter resets daily).
+// crash or a non-zero exit (three entries, reset daily).
+// If configuring recovery fails, the newly created service is deleted so no
+// half-configured service without auto-restart is left behind.
 func Install(c Config) error {
+	policy := DefaultRecoveryPolicy()
+	actions, err := mgrRecoveryActions(policy)
+	if err != nil {
+		return err
+	}
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("service: connect to the service manager (administrator rights needed): %w", err)
@@ -141,11 +148,12 @@ func Install(c Config) error {
 		return fmt.Errorf("service: create %s: %w", c.Name, err)
 	}
 	defer func() { _ = s.Close() }()
-	restart := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: 5 * time.Second}
-	if err := s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 24*60*60); err != nil {
+	if err := s.SetRecoveryActions(actions, policy.ResetPeriodSeconds); err != nil {
+		_ = s.Delete()
 		return fmt.Errorf("service: recovery actions: %w", err)
 	}
-	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+	if err := s.SetRecoveryActionsOnNonCrashFailures(policy.OnNonCrashFailures); err != nil {
+		_ = s.Delete()
 		return fmt.Errorf("service: recovery on failures: %w", err)
 	}
 	return nil

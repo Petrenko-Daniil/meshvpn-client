@@ -125,13 +125,35 @@ func (Firewall) Installed() (bool, error) {
 	return n > 0, err
 }
 
+func newSession(name *uint16) fwpmSession0 {
+	// A non-dynamic session (flags == 0): objects added through it outlive the handle.
+	return fwpmSession0{displayData: fwpmDisplayData0{name: name}}
+}
+
+func newProvider(name, desc *uint16) fwpmProvider0 {
+	return fwpmProvider0{
+		providerKey: ProviderKey,
+		displayData: fwpmDisplayData0{name: name, description: desc},
+		flags:       fwpmProviderFlagPersistent,
+	}
+}
+
+func newSublayer(name, desc *uint16) fwpmSublayer0 {
+	return fwpmSublayer0{
+		subLayerKey: SublayerKey,
+		displayData: fwpmDisplayData0{name: name, description: desc},
+		flags:       fwpmSublayerFlagPersistent,
+		providerKey: &ProviderKey,
+		weight:      0xffff,
+	}
+}
+
 func withEngine(fn func(h uintptr) error) error {
 	name, err := windows.UTF16PtrFromString("MeshVPN kill switch")
 	if err != nil {
 		return err
 	}
-	// A non-dynamic session: objects added through it outlive the handle.
-	session := fwpmSession0{displayData: fwpmDisplayData0{name: name}}
+	session := newSession(name)
 	var h uintptr
 	if err := call(procEngineOpen0, 0, rpcCAuthnWinNT, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&h))); err != nil {
 		return fmt.Errorf("wfp: open engine (administrator rights needed): %w", err)
@@ -160,21 +182,11 @@ func ensureProviderAndSublayer(h uintptr) error {
 	if err != nil {
 		return err
 	}
-	prov := fwpmProvider0{
-		providerKey: ProviderKey,
-		displayData: fwpmDisplayData0{name: name, description: desc},
-		flags:       fwpmProviderFlagPersistent,
-	}
+	prov := newProvider(name, desc)
 	if err := call(procProviderAdd0, h, uintptr(unsafe.Pointer(&prov)), 0); err != nil && !isCode(err, fwpEAlreadyExists) {
 		return err
 	}
-	sub := fwpmSublayer0{
-		subLayerKey: SublayerKey,
-		displayData: fwpmDisplayData0{name: name, description: desc},
-		flags:       fwpmSublayerFlagPersistent,
-		providerKey: &ProviderKey,
-		weight:      0xffff,
-	}
+	sub := newSublayer(name, desc)
 	if err := call(procSubLayerAdd0, h, uintptr(unsafe.Pointer(&sub)), 0); err != nil && !isCode(err, fwpEAlreadyExists) {
 		return err
 	}
@@ -251,6 +263,27 @@ var layerKeys = map[Layer]*windows.GUID{
 	RecvAcceptV6: &layerALEAuthRecvAcceptV6,
 }
 
+func newFilter(name *uint16, f Filter, conds []fwpmFilterCondition0) fwpmFilter0 {
+	action := uint32(fwpActionPermit)
+	if f.Action == Block {
+		action = fwpActionBlock
+	}
+	wf := fwpmFilter0{
+		displayData:         fwpmDisplayData0{name: name},
+		flags:               fwpmFilterFlagPersistent,
+		providerKey:         &ProviderKey,
+		layerKey:            *layerKeys[f.Layer],
+		subLayerKey:         SublayerKey,
+		weight:              fwpValue0{typ: fwpUint8, value: uintptr(f.Weight)},
+		numFilterConditions: uint32(len(conds)), //nolint:gosec // a handful of conditions
+		action:              fwpmAction0{typ: action},
+	}
+	if len(conds) > 0 {
+		wf.filterCondition = &conds[0]
+	}
+	return wf
+}
+
 func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 	var keep []any // Go memory referenced through uintptr fields
 	conds := make([]fwpmFilterCondition0, len(f.Conditions))
@@ -316,23 +349,7 @@ func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 	if err != nil {
 		return err
 	}
-	action := uint32(fwpActionPermit)
-	if f.Action == Block {
-		action = fwpActionBlock
-	}
-	wf := fwpmFilter0{
-		displayData:         fwpmDisplayData0{name: name},
-		flags:               fwpmFilterFlagPersistent,
-		providerKey:         &ProviderKey,
-		layerKey:            *layerKeys[f.Layer],
-		subLayerKey:         SublayerKey,
-		weight:              fwpValue0{typ: fwpUint8, value: uintptr(f.Weight)},
-		numFilterConditions: uint32(len(conds)), //nolint:gosec // a handful of conditions
-		action:              fwpmAction0{typ: action},
-	}
-	if len(conds) > 0 {
-		wf.filterCondition = &conds[0]
-	}
+	wf := newFilter(name, f, conds)
 	var id uint64
 	err = call(procFilterAdd0, h, uintptr(unsafe.Pointer(&wf)), 0, uintptr(unsafe.Pointer(&id)))
 	runtime.KeepAlive(keep)
