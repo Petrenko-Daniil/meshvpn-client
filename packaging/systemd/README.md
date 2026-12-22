@@ -97,6 +97,19 @@ sudo systemctl stop meshvpn      # clean stop: removes routes, DNS, kill switch
 sudo meshvpn down                # manual fail-closed recovery
 ```
 
+## Local API access
+
+A running `up` serves the local API (ADR-0039) on `/run/meshvpn/agent.sock`, open
+to root and to the `meshvpn` group. `install.sh` creates the group (also declared
+in `/etc/sysusers.d/meshvpn.conf`) and adds the service to it; it never adds
+users. To let a user's desktop app talk to the agent:
+
+```sh
+sudo usermod -aG meshvpn <user>   # takes effect at the user's next login
+```
+
+Members of this group are trusted to control the tunnel.
+
 ## Uninstall
 
 ```sh

@@ -6,6 +6,7 @@
 package localapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -35,8 +36,6 @@ const (
 	maxUnixPathBytes = 108
 	probeTimeout     = 200 * time.Millisecond
 )
-
-var umaskMu sync.Mutex
 
 // Config configures a Linux Unix domain socket IPC listener.
 type Config struct {
@@ -82,8 +81,8 @@ type Listener struct {
 }
 
 // Listen prepares the parent directory, safely cleans up any stale socket
-// (refusing symlinks and non-socket files), binds the Unix domain socket under
-// a restrictive umask, applies ownership and permissions, and returns a ready
+// (refusing symlinks and non-socket files), binds the Unix domain socket with
+// an owner-only mode, applies ownership and permissions, and returns a ready
 // Listener.
 func Listen(cfg Config) (*Listener, error) {
 	if cfg.Path == "" {
@@ -148,15 +147,9 @@ func Listen(cfg Config) (*Listener, error) {
 		return nil, err
 	}
 
-	// Bind under a restrictive umask so the socket is never momentarily
-	// accessible to unintended principals.
-	umaskMu.Lock()
-	oldMask := syscall.Umask(0o177)
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
-	syscall.Umask(oldMask)
-	umaskMu.Unlock()
+	ln, err := bindRestricted(sockPath)
 	if err != nil {
-		return nil, fmt.Errorf("localapi: listen unix: %w", err)
+		return nil, err
 	}
 	ln.SetUnlinkOnClose(false)
 	keepLn := false
@@ -216,6 +209,40 @@ func Listen(cfg Config) (*Listener, error) {
 		groupID:  gid,
 		hasGroup: hasGID,
 	}, nil
+}
+
+// bindRestricted binds and listens on path so that the socket file is never
+// accessible beyond its owner until the caller widens its mode. Linux takes the
+// mode of a bound socket file from the socket's own inode (minus the umask), so
+// it is set on the descriptor before bind. The process umask is deliberately
+// left alone: it is shared by all threads, and changing it would corrupt the
+// mode of files created concurrently elsewhere in the agent.
+func bindRestricted(path string) (*net.UnixListener, error) {
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var chmodErr error
+			if err := c.Control(func(fd uintptr) {
+				if fd > math.MaxInt {
+					chmodErr = errors.New("invalid socket descriptor")
+					return
+				}
+				chmodErr = unix.Fchmod(int(fd), 0o600)
+			}); err != nil {
+				return err
+			}
+			return chmodErr
+		},
+	}
+	l, err := lc.Listen(context.Background(), "unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("localapi: listen unix: %w", err)
+	}
+	ul, ok := l.(*net.UnixListener)
+	if !ok {
+		_ = l.Close()
+		return nil, errors.New("localapi: listener is not a Unix listener")
+	}
+	return ul, nil
 }
 
 // Accept implements net.Listener.

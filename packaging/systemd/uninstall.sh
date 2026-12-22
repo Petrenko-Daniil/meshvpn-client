@@ -232,6 +232,10 @@ remove_run_dir() {
   if [[ ! -d "$run_dir" ]]; then
     return 0
   fi
+  # A socket is left behind when the agent was killed.
+  if [[ -S "${run_dir}/agent.sock" ]]; then
+    run_cmd rm -f "${run_dir}/agent.sock"
+  fi
   local geo_dir="${run_dir}/geo"
   if [[ -L "$geo_dir" ]]; then
     warn "refusing to traverse symlink runtime geo dir: ${geo_dir}"
@@ -349,6 +353,9 @@ if [[ -e "$TARGET_BIN" || -L "$TARGET_BIN" ]]; then
   run_cmd rm -f "$TARGET_BIN"
 fi
 remove_run_dir "$TARGET_RUN_DIR"
+# The meshvpn group is kept: removing it could leave files owned by a bare gid
+# that a later, unrelated group would reuse.
+remove_if_file_or_link "${DESTDIR}/etc/sysusers.d/meshvpn.conf"
 
 if [[ "$PURGE" -eq 1 ]]; then
   safe_rm_rf "$TARGET_CONFIG_DIR"

@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -26,9 +28,18 @@ type PeerFunc func(net.Conn) (Peer, error)
 // StatusFunc returns the current secret-free status snapshot.
 type StatusFunc func() spec.StatusReport
 
+const (
+	// closeGrace bounds how long Close waits for connection handlers. Close
+	// runs ahead of the VPN teardown, so a stuck handler must not delay it.
+	closeGrace = 2 * time.Second
+
+	maxAcceptBackoff = time.Second
+)
+
 // Config configures a local API Server.
 type Config struct {
 	// Peer returns kernel-authenticated peer credentials for each accepted conn.
+	// It is called from the accept loop and must not block.
 	Peer PeerFunc
 	// Auth evaluates connect and per-command authorization (zero value denies all).
 	Auth AuthPolicy
@@ -36,6 +47,10 @@ type Config struct {
 	Status StatusFunc
 	// MaxConnections bounds concurrent accepted connections (default: spec.DefaultMaxConnections).
 	MaxConnections int
+	// MaxConnectionsPerUID bounds concurrent connections of one non-root UID,
+	// so that one user cannot occupy every slot (default: a quarter of
+	// MaxConnections, at least 1).
+	MaxConnectionsPerUID int
 	// FrameTimeout bounds frame reads and writes (default: spec.DefaultFrameTimeout).
 	FrameTimeout time.Duration
 	// MaxRequestBytes caps incoming request frame length before allocation.
@@ -61,12 +76,14 @@ type Server struct {
 	maxRequestBytes uint32
 	log             *slog.Logger
 	sem             chan struct{}
+	maxPerUID       int
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
+	perUID map[uint32]int
 	closed bool
 	wg     sync.WaitGroup
 }
@@ -86,6 +103,10 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 	maxConns := cfg.MaxConnections
 	if maxConns <= 0 {
 		maxConns = spec.DefaultMaxConnections
+	}
+	maxPerUID := cfg.MaxConnectionsPerUID
+	if maxPerUID <= 0 {
+		maxPerUID = max(1, maxConns/4)
 	}
 	frameTimeout := cfg.FrameTimeout
 	if frameTimeout <= 0 {
@@ -114,55 +135,89 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 		sem:             make(chan struct{}, maxConns),
 		ctx:             ctx,
 		cancel:          cancel,
+		maxPerUID:       maxPerUID,
 		conns:           make(map[net.Conn]struct{}),
+		perUID:          make(map[uint32]int),
 	}, nil
 }
 
 // Serve accepts and handles connections until Close is called or ln returns a
-// fatal error. Returns nil after Close.
+// fatal error, in which case the server is closed. Returns nil after Close.
 func (s *Server) Serve() error {
+	var backoff time.Duration
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if s.isClosed() || errors.Is(err, net.ErrClosed) {
-				s.wg.Wait()
+				s.waitHandlers()
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
+			if isTransientAcceptError(err) {
+				// Running out of descriptors or memory must not end the API
+				// for the rest of the session.
+				backoff = min(max(2*backoff, 5*time.Millisecond), maxAcceptBackoff)
+				select {
+				case <-s.ctx.Done():
+				case <-time.After(backoff):
+				}
 				continue
 			}
-			s.wg.Wait()
+			_ = s.Close()
 			return err
 		}
-
-		select {
-		case s.sem <- struct{}{}:
-		default:
-			_ = conn.Close()
-			continue
-		}
-
-		if !s.trackConn(conn) {
-			<-s.sem
-			_ = conn.Close()
-			s.wg.Wait()
-			return nil
-		}
-
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			defer func() { <-s.sem }()
-			defer s.untrackConn(c)
-			defer func() { _ = c.Close() }()
-			s.handleConn(c)
-		}(conn)
+		backoff = 0
+		s.admit(conn)
 	}
 }
 
+func isTransientAcceptError(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM,
+		syscall.ECONNABORTED, syscall.EINTR,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
+// admit identifies the peer and starts its handler, or closes conn when the
+// peer is unknown, a connection limit is reached or the server is closing.
+func (s *Server) admit(conn net.Conn) {
+	// Authenticate before reading or allocating any request bytes (ADR-0039 §4),
+	// and before taking a slot, so that one user's excess connections never
+	// count against the others.
+	peer, err := s.peerFn(conn)
+	if err != nil {
+		s.log.Warn("localapi: peer authentication failed", "err", err.Error())
+		_ = conn.Close()
+		return
+	}
+	if !s.track(conn, peer) {
+		_ = conn.Close()
+		return
+	}
+	go func() {
+		defer s.wg.Done()
+		defer s.untrack(conn, peer)
+		defer func() { _ = conn.Close() }()
+		// A bug in the API must not take the whole VPN agent down.
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Error("localapi: connection handler panicked", "panic", fmt.Sprint(r))
+			}
+		}()
+		s.handleConn(conn, peer)
+	}()
+}
+
 // Close stops accepting new connections, closes active connections, and waits
-// for handler goroutines to exit.
+// a bounded time for handler goroutines to exit.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -180,8 +235,21 @@ func (s *Server) Close() error {
 	for _, c := range active {
 		_ = c.Close()
 	}
-	s.wg.Wait()
+	s.waitHandlers()
 	return lnErr
+}
+
+func (s *Server) waitHandlers() {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(closeGrace):
+		s.log.Warn("localapi: connection handlers still running; not waiting for them")
+	}
 }
 
 func (s *Server) isClosed() bool {
@@ -190,29 +258,35 @@ func (s *Server) isClosed() bool {
 	return s.closed
 }
 
-func (s *Server) trackConn(c net.Conn) bool {
+func (s *Server) track(c net.Conn, peer Peer) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || (peer.UID != 0 && s.perUID[peer.UID] >= s.maxPerUID) {
+		return false
+	}
+	select {
+	case s.sem <- struct{}{}:
+	default:
 		return false
 	}
 	s.conns[c] = struct{}{}
+	s.perUID[peer.UID]++
+	// Under mu, so that it cannot race with the Wait that follows closed.
+	s.wg.Add(1)
 	return true
 }
 
-func (s *Server) untrackConn(c net.Conn) {
+func (s *Server) untrack(c net.Conn, peer Peer) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.conns, c)
-	s.mu.Unlock()
+	if s.perUID[peer.UID]--; s.perUID[peer.UID] <= 0 {
+		delete(s.perUID, peer.UID)
+	}
+	<-s.sem
 }
 
-func (s *Server) handleConn(conn net.Conn) {
-	// Authenticate peer before reading or allocating any request bytes (ADR-0039 §4).
-	peer, err := s.peerFn(conn)
-	if err != nil {
-		s.log.Warn("localapi: peer authentication failed", "err", err.Error())
-		return
-	}
+func (s *Server) handleConn(conn net.Conn, peer Peer) {
 	if !s.auth.AuthorizeConnect(peer) {
 		s.log.Warn("localapi: unauthorized peer rejected", "uid", peer.UID, "gid", peer.GID, "pid", peer.PID)
 		return
@@ -258,7 +332,10 @@ func (s *Server) handleConn(conn net.Conn) {
 }
 
 func (s *Server) dispatch(peer Peer, req spec.Request) spec.Response {
-	if !s.auth.AuthorizeCommand(peer, req.Cmd) {
+	// The connection is already authorized. Only the elevated tier needs a
+	// second check; repeating the first one would let a flood of requests make
+	// the agent re-read the user database for each.
+	if s.auth.RestrictControlToElevated && IsMutatingCommand(req.Cmd) && !s.auth.AuthorizeCommand(peer, req.Cmd) {
 		return errorResponse(req.ID, spec.ErrUnauthorized, "caller is not authorized for this command", nil)
 	}
 
@@ -395,6 +472,17 @@ func SanitizeStatusReport(rep spec.StatusReport) spec.StatusReport {
 	}
 	if rep.BundleSoftExpiryAt != nil && *rep.BundleSoftExpiryAt == "" {
 		rep.BundleSoftExpiryAt = nil
+	}
+	// Identifiers come from the path config, which may name a node by address.
+	// Blank the offending one instead of failing the whole report.
+	for _, f := range []struct {
+		name  string
+		value *string
+	}{
+		{"path_id", &rep.PathID}, {"server", &rep.Server}, {"exit", &rep.Exit},
+		{"transport", &rep.Transport}, {"path_state", &rep.PathState},
+	} {
+		*f.value = auditOrRedactStatusField(f.name, sanitizeFreeText(*f.value), "")
 	}
 	rep.LastError = auditOrRedactStatusField("last_error", sanitizeFreeText(rep.LastError), "error details redacted")
 	rep.Warning = auditOrRedactStatusField("warning", sanitizeFreeText(rep.Warning), "warning details redacted")

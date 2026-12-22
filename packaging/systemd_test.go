@@ -15,7 +15,7 @@ import (
 func safeScriptEnv(t *testing.T) []string {
 	t.Helper()
 	stubDir := t.TempDir()
-	for _, name := range []string{"systemctl", "ip", "nft", "resolvectl", "sudo"} {
+	for _, name := range []string{"systemctl", "ip", "nft", "resolvectl", "sudo", "getent", "groupadd", "usermod"} {
 		stub := filepath.Join(stubDir, name)
 		body := "#!/bin/sh\necho \"unexpected host command: " + name + " $*\" >&2\nexit 99\n"
 		if err := os.WriteFile(stub, []byte(body), 0o755); err != nil { //nolint:gosec // temp test stub
@@ -468,6 +468,21 @@ func TestSystemdStagedUninstallRemovesBootUnitAndState(t *testing.T) {
 		"--destdir", staged, "--binary", fakeBin); err != nil {
 		t.Fatalf("staged install failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
 	}
+	// The local API socket needs its group: created from sysusers.d in an
+	// image, and joined by the service so that no CAP_CHOWN is needed.
+	sysusers := filepath.Join(staged, "etc/sysusers.d/meshvpn.conf")
+	for file, want := range map[string]string{
+		sysusers: "g meshvpn -\n",
+		filepath.Join(staged, "etc/systemd/system/meshvpn.service.d/10-meshvpn.conf"): "\nSupplementaryGroups=meshvpn\n",
+	} {
+		b, err := os.ReadFile(file) //nolint:gosec // temp test file
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("%s missing %q:\n%s", file, want, b)
+		}
+	}
 	killswitchFile := filepath.Join(staged, "var/lib/meshvpn/killswitch.nft")
 	if err := os.WriteFile(killswitchFile, []byte("table inet meshvpn_client {}\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -484,6 +499,7 @@ func TestSystemdStagedUninstallRemovesBootUnitAndState(t *testing.T) {
 		"etc/systemd/system/multi-user.target.wants/meshvpn.service",
 		"etc/systemd/system/sysinit.target.wants/meshvpn-boot.service",
 		"var/lib/meshvpn/killswitch.nft",
+		"etc/sysusers.d/meshvpn.conf",
 	} {
 		p := filepath.Join(staged, rel)
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {

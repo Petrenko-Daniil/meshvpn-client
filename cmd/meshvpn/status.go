@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +23,11 @@ import (
 )
 
 const (
-	statusFileName    = "status.json"
-	maxStatusErr      = 512
-	softExpiryWarning = "active bundle is past soft expiry; run 'meshvpn bundle update' when online"
+	statusFileName = "status.json"
+	maxStatusErr   = 512
+	// geoReloadErrorPrefix marks status errors of a failed geo-split reload.
+	geoReloadErrorPrefix = "geo-split reload: "
+	softExpiryWarning    = "active bundle is past soft expiry; run 'meshvpn bundle update' when online"
 
 	statusStarting   = "starting"
 	statusConnecting = "connecting"
@@ -521,13 +524,36 @@ func (r statusReport) toLocalAPI() spec.StatusReport {
 		Exit:               r.Exit,
 		Transport:          r.Transport,
 		PathState:          r.PathState,
-		LastError:          r.LastError,
+		LastError:          localAPIError(r.LastError),
 		BundleSeq:          r.BundleSeq,
 		BundleSoftExpired:  r.BundleSoftExpired,
 		BundleSoftExpiryAt: formatTime(r.BundleSoftExpiryAt),
 		Warning:            r.Warning,
 		APIMin:             &minV,
 		APIMax:             &maxV,
+	}
+}
+
+// Messages of the status file that are built from logical identifiers and
+// reason codes only, and so may cross the local API as they are.
+var localAPISafeError = regexp.MustCompile(
+	`^(path [A-Za-z0-9._@:/-]+ failed(: [A-Za-z0-9_ -]+)?|bundle seq [0-9]+ grants this device no entry)$`)
+
+// localAPIError reduces a status error for the local API (ADR-0039 §10). The
+// status file and the log keep the full text, which can carry host names,
+// private paths or dial details that no pattern can redact reliably.
+func localAPIError(msg string) string {
+	switch {
+	case msg == "" || localAPISafeError.MatchString(msg):
+		return msg
+	case strings.HasPrefix(msg, geoReloadErrorPrefix):
+		return "geo-split reload failed; see the agent log"
+	case strings.HasPrefix(msg, recoverErrorPrefix):
+		return "network recovery failed; see the agent log"
+	case strings.HasPrefix(msg, "bundle update: "):
+		return "bundle update failed; see the agent log"
+	default:
+		return "agent error; see the agent log"
 	}
 }
 

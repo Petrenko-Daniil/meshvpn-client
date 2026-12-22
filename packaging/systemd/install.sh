@@ -16,6 +16,9 @@ UNIT_DEST="/etc/systemd/system/meshvpn.service"
 BOOT_UNIT_NAME="meshvpn-boot.service"
 CONFIG_DIR="/etc/meshvpn"
 STATE_DIR="/var/lib/meshvpn"
+# Group whose members may use the local API socket (/run/meshvpn/agent.sock).
+IPC_GROUP="meshvpn"
+SYSUSERS_DEST="/etc/sysusers.d/meshvpn.conf"
 
 PATHS_SRC=""
 BUNDLE_SRC=""
@@ -395,6 +398,25 @@ fi
 
 install_file_atomic "$BINARY_SRC" "$TARGET_BIN" 0755
 
+# The local API group (ADR-0039 §12 D1). Users are never added to it here.
+# A staged image gets it from systemd-sysusers at boot.
+TARGET_SYSUSERS="${DESTDIR}${SYSUSERS_DEST}"
+run_cmd install -d -m 0755 "$(dirname "$TARGET_SYSUSERS")"
+write_file_atomic "$TARGET_SYSUSERS" 0644 "g ${IPC_GROUP} -"$'\n'
+# SupplementaryGroups= lets the agent hand the socket to the group without
+# CAP_CHOWN. Naming a missing group would keep the service from starting, so
+# the line is written only once the group is certain to exist.
+group_line="SupplementaryGroups=${IPC_GROUP}"$'\n'
+if [[ -z "$DESTDIR" && "$DRY_RUN" -eq 0 ]]; then
+  if ! getent group "$IPC_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$IPC_GROUP" || true
+  fi
+  if ! getent group "$IPC_GROUP" >/dev/null 2>&1; then
+    log "WARNING: could not create group ${IPC_GROUP}; the local API will be unavailable"
+    group_line=""
+  fi
+fi
+
 if [[ -n "$PATHS_SRC" ]]; then
   install_file_atomic "$PATHS_SRC" "${TARGET_CONFIG_DIR}/paths.json" 0600
 fi
@@ -432,7 +454,7 @@ ExecStart=
 ExecStart=${exec_start_cmd}
 ExecStopPost=
 ExecStopPost=/bin/sh -c '[ \"\$SERVICE_RESULT\" = success ] && [ \"\$(systemctl is-system-running 2>/dev/null)\" != stopping ] && exec ${exec_stop_cmd}; exit 0'
-${rw_line}"
+${group_line}${rw_line}"
 write_file_atomic "$TARGET_DROPIN" 0644 "$dropin_content"
 
 if [[ -n "$DESTDIR" ]]; then
@@ -454,6 +476,7 @@ if [[ -n "$DESTDIR" ]]; then
   log "  unit:      ${TARGET_UNIT}"
   log "  boot unit: ${TARGET_BOOT_UNIT}"
   log "  drop-in:   ${TARGET_DROPIN}"
+  log "  sysusers:  ${TARGET_SYSUSERS}"
   log "  config:    ${TARGET_CONFIG_DIR}"
   log "  state:     ${TARGET_STATE_DIR}"
   exit 0
@@ -501,4 +524,7 @@ else
   log "  ${BIN_DEST} enroll <invite.json | meshvpn-invite:...>"
   log "  systemctl start ${UNIT_NAME}"
   log "or place a legacy v0 paths.json at ${CONFIG_DIR}/paths.json (mode 0600) and start ${UNIT_NAME}."
+fi
+if [[ -n "$group_line" ]]; then
+  log "to let a user control the agent without root: usermod -aG ${IPC_GROUP} <user>"
 fi

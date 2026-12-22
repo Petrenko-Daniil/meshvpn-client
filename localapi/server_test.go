@@ -391,9 +391,10 @@ func TestServerProtocolAndDecodeErrors(t *testing.T) {
 
 func TestServerConnectionLimitAndReadDeadline(t *testing.T) {
 	_, ln := startTestServer(t, Config{
-		Auth:           AuthPolicy{AllowedGIDs: []uint32{1000}},
-		MaxConnections: 2,
-		FrameTimeout:   150 * time.Millisecond,
+		Auth:                 AuthPolicy{AllowedGIDs: []uint32{1000}},
+		MaxConnections:       2,
+		MaxConnectionsPerUID: 2,
+		FrameTimeout:         150 * time.Millisecond,
 	})
 
 	c1 := ln.dial()

@@ -101,3 +101,21 @@ func TestStatusWriterSnapshot(t *testing.T) {
 		t.Fatalf("unexpected nil snapshot: %+v", got)
 	}
 }
+
+func TestLocalAPIErrorDropsRawDetail(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                                 "",
+		"path e1@ex:2 failed: dial-failed": "path e1@ex:2 failed: dial-failed",
+		"bundle seq 7 grants this device no entry":           "bundle seq 7 grants this device no entry",
+		geoReloadErrorPrefix + "open /srv/x/ru-cidr.txt: no": "geo-split reload failed; see the agent log",
+		recoverErrorPrefix + "lookup vpn.example.com: fail":  "network recovery failed; see the agent log",
+		"bundle update: Get authority.example.com refused":   "bundle update failed; see the agent log",
+		"read /opt/state/bundle.cbor: denied":                "agent error; see the agent log",
+		"path x failed: y\nvpn.example.com":                  "agent error; see the agent log",
+	} {
+		got := statusReport{State: statusError, LastError: in}.toLocalAPI().LastError
+		if got != want {
+			t.Errorf("last_error for %q = %q, want %q", in, got, want)
+		}
+	}
+}

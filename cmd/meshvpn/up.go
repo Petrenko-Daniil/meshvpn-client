@@ -169,8 +169,6 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		sw.setBundleMeta(startSeq, softExpiryAt)
 	}
 	defer func() { sw.finish(retErr) }()
-	stopLocalAPI := startLocalAPI(sw, log)
-	defer stopLocalAPI()
 
 	ctx, cancel := sys()
 	err = s.Lock(ctx)
@@ -184,6 +182,9 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		}
 	}
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
+	// Started only now so that nothing in the local API can delay the lock.
+	stopLocalAPI := startLocalAPI(sw, log)
+	defer stopLocalAPI()
 	// From here on: with `up` started before DHCP the LAN is still empty,
 	// and SSH from it stays cut until the address is picked up.
 	stopLAN := startLANWatcher(s.refreshLAN, lanPollInterval, sysTimeout, log)
@@ -271,11 +272,11 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	if geo != nil {
 		reload = func() {
 			if err := geo.reload(log); err != nil {
-				sw.setError("geo-split reload: " + err.Error())
+				sw.setError(geoReloadErrorPrefix + err.Error())
 				log.Warn("geo-split reload failed; the previous lists stay", "err", err.Error())
 				return
 			}
-			sw.clearErrorPrefix("geo-split reload: ")
+			sw.clearErrorPrefix(geoReloadErrorPrefix)
 		}
 	}
 	sig := waitForSignalSet(sigs, log, a, *kf.explainLog, sw, reload)
