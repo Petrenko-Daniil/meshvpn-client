@@ -56,7 +56,7 @@ func xhttpHops(t *testing.T, uuid, sni, pub, xpath string, port int) map[path.Pa
 func TestXrayXHTTPPaths(t *testing.T) {
 	bin := xrayBinary(t)
 	const sni, uuid, xpath = "reality.test", "4b1c7e2a-8d3f-4a6b-9c5e-1f2a3b4c5d6e", "/xh"
-	target := tlsTarget(t, sni)
+	target := tlsTargetServer(t, sni)
 	port := freePort(t)
 	pub := startXray(t, bin, uuid, sni, target, []xrayInbound{{port: port, xhttpPath: xpath}})
 	const stream, packet = path.PathID(pathconf.TrXHTTPStream), path.PathID(pathconf.TrXHTTPPacket)

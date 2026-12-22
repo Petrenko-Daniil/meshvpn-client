@@ -36,6 +36,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -65,8 +66,45 @@ func xrayBinary(t *testing.T) string {
 	return bin
 }
 
+type realityCamo struct {
+	addr   string
+	mu     sync.Mutex
+	closed int
+	alpns  map[string]bool
+	ch     chan struct{}
+}
+
+// waitProbes waits until Xray's startup DetectPostHandshakeRecordsLens probes
+// have closed a connection for each ALPN value the camouflage server offers
+// ("", "http/1.1", "h2"). Waiting only for a raw closed count is vulnerable if
+// duplicate probes for one ALPN finish before another ALPN's first probe.
+func (c *realityCamo) waitProbes(limit time.Duration) error {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	for {
+		c.mu.Lock()
+		done := c.closed >= 3 && c.alpns[""] && c.alpns["http/1.1"] && c.alpns["h2"]
+		closed := c.closed
+		haveNone, haveH1, haveH2 := c.alpns[""], c.alpns["http/1.1"], c.alpns["h2"]
+		c.mu.Unlock()
+		if done {
+			return nil
+		}
+		select {
+		case <-c.ch:
+		case <-timer.C:
+			return fmt.Errorf("camouflage server saw %d closed connection(s) after %v (alpn \"\"=%t http/1.1=%t h2=%t)", closed, limit, haveNone, haveH1, haveH2)
+		}
+	}
+}
+
 // tlsTarget is the Reality camouflage site: TLS 1.3 with a throwaway cert.
 func tlsTarget(t *testing.T, sni string) string {
+	t.Helper()
+	return tlsTargetServer(t, sni).addr
+}
+
+func tlsTargetServer(t *testing.T, sni string) *realityCamo {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -87,12 +125,34 @@ func tlsTarget(t *testing.T, sni string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	camo := &realityCamo{
+		addr:  ln.Addr().String(),
+		alpns: make(map[string]bool, 3),
+		ch:    make(chan struct{}, 1),
+	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "camouflage\n")
-	}), ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	}), ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0),
+		ConnState: func(c net.Conn, st http.ConnState) {
+			if st != http.StateClosed {
+				return
+			}
+			alpn := ""
+			if tc, ok := c.(*tls.Conn); ok {
+				alpn = tc.ConnectionState().NegotiatedProtocol
+			}
+			camo.mu.Lock()
+			camo.closed++
+			camo.alpns[alpn] = true
+			camo.mu.Unlock()
+			select {
+			case camo.ch <- struct{}{}:
+			default:
+			}
+		}}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	return ln.Addr().String()
+	return camo
 }
 
 func freePort(t *testing.T) int {
@@ -118,7 +178,7 @@ func visionInbounds(ports ...int) []xrayInbound {
 
 // startXray runs Xray with the given inbounds and returns the Reality
 // public key. The process is killed in cleanup.
-func startXray(t *testing.T, bin, uuid, sni, target string, ins []xrayInbound) string {
+func startXray(t *testing.T, bin, uuid, sni string, target *realityCamo, ins []xrayInbound) string {
 	t.Helper()
 	k, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -131,7 +191,7 @@ func startXray(t *testing.T, bin, uuid, sni, target string, ins []xrayInbound) s
 		stream := map[string]any{
 			"network": "tcp", "security": "reality",
 			"realitySettings": map[string]any{
-				"target": target, "serverNames": []string{sni},
+				"target": target.addr, "serverNames": []string{sni},
 				"privateKey": enc.EncodeToString(k.Bytes()), "shortIds": []string{""},
 			},
 		}
@@ -185,6 +245,16 @@ func startXray(t *testing.T, bin, uuid, sni, target string, ins []xrayInbound) s
 		_ = cmd.Wait()
 		_ = logf.Close()
 	})
+	// Xray's REALITY server probes the target asynchronously on startup
+	// (DetectPostHandshakeRecordsLens: ALPN "", "http/1.1", "h2"). Until each
+	// key is stored, authenticated handshakes sleep 5s, racing the camouflage
+	// server's 5s ReadHeaderTimeout (EOF) and roundTrip's 5s deadline. Wait
+	// for all 3 ALPN probes to close before dialing the inbound ports triggers
+	// mirrored connections to the target.
+	if err := target.waitProbes(10 * time.Second); err != nil {
+		out, _ := os.ReadFile(filepath.Join(dir, "xray.log")) //nolint:gosec // temp dir
+		t.Fatalf("%v: %s", err, out)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for _, in := range ins {
 		p := in.port
@@ -207,7 +277,7 @@ func startXray(t *testing.T, bin, uuid, sni, target string, ins []xrayInbound) s
 func TestXrayRealityPaths(t *testing.T) {
 	bin := xrayBinary(t)
 	const sni, uuid = "reality.test", "9f0e5c0a-3c1a-4e57-9b1e-2f3d4c5b6a70"
-	target := tlsTarget(t, sni)
+	target := tlsTargetServer(t, sni)
 	pa, pb := freePort(t), freePort(t)
 	pub := startXray(t, bin, uuid, sni, target, visionInbounds(pa, pb))
 	hop := func(port int) string {
