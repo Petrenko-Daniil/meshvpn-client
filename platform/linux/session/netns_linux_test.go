@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -59,6 +60,7 @@ func TestNetnsSessionSIGKILLRecovery(t *testing.T) {
 	ctx := context.Background()
 	r := sysexec.Exec{}
 	t.Log(sessionReadyTok)
+	requireFakeResolvectl(t)
 
 	for _, args := range [][]string{
 		{"link", "set", "lo", "up"},
@@ -134,6 +136,7 @@ func TestNetnsSessionGatewaySwitchAndRecover(t *testing.T) {
 	ctx := context.Background()
 	r := sysexec.Exec{}
 	t.Log(sessionReadyTok)
+	requireFakeResolvectl(t)
 
 	for _, args := range [][]string{
 		{"link", "set", "lo", "up"},
@@ -359,6 +362,50 @@ func skipOrFatalNetns(t *testing.T, format string, args ...any) {
 	t.Skipf(format, args...)
 }
 
+// envFakeBinDir names the directory holding the fake resolvectl. The
+// namespace only isolates the network: D-Bus sockets stay reachable, so the
+// real resolvectl would talk to the host's systemd-resolved. The fake shadows
+// it on PATH; requireFakeResolvectl makes the inner run fail if it does not.
+const envFakeBinDir = "MESHVPN_SESSION_FAKE_BIN"
+
+// fakeResolvectlScript accepts every resolvectl call and succeeds, so the
+// session takes the systemd-resolved code path without any host access.
+const fakeResolvectlScript = "#!/bin/sh\nexit 0\n"
+
+func writeFakeResolvectl(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "resolvectl"), []byte(fakeResolvectlScript), 0o700); err != nil { //nolint:gosec // test-only executable in a temp dir
+		t.Fatal(err)
+	}
+}
+
+// requireFakeResolvectl fails the inner namespace run unless resolvectl
+// resolves to the fake, so the real host resolver is never reached.
+func requireFakeResolvectl(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv(envFakeBinDir)
+	if dir == "" {
+		t.Fatalf("%s not set inside namespace", envFakeBinDir)
+	}
+	got, err := exec.LookPath("resolvectl")
+	if err != nil || filepath.Dir(got) != dir {
+		t.Fatalf("resolvectl resolves to %q (err=%v), want fake in %s", got, err, dir)
+	}
+}
+
+// namespaceEnv returns the parent environment with PATH prefixed by dir.
+func namespaceEnv(dir string) []string {
+	env := []string{envSessionNetns + "=1", envFakeBinDir + "=" + dir}
+	path := "PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "PATH=") || strings.HasPrefix(kv, envSessionNetns+"=") || strings.HasPrefix(kv, envFakeBinDir+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, path)
+}
+
 func runSessionInNetns(t *testing.T, pattern string) {
 	t.Helper()
 	unshare, err := exec.LookPath("unshare")
@@ -371,10 +418,12 @@ func runSessionInNetns(t *testing.T, pattern string) {
 	if _, err := exec.LookPath("ip"); err != nil {
 		skipOrFatalNetns(t, "ip not available")
 	}
+	fakeBin := t.TempDir()
+	writeFakeResolvectl(t, fakeBin)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, unshare, "-rn", os.Args[0], "-test.run="+pattern, "-test.v", "-test.count=1") //nolint:gosec // re-exec of test binary
-	cmd.Env = append(os.Environ(), envSessionNetns+"=1")
+	cmd.Env = namespaceEnv(fakeBin)
 	out, err := cmd.CombinedOutput()
 	if !strings.Contains(string(out), sessionReadyTok) {
 		skipOrFatalNetns(t, "rootless user+net namespace unavailable: %v: %s", err, out)
