@@ -206,6 +206,7 @@ type Agent struct {
 	lastSw          *path.Switch
 	lastTr          *path.Transition
 	started         bool
+	stopped         bool
 	ready           bool // the paths exist on the dataplane: Route may pick them
 	lastTickDropped atomic.Uint64
 
@@ -309,12 +310,25 @@ func (a *Agent) Start(dp path.Dataplane) error {
 	specs := a.specs
 	a.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		cancel()
+		return nil
+	}
+	a.cancel = cancel
+	a.mu.Unlock()
 	if err := dp.EnsurePaths(ctx, specs); err != nil {
 		cancel()
 		return err
 	}
-	a.dp, a.cancel = dp, cancel
 	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		cancel()
+		return nil
+	}
+	a.dp = dp
 	a.ready = true
 	var initInfos []path.Info
 	if a.tel != nil {
@@ -340,8 +354,12 @@ func (a *Agent) Stop() {
 // and writes a fsynced session.down event with the given reason and detail.
 // Safe to call more than once and before Start.
 func (a *Agent) StopWithReason(reason, detail string) {
-	if a.cancel != nil {
-		a.cancel()
+	a.mu.Lock()
+	a.stopped = true
+	cancel := a.cancel
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	a.wg.Wait()
 	if a.tel != nil {
@@ -456,10 +474,11 @@ func (a *Agent) observe(ev path.Event) {
 // and forgets starts older than probeStartTTL.
 func (a *Agent) noteProbeStart(id path.ProbeID) {
 	now := a.clock.Now()
+	ttl := probeStartTTL.Milliseconds()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for pid, at := range a.probeStarts {
-		if now-at > probeStartTTL.Milliseconds() {
+		if (now > at && now-at > ttl) || (at > now && at-now > ttl) {
 			delete(a.probeStarts, pid)
 		}
 	}
