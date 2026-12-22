@@ -540,3 +540,106 @@ func TestRecoverConcurrentWithDetach(_ *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestAutoLANUpdatesOnRecover(t *testing.T) {
+	p := netip.MustParsePrefix
+	ctx := context.Background()
+
+	var addrs []netip.Prefix
+	var ifaceErr error
+	f := fakeHost(true, true, true)
+	cfg := Config{
+		Endpoints: []killswitch.Endpoint{
+			{Addr: netip.MustParseAddr("192.0.2.10"), Port: 443, Proto: killswitch.TCP},
+		},
+		AutoLAN:        true,
+		InboundReplies: true,
+	}.WithDefaults()
+	s := &Session{
+		Runner: f,
+		Config: cfg,
+		InterfacePrefixes: func(string) ([]netip.Prefix, error) {
+			return addrs, ifaceErr
+		},
+	}
+
+	// Boot before DHCP: Lock creates empty lan4/lan6 sets (not DefaultLAN).
+	if err := s.Lock(ctx); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	lockScript := f.Calls[0].Stdin
+	if !strings.Contains(lockScript, "set lan4 {") || !strings.Contains(lockScript, "set lan6 {") {
+		t.Fatalf("Lock with AutoLAN missing lan4/lan6 sets:\n%s", lockScript)
+	}
+	if strings.Contains(lockScript, "192.168.0.0/16") || strings.Contains(lockScript, "10.0.0.0/8") {
+		t.Fatalf("Lock with AutoLAN fell back to DefaultLAN:\n%s", lockScript)
+	}
+
+	// Recover with no change does not invoke nft.
+	f.Calls = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover unchanged: %v", err)
+	}
+	for _, line := range f.Lines() {
+		if strings.HasPrefix(line, "nft ") {
+			t.Fatalf("unexpected nft call when LAN unchanged: %s", line)
+		}
+	}
+
+	// DHCP assigns 192.168.10.5/24 (plus a public address that must be ignored).
+	addrs = []netip.Prefix{p("192.168.10.5/24"), p("203.0.113.5/24")}
+	f.Calls = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover first LAN: %v", err)
+	}
+	if len(f.Calls) == 0 || f.Calls[0].String() != "nft -f -" {
+		t.Fatalf("expected nft -f - UpdateLAN call, got: %v", f.Lines())
+	}
+	if got := f.Calls[0].Stdin; !strings.Contains(got, "192.168.10.0/24") || strings.Contains(got, "203.0.113") {
+		t.Fatalf("unexpected UpdateLAN script:\n%s", got)
+	}
+
+	// Unchanged LAN on next Recover is a no-op for nft.
+	f.Calls = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover second unchanged: %v", err)
+	}
+	for _, line := range f.Lines() {
+		if strings.HasPrefix(line, "nft ") {
+			t.Fatalf("unexpected nft call when LAN unchanged: %s", line)
+		}
+	}
+
+	// Wi-Fi switch moves to 192.168.20.5/24: old LAN dropped, new LAN added.
+	addrs = []netip.Prefix{p("192.168.20.5/24")}
+	f.Calls = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover switched LAN: %v", err)
+	}
+	if len(f.Calls) == 0 || f.Calls[0].String() != "nft -f -" {
+		t.Fatalf("expected nft -f - UpdateLAN call, got: %v", f.Lines())
+	}
+	if got := f.Calls[0].Stdin; !strings.Contains(got, "192.168.20.0/24") || strings.Contains(got, "192.168.10.0/24") {
+		t.Fatalf("unexpected switched UpdateLAN script:\n%s", got)
+	}
+
+	// Interface query error must NOT flush lan4/lan6 and must still restore routes.
+	ifaceErr = errors.New("netlink unavailable")
+	f.Calls = nil
+	err := s.Recover(ctx)
+	if !errors.Is(err, ifaceErr) {
+		t.Fatalf("expected ifaceErr, got %v", err)
+	}
+	sawRoute := false
+	for _, line := range f.Lines() {
+		if strings.HasPrefix(line, "nft ") {
+			t.Fatalf("must not flush LAN on interface error: %s", line)
+		}
+		if line == "ip -4 -batch -" {
+			sawRoute = true
+		}
+	}
+	if !sawRoute {
+		t.Fatalf("routes were not restored despite LAN refresh error: %v", f.Lines())
+	}
+}

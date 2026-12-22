@@ -271,11 +271,166 @@ func TestRenderRejectsBadInput(t *testing.T) {
 		{TUN: "t0", DirectMark: 8, DirectDNS: netip.MustParseAddr("2001:db8::53")},
 		{TUN: "t0", Mark: 7, MonitorMark: 7},
 		{TUN: "t0", Mark: 7, DirectMark: 8, MonitorMark: 8},
+		{TUN: "t0", InboundPorts: []uint16{0}},
+		{TUN: "t0", InboundPorts: []uint16{53}},
+		{TUN: "t0", InboundPorts: []uint16{853}},
+		{TUN: "t0", AllowLAN: true, LAN: []netip.Prefix{{}}},
 	}
 	for i, c := range bad {
 		if _, err := Render(c); err == nil {
 			t.Errorf("case %d: want error", i)
 		}
+	}
+}
+
+func TestRenderInboundRepliesScoped(t *testing.T) {
+	// Default: AllowInboundReplies with AllowLAN=false and no InboundPorts
+	// must NOT emit chain input or any ct direction reply rule.
+	s, err := Render(Config{TUN: "mvtun0", Mark: 1, AllowInboundReplies: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(s, "chain input") || strings.Contains(s, "ct direction reply") {
+		t.Fatalf("non-LAN inbound replies emitted without AllowLAN or InboundPorts:\n%s", s)
+	}
+
+	// AllowLAN + AllowInboundReplies under IPv6Block: only @lan4 is marked
+	// in input (pure TCP SYN / UDP, never DNS, never IPv6), and the output
+	// reply rule requires ct mark + @lan4 after the IPv6 and DNS blocks.
+	s, err = Render(Config{
+		TUN:                 "mvtun0",
+		Mark:                1,
+		AllowLAN:            true,
+		LAN:                 []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
+		AllowInboundReplies: true,
+		IPv6:                IPv6Block,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputIdx := strings.Index(s, "chain input {")
+	if inputIdx < 0 {
+		t.Fatalf("missing chain input:\n%s", s)
+	}
+	output := s[strings.Index(s, "chain output {"):strings.Index(s, "chain forward {")]
+	input := s[inputIdx:]
+	if strings.Contains(output, "ct direction reply ct state established,related accept") {
+		t.Fatalf("broad unconditional reply rule still present:\n%s", output)
+	}
+	replyIdx := strings.Index(output, "ct direction reply ct state established,related ct mark & 0x00004d59 == 0x00004d59 ip daddr @lan4 accept")
+	if replyIdx < 0 {
+		t.Fatalf("missing scoped LAN reply rule in output:\n%s", output)
+	}
+	if replyIdx < strings.Index(output, "meta nfproto ipv6") || replyIdx < strings.Index(output, "dport { 53, 853 }") {
+		t.Fatalf("reply rule must follow IPv6 and DNS blocks:\n%s", output)
+	}
+	if strings.Contains(input, "ip6") || strings.Contains(input, "ipv6") {
+		t.Fatalf("input chain must not mark IPv6 under IPv6Block:\n%s", input)
+	}
+	if !strings.Contains(input, "tcp flags & (fin|syn|rst|ack) == syn") {
+		t.Fatalf("input chain must require pure TCP SYN:\n%s", input)
+	}
+	if !strings.Contains(input, `th dport { 53, 853 } accept`) {
+		t.Fatalf("input chain must skip DNS ports:\n%s", input)
+	}
+
+	// Explicit InboundPorts (deduplicated & sorted): marks only pure TCP SYN.
+	s, err = Render(Config{
+		TUN:                 "mvtun0",
+		Mark:                1,
+		AllowInboundReplies: true,
+		InboundPorts:        []uint16{2222, 22, 22},
+		IPv6:                IPv6Block,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s, "elements = { 22, 2222 }") {
+		t.Fatalf("expected sorted deduplicated inbound_ports:\n%s", s)
+	}
+	if strings.Contains(s, "meta nfproto ipv6 tcp dport @inbound_ports") {
+		t.Fatalf("IPv6 inbound port rule emitted under IPv6Block:\n%s", s)
+	}
+	if !strings.Contains(s, "meta nfproto ipv4 tcp dport @inbound_ports ct state new tcp flags & (fin|syn|rst|ack) == syn") {
+		t.Fatalf("expected IPv4 pure-SYN inbound_ports rule:\n%s", s)
+	}
+	if strings.Contains(s, "udp") && strings.Contains(s[strings.Index(s, "chain input {"):], "inbound_ports") && strings.Contains(s[strings.Index(s, "chain input {"):], "meta l4proto udp") {
+		t.Fatalf("InboundPorts must be TCP-only:\n%s", s)
+	}
+
+	// IPv6Tunnel allows @lan6 and IPv6 inbound ports.
+	s, err = Render(Config{
+		TUN:                 "mvtun0",
+		Mark:                1,
+		AllowLAN:            true,
+		LAN:                 []netip.Prefix{netip.MustParsePrefix("fe80::/64")},
+		AllowInboundReplies: true,
+		IPv6:                IPv6Tunnel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s, "ip6 saddr @lan6 ct state new tcp flags & (fin|syn|rst|ack) == syn") {
+		t.Fatalf("expected IPv6 LAN mark rule under IPv6Tunnel:\n%s", s)
+	}
+	if !strings.Contains(s, "ip6 daddr @lan6 accept") {
+		t.Fatalf("expected IPv6 LAN reply rule under IPv6Tunnel:\n%s", s)
+	}
+}
+
+func TestRenderDynamicLANAndUpdateLAN(t *testing.T) {
+	// DynamicLAN with empty LAN creates empty lan4/lan6 sets instead of DefaultLAN.
+	s, err := Render(Config{TUN: "mvtun0", Mark: 1, AllowLAN: true, DynamicLAN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s, "set lan4 {") || !strings.Contains(s, "set lan6 {") {
+		t.Fatalf("DynamicLAN must still create lan4/lan6 sets:\n%s", s)
+	}
+	if strings.Contains(s, "192.168.0.0/16") || strings.Contains(s, "10.0.0.0/8") {
+		t.Fatalf("DynamicLAN must not fall back to DefaultLAN:\n%s", s)
+	}
+
+	// RenderUpdateLAN sorts, masks, deduplicates, and collapses overlapping prefixes.
+	u, err := RenderUpdateLAN("", []netip.Prefix{
+		netip.MustParsePrefix("192.168.20.5/24"),
+		netip.MustParsePrefix("192.168.10.128/25"),
+		netip.MustParsePrefix("192.168.10.1/24"),
+		netip.MustParsePrefix("fe80::1/64"),
+		netip.MustParsePrefix("192.168.20.0/24"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "flush set inet meshvpn_client lan4\n" +
+		"add element inet meshvpn_client lan4 { 192.168.10.0/24, 192.168.20.0/24 }\n" +
+		"flush set inet meshvpn_client lan6\n" +
+		"add element inet meshvpn_client lan6 { fe80::/64 }\n"
+	if u != want {
+		t.Fatalf("RenderUpdateLAN:\ngot:\n%s\nwant:\n%s", u, want)
+	}
+
+	empty, err := RenderUpdateLAN("custom_t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEmpty := "flush set inet custom_t lan4\nflush set inet custom_t lan6\n"
+	if empty != wantEmpty {
+		t.Fatalf("empty RenderUpdateLAN:\ngot:\n%s\nwant:\n%s", empty, wantEmpty)
+	}
+	if _, err := RenderUpdateLAN("bad name", nil); err == nil {
+		t.Fatal("expected error for invalid table name")
+	}
+	if _, err := RenderUpdateLAN("", []netip.Prefix{{}}); err == nil {
+		t.Fatal("expected error for invalid prefix")
+	}
+
+	f := &sysexec.Fake{}
+	if err := (KillSwitch{Runner: f}).UpdateLAN(context.Background(), "", []netip.Prefix{netip.MustParsePrefix("192.168.30.1/24")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Calls) != 1 || f.Calls[0].String() != "nft -f -" || !strings.Contains(f.Calls[0].Stdin, "192.168.30.0/24") {
+		t.Fatalf("unexpected UpdateLAN calls: %+v", f.Calls)
 	}
 }
 

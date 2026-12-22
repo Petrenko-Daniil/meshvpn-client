@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -269,6 +270,367 @@ func TestNetnsMonitorMark(t *testing.T) {
 	if err := k.Remove(ctx, testTable); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestNetnsInboundRepliesFailClosed(t *testing.T) {
+	if os.Getenv(envNetns) == "" {
+		runInNetns(t, "^TestNetnsInboundRepliesFailClosed$")
+		return
+	}
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(readyToken)
+
+	const (
+		hostVeth = "mvhost0"
+		peerVeth = "mvpeer0"
+	)
+	for _, c := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"link", "add", tunIface, "type", "dummy"},
+		{"addr", "add", "198.51.100.1/24", "dev", tunIface},
+		{"link", "set", tunIface, "up"},
+		{"link", "add", hostVeth, "type", "veth", "peer", "name", peerVeth},
+		{"addr", "add", "192.0.2.1/24", "dev", hostVeth},
+		{"addr", "add", "203.0.113.1/24", "dev", hostVeth},
+		{"-6", "addr", "add", "2001:db8::1/64", "dev", hostVeth, "nodad"},
+		{"link", "set", hostVeth, "up"},
+	} {
+		if _, err := r.Run(ctx, "", "ip", c...); err != nil {
+			t.Fatalf("ip %v: %v", c, err)
+		}
+	}
+
+	// Start peer process in a child network namespace with mvpeer0.
+	peerIn, peerOut, peerDone := startPeerNetns(t, peerVeth)
+	defer peerDone()
+
+	// Echo listener on host (TCP IPv4+IPv6 on :2222 and :2223).
+	closeEcho := startEchoServer(t, "tcp", ":2222")
+	defer closeEcho()
+	closeEcho2 := startEchoServer(t, "tcp", ":2223")
+	defer closeEcho2()
+
+	// Establish a LAN TCP connection BEFORE the kill switch is applied.
+	if resp := peerCmd(t, peerIn, peerOut, "OPEN lan1 192.0.2.1:2222"); resp != "OK" {
+		t.Fatalf("open lan1 before apply: %s", resp)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "ECHO lan1 before"); resp != "OK before" {
+		t.Fatalf("echo lan1 before apply: %s", resp)
+	}
+
+	// Apply kill switch: AllowInboundReplies=true, AllowLAN=true (192.0.2.0/24 only), IPv6Block.
+	k := KillSwitch{Runner: r}
+	cfg := Config{
+		Table:               testTable,
+		TUN:                 tunIface,
+		Mark:                testMark,
+		AllowLAN:            true,
+		LAN:                 []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		AllowInboundReplies: true,
+		IPv6:                IPv6Block,
+	}
+	if err := k.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = k.Remove(ctx, testTable) }()
+
+	// Existing LAN TCP connection must NOT be cut.
+	if resp := peerCmd(t, peerIn, peerOut, "ECHO lan1 after"); resp != "OK after" {
+		t.Fatalf("existing LAN connection broken: %s", resp)
+	}
+	// New inbound LAN TCP connection must succeed.
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL 192.0.2.1:2222 new-lan"); resp != "OK new-lan" {
+		t.Fatalf("new LAN inbound failed: %s", resp)
+	}
+	// New inbound non-LAN IPv4 connection MUST be blocked by default.
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL 203.0.113.1:2222 non-lan"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("non-LAN IPv4 inbound leaked reply: %s", resp)
+	}
+	// New inbound IPv6 connection under IPv6Block MUST be blocked.
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL [2001:db8::1]:2222 v6"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("IPv6 inbound under IPv6Block leaked reply: %s", resp)
+	}
+	// Pre-existing outbound connection to non-LAN must NOT leak replies when
+	// the remote side sends a mid-stream packet after the kill switch is on.
+	if resp := peerCmd(t, peerIn, peerOut, "OPEN nonlan_mid 203.0.113.1:2222"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("unexpected open nonlan_mid: %s", resp)
+	}
+	_ = peerCmd(t, peerIn, peerOut, "CLOSE lan1")
+
+	// Explicit InboundPorts lets pure TCP SYN from non-LAN reach :2222 only,
+	// while still blocking :2223, IPv6 under IPv6Block, and mid-stream packets
+	// on an already-opened connection to :2223.
+	if err := k.Remove(ctx, testTable); err != nil {
+		t.Fatal(err)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "OPEN pre2223 203.0.113.1:2223"); resp != "OK" {
+		t.Fatalf("open pre2223 before apply: %s", resp)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "ECHO pre2223 before"); resp != "OK before" {
+		t.Fatalf("echo pre2223 before apply: %s", resp)
+	}
+	cfg.InboundPorts = []uint16{2222}
+	if err := k.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL 203.0.113.1:2222 port-ok"); resp != "OK port-ok" {
+		t.Fatalf("allowed InboundPort 2222 failed: %s", resp)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL 203.0.113.1:2223 port-deny"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("disallowed port 2223 leaked reply: %s", resp)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "ECHO pre2223 mid"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("mid-stream non-LAN connection on :2223 leaked reply: %s", resp)
+	}
+	if resp := peerCmd(t, peerIn, peerOut, "DIAL [2001:db8::1]:2222 v6-port"); !strings.HasPrefix(resp, "ERR") {
+		t.Fatalf("IPv6 to InboundPort under IPv6Block leaked reply: %s", resp)
+	}
+	_ = peerCmd(t, peerIn, peerOut, "CLOSE pre2223")
+}
+
+// TestNetnsUpdateLAN verifies that DynamicLAN starts empty (boot before DHCP),
+// UpdateLAN atomically swaps lan4/lan6 without replacing the table, closes the
+// old LAN immediately, and keeps DNS blocked for the new LAN.
+func TestNetnsUpdateLAN(t *testing.T) {
+	if os.Getenv(envNetns) == "" {
+		runInNetns(t, "^TestNetnsUpdateLAN$")
+		return
+	}
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(readyToken)
+	setupLinks(ctx, t, r)
+	for _, c := range [][]string{
+		{"addr", "add", "192.168.10.1/24", "dev", wanIface},
+		{"addr", "add", "192.168.20.1/24", "dev", wanIface},
+	} {
+		if _, err := r.Run(ctx, "", "ip", c...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k := KillSwitch{Runner: r}
+	cfg := nsConfig(ep("192.0.2.10:443", TCP))
+	cfg.AllowLAN = true
+	cfg.DynamicLAN = true
+	if err := k.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = k.Remove(ctx, testTable) }()
+
+	// Boot before DHCP: empty LAN sets block everything.
+	mustDrop(t, "udp4", "192.168.10.20:9999", 0)
+	mustDrop(t, "udp4", "192.168.20.20:9999", 0)
+
+	handleBefore := tableHandle(ctx, t, r, testTable)
+
+	// Acquire first LAN (including an overlapping prefix).
+	if err := k.UpdateLAN(ctx, testTable, []netip.Prefix{
+		netip.MustParsePrefix("192.168.10.0/24"),
+		netip.MustParsePrefix("192.168.10.128/25"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tableHandle(ctx, t, r, testTable); got != handleBefore {
+		t.Fatalf("table replaced during UpdateLAN: before=%q after=%q", handleBefore, got)
+	}
+	mustSend(t, "udp4", "192.168.10.20:9999", 0)
+	mustDrop(t, "udp4", "192.168.10.53:53", 0) // DNS stays blocked
+	mustDrop(t, "udp4", "192.168.20.20:9999", 0)
+
+	// Switch to second LAN: new LAN works, old LAN is closed immediately.
+	if err := k.UpdateLAN(ctx, testTable, []netip.Prefix{netip.MustParsePrefix("192.168.20.0/24")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tableHandle(ctx, t, r, testTable); got != handleBefore {
+		t.Fatalf("table replaced during second UpdateLAN: before=%q after=%q", handleBefore, got)
+	}
+	mustSend(t, "udp4", "192.168.20.20:9999", 0)
+	mustDrop(t, "udp4", "192.168.20.53:53", 0) // DNS stays blocked
+	mustDrop(t, "udp4", "192.168.10.20:9999", 0)
+
+	// Clear LAN: both closed.
+	if err := k.UpdateLAN(ctx, testTable, nil); err != nil {
+		t.Fatal(err)
+	}
+	mustDrop(t, "udp4", "192.168.10.20:9999", 0)
+	mustDrop(t, "udp4", "192.168.20.20:9999", 0)
+}
+
+func tableHandle(ctx context.Context, t *testing.T, r sysexec.Runner, table string) string {
+	t.Helper()
+	out, err := r.Run(ctx, "", "nft", "-a", "list", "table", "inet", table)
+	if err != nil {
+		t.Fatalf("nft -a list table %s: %v", table, err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "table inet "+table) {
+			return strings.TrimSpace(line)
+		}
+	}
+	t.Fatalf("handle not found for %s:\n%s", table, out)
+	return ""
+}
+
+func TestNetnsInboundPeerHelper(t *testing.T) {
+	if os.Getenv("MESHVPN_KS_PEER") == "" {
+		t.Skip("peer helper only")
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	conns := map[string]net.Conn{}
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	write := func(s string) {
+		_, _ = io.WriteString(os.Stdout, s+"\n")
+	}
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 {
+			continue
+		}
+		switch f[0] {
+		case "SETUP":
+			r := sysexec.Exec{}
+			ctx := context.Background()
+			peerVeth := f[1]
+			for _, c := range [][]string{
+				{"link", "set", "lo", "up"},
+				{"addr", "add", "192.0.2.50/24", "dev", peerVeth},
+				{"addr", "add", "203.0.113.50/24", "dev", peerVeth},
+				{"-6", "addr", "add", "2001:db8::50/64", "dev", peerVeth, "nodad"},
+				{"link", "set", peerVeth, "up"},
+			} {
+				if _, err := r.Run(ctx, "", "ip", c...); err != nil {
+					write("ERR ip: " + err.Error())
+					return
+				}
+			}
+			write("OK")
+		case "OPEN":
+			c, err := net.DialTimeout("tcp", f[2], 500*time.Millisecond)
+			if err != nil {
+				write("ERR " + err.Error())
+				continue
+			}
+			conns[f[1]] = c
+			write("OK")
+		case "ECHO":
+			c, ok := conns[f[1]]
+			if !ok {
+				write("ERR no conn")
+				continue
+			}
+			_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			msg := f[2]
+			if _, err := io.WriteString(c, msg+"\n"); err != nil {
+				write("ERR write " + err.Error())
+				continue
+			}
+			line, err := bufio.NewReader(c).ReadString('\n')
+			if err != nil {
+				write("ERR read " + err.Error())
+				continue
+			}
+			write("OK " + strings.TrimSpace(line))
+		case "DIAL":
+			c, err := net.DialTimeout("tcp", f[1], 500*time.Millisecond)
+			if err != nil {
+				write("ERR " + err.Error())
+				continue
+			}
+			_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			msg := f[2]
+			if _, err := io.WriteString(c, msg+"\n"); err != nil {
+				_ = c.Close()
+				write("ERR write " + err.Error())
+				continue
+			}
+			line, err := bufio.NewReader(c).ReadString('\n')
+			_ = c.Close()
+			if err != nil {
+				write("ERR read " + err.Error())
+				continue
+			}
+			write("OK " + strings.TrimSpace(line))
+		case "CLOSE":
+			if c, ok := conns[f[1]]; ok {
+				_ = c.Close()
+				delete(conns, f[1])
+			}
+			write("OK")
+		case "QUIT":
+			write("OK")
+			return
+		}
+	}
+}
+
+func startPeerNetns(t *testing.T, peerVeth string) (io.WriteCloser, *bufio.Scanner, func()) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNetnsInboundPeerHelper$", "-test.count=1") //nolint:gosec // re-exec of test binary
+	cmd.Env = append(os.Environ(), "MESHVPN_KS_PEER=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := func() {
+		_, _ = io.WriteString(stdin, "QUIT\n")
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}
+	sc := bufio.NewScanner(stdout)
+	if _, err := (sysexec.Exec{}).Run(context.Background(), "", "ip", "link", "set", peerVeth, "netns", strconv.Itoa(cmd.Process.Pid)); err != nil {
+		done()
+		t.Fatalf("move %s to peer netns: %v", peerVeth, err)
+	}
+	if resp := peerCmd(t, stdin, sc, "SETUP "+peerVeth); resp != "OK" {
+		done()
+		t.Fatalf("peer setup: %s", resp)
+	}
+	return stdin, sc, done
+}
+
+func peerCmd(t *testing.T, in io.WriteCloser, out *bufio.Scanner, cmd string) string {
+	t.Helper()
+	if _, err := io.WriteString(in, cmd+"\n"); err != nil {
+		t.Fatalf("peer write %q: %v", cmd, err)
+	}
+	if !out.Scan() {
+		t.Fatalf("peer closed on %q (err=%v)", cmd, out.Err())
+	}
+	return out.Text()
+}
+
+func startEchoServer(t *testing.T, network, addr string) func() {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		t.Fatalf("listen %s %s: %v", network, addr, err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	return func() { _ = ln.Close() }
 }
 
 func TestNetnsHelperApply(t *testing.T) {

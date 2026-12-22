@@ -18,7 +18,6 @@ table inet meshvpn_client {
 	chain output {
 		type filter hook output priority filter; policy drop;
 		oifname "lo" accept
-		ct direction reply ct state established,related accept
 		meta mark 0x00004d56 ip daddr . meta l4proto . th dport @endpoints4 accept
 		meta mark 0x00004d56 ip6 daddr . meta l4proto . th dport @endpoints6 accept
 		meta mark 0x00004d57 meta l4proto { tcp, udp } th dport 853 counter name "dns_blocked" drop

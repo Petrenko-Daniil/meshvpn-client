@@ -244,6 +244,101 @@ func TestNetnsSessionGatewaySwitchAndRecover(t *testing.T) {
 	}
 }
 
+func TestNetnsSessionAutoLAN(t *testing.T) {
+	if os.Getenv(envSessionNetns) == "" {
+		runSessionInNetns(t, "^TestNetnsSessionAutoLAN$")
+		return
+	}
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(sessionReadyTok)
+	requireFakeResolvectl(t)
+
+	for _, args := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"link", "add", sessionWAN, "type", "dummy"},
+		{"link", "set", sessionWAN, "up"},
+		{"link", "add", sessionWAN2, "type", "dummy"},
+		{"link", "add", sessionTUN, "type", "dummy"},
+		{"addr", "add", "198.18.0.1/29", "dev", sessionTUN},
+		{"link", "set", sessionTUN, "up"},
+	} {
+		if _, err := r.Run(ctx, "", "ip", args...); err != nil {
+			t.Fatalf("ip %v: %v", args, err)
+		}
+	}
+
+	cfg := netnsSessionConfig()
+	cfg.LAN = nil
+	cfg.AutoLAN = true
+	s := &Session{Runner: r, Config: cfg}
+	if err := s.Lock(ctx); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = Down(ctx, r, Config{TUN: sessionTUN, Mark: sessionMark}) })
+
+	// Initially no private address on mvwan0: lan4 is empty.
+	out, err := r.Run(ctx, "", "nft", "-a", "list", "table", "inet", killswitch.DefaultTable)
+	if err != nil {
+		t.Fatalf("nft list table: %v", err)
+	}
+	if strings.Contains(out, "elements = { 192.168.") {
+		t.Fatalf("expected empty lan4 at boot:\n%s", out)
+	}
+	handle := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "table inet "+killswitch.DefaultTable) {
+			handle = strings.TrimSpace(line)
+			break
+		}
+	}
+	if handle == "" {
+		t.Fatalf("table handle not found:\n%s", out)
+	}
+
+	// Simulate DHCP assigning 192.168.10.2/24 on mvwan0.
+	if _, err := r.Run(ctx, "", "ip", "addr", "add", "192.168.10.2/24", "dev", sessionWAN); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover after DHCP: %v", err)
+	}
+	out, err = r.Run(ctx, "", "nft", "-a", "list", "table", "inet", killswitch.DefaultTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, handle) || !strings.Contains(out, "192.168.10.0/24") {
+		t.Fatalf("expected same table handle and 192.168.10.0/24:\nhandle=%s\n%s", handle, out)
+	}
+
+	// Simulate Wi-Fi switch: mvwan0 down, mvwan1 up with 192.168.20.2/24.
+	if _, err := r.Run(ctx, "", "ip", "link", "set", sessionWAN, "down"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(ctx, "", "ip", "addr", "add", "192.168.20.2/24", "dev", sessionWAN2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(ctx, "", "ip", "link", "set", sessionWAN2, "up"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover after switch: %v", err)
+	}
+	out, err = r.Run(ctx, "", "nft", "-a", "list", "table", "inet", killswitch.DefaultTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, handle) {
+		t.Fatalf("table handle changed during Recover:\nbefore: %s\nafter:\n%s", handle, out)
+	}
+	if !strings.Contains(out, "192.168.20.0/24") || strings.Contains(out, "192.168.10.0/24") {
+		t.Fatalf("expected 192.168.20.0/24 only after switch:\n%s", out)
+	}
+}
+
 func TestNetnsSessionHelper(t *testing.T) {
 	if os.Getenv(envSessionHelper) == "" {
 		t.Skip("helper process only")

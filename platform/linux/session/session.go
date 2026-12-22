@@ -19,7 +19,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -63,9 +65,19 @@ type Config struct {
 	Endpoints       []killswitch.Endpoint
 	// LAN is the allow-list outside the TUN; empty means no LAN access.
 	LAN []netip.Prefix
-	// InboundReplies keeps connections opened from outside (SSH) working.
+	// AutoLAN keeps lan4/lan6 sets installed (even when LAN starts empty,
+	// e.g. at boot before DHCP) and recomputes them during Recover by
+	// atomically swapping only the lan4/lan6 sets when host interface
+	// addresses change.
+	AutoLAN bool
+	// InboundReplies keeps new inbound connections from the LAN allow-list
+	// (and InboundPorts, if set) working.
 	InboundReplies bool
-	IPv6           killswitch.IPv6Mode
+	// InboundPorts optionally lists TCP ports allowed to accept new inbound
+	// connections (pure TCP SYN only) from outside the LAN allow-list when
+	// InboundReplies is true (e.g. 22 for SSH).
+	InboundPorts []uint16
+	IPv6         killswitch.IPv6Mode
 	// DirectMark, if non-zero, enables geo-split: sockets with this mark
 	// bypass the TUN (policy rule) and the kill switch (IPv4, no DNS
 	// except port 53 of DirectDNS). See docs/CLIENT.md §11.6.
@@ -109,10 +121,12 @@ func (c Config) KillSwitch() killswitch.Config {
 		TUN:                 c.TUN,
 		Mark:                c.Mark,
 		Endpoints:           c.Endpoints,
-		AllowLAN:            len(c.LAN) > 0,
+		AllowLAN:            c.AutoLAN || len(c.LAN) > 0,
 		LAN:                 c.LAN,
+		DynamicLAN:          c.AutoLAN,
 		IPv6:                c.IPv6,
 		AllowInboundReplies: c.InboundReplies,
+		InboundPorts:        c.InboundPorts,
 		DNSRedirect:         c.DNSAddr,
 		DirectMark:          c.DirectMark,
 		DirectDNS:           c.DirectDNS,
@@ -135,8 +149,13 @@ type Session struct {
 	Config Config
 	// DNSMode is set by Attach and Recover.
 	DNSMode dns.Mode
+	// InterfacePrefixes returns non-loopback, up interface addresses
+	// (excluding tun) for AutoLAN recalculation. Nil uses net.Interfaces.
+	InterfacePrefixes func(tun string) ([]netip.Prefix, error)
 
-	mu sync.Mutex // serializes Attach, Recover, and Detach
+	mu      sync.Mutex // serializes Attach, Recover, UpdateLAN, RefreshLAN, and Detach
+	lastLAN []netip.Prefix
+	hasLAN  bool
 }
 
 // CurrentGateway returns the active physical IPv4 default gateway outside
@@ -147,10 +166,25 @@ func (s *Session) CurrentGateway() (platform.Gateway, error) {
 
 // Lock installs (or atomically replaces) the kill switch.
 func (s *Session) Lock(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.Config.Validate(); err != nil {
 		return err
 	}
-	return killswitch.KillSwitch{Runner: s.Runner}.Apply(ctx, s.Config.KillSwitch())
+	ksCfg := s.Config.KillSwitch()
+	if s.Config.AutoLAN && len(ksCfg.LAN) == 0 {
+		if addrs, err := s.interfacePrefixes(); err == nil {
+			ksCfg.LAN = LocalLAN(addrs)
+		}
+	}
+	if err := (killswitch.KillSwitch{Runner: s.Runner}).Apply(ctx, ksCfg); err != nil {
+		return err
+	}
+	if s.Config.AutoLAN {
+		s.lastLAN = LocalLAN(ksCfg.LAN)
+		s.hasLAN = true
+	}
+	return nil
 }
 
 // Attach routes everything into the TUN (which must exist) and points the
@@ -178,20 +212,96 @@ func (s *Session) Attach(ctx context.Context) error {
 
 // Recover re-installs the policy routing rules (including fwmark server
 // bypass) and DNS settings after a default gateway change or sleep/resume.
-// The kill switch table is never removed or overwritten (preserving live
-// bundle endpoint updates and keeping the host fail-closed throughout).
+// When Config.AutoLAN is true, it also recomputes LAN prefixes from host
+// interfaces and atomically swaps only the lan4/lan6 sets if they changed.
+// The kill switch table and its endpoint sets are never removed or replaced
+// (keeping the host fail-closed throughout).
 // Unlike Attach, a transient DNS failure does not roll back the routes:
 // nftables DNAT keeps DNS fail-closed inside the tunnel until a retry
 // succeeds.
 func (s *Session) Recover(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var lanErr error
+	if s.Config.AutoLAN {
+		lanErr = s.refreshLANLocked(ctx)
+	}
 	if err := (routes.Routes{Runner: s.Runner}).Apply(ctx, s.Config.Routes()); err != nil {
-		return err
+		return errors.Join(err, lanErr)
 	}
 	mode, err := dns.Setup(ctx, s.Runner, s.Config.TUN, []netip.Addr{s.Config.DNSAddr})
 	s.DNSMode = mode
-	return err
+	return errors.Join(err, lanErr)
+}
+
+// RefreshLAN recomputes LocalLAN from host interfaces and atomically swaps
+// only the lan4/lan6 sets of the installed kill switch when the set changed.
+func (s *Session) RefreshLAN(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refreshLANLocked(ctx)
+}
+
+// UpdateLAN atomically swaps only the lan4/lan6 sets of the installed kill
+// switch table to lan.
+func (s *Session) UpdateLAN(ctx context.Context, lan []netip.Prefix) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateLANLocked(ctx, lan)
+}
+
+func (s *Session) refreshLANLocked(ctx context.Context) error {
+	addrs, err := s.interfacePrefixes()
+	if err != nil {
+		return fmt.Errorf("session: refresh lan: %w", err)
+	}
+	lan := LocalLAN(addrs)
+	if s.hasLAN && slices.Equal(lan, s.lastLAN) {
+		return nil
+	}
+	return s.updateLANLocked(ctx, lan)
+}
+
+func (s *Session) updateLANLocked(ctx context.Context, lan []netip.Prefix) error {
+	table := s.Config.KillSwitch().Table
+	if err := (killswitch.KillSwitch{Runner: s.Runner}).UpdateLAN(ctx, table, lan); err != nil {
+		return err
+	}
+	s.lastLAN = slices.Clone(lan)
+	s.hasLAN = true
+	return nil
+}
+
+func (s *Session) interfacePrefixes() ([]netip.Prefix, error) {
+	if s.InterfacePrefixes != nil {
+		return s.InterfacePrefixes(s.Config.TUN)
+	}
+	return hostInterfacePrefixes(s.Config.TUN)
+}
+
+func hostInterfacePrefixes(tun string) ([]netip.Prefix, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Prefix
+	for _, i := range ifs {
+		if i.Flags&net.FlagLoopback != 0 || i.Flags&net.FlagUp == 0 || i.Name == tun {
+			continue
+		}
+		addrs, err := i.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				if p, err := netip.ParsePrefix(n.String()); err == nil {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // Detach removes the resolver settings and the routing. The kill switch

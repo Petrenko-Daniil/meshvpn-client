@@ -30,7 +30,6 @@ $ nft -f -
   | 	chain output {
   | 		type filter hook output priority filter; policy drop;
   | 		oifname "lo" accept
-  | 		ct direction reply ct state established,related accept
   | 		meta mark 0x00004d56 ip daddr . meta l4proto . th dport @endpoints4 accept
   | 		meta mark 0x00004d56 ip6 daddr . meta l4proto . th dport @endpoints6 accept
   | 		meta mark 0x00004d57 meta l4proto { tcp, udp } th dport 853 counter name "dns_blocked" drop
@@ -44,6 +43,7 @@ $ nft -f -
   | 		oifname "mvtun0" accept
   | 		ct status dnat ip daddr 198.18.0.3 meta l4proto { tcp, udp } th dport 53 accept
   | 		meta l4proto { tcp, udp } th dport { 53, 853 } counter name "dns_blocked" drop
+  | 		ct direction reply ct state established,related ct mark & 0x00004d59 == 0x00004d59 ip daddr @lan4 accept
   | 		ip daddr @lan4 accept
   | 		ip6 daddr @lan6 accept
   | 		counter name "leaked" drop
@@ -71,6 +71,15 @@ $ nft -f -
   | 	chain dns_guard {
   | 		type filter hook postrouting priority filter; policy accept;
   | 		ip daddr 198.18.0.3 oifname != "mvtun0" counter name "dns_blocked" drop
+  | 	}
+  | 
+  | 	chain input {
+  | 		type filter hook input priority filter; policy accept;
+  | 		iifname "lo" accept
+  | 		iifname "mvtun0" accept
+  | 		meta l4proto { tcp, udp } th dport { 53, 853 } accept
+  | 		ip saddr @lan4 ct state new tcp flags & (fin|syn|rst|ack) == syn ct mark set ct mark | 0x00004d59
+  | 		ip saddr @lan4 ct state new meta l4proto udp ct mark set ct mark | 0x00004d59
   | 	}
   | }
 $ ip -4 -force -batch -

@@ -19,9 +19,12 @@
 //     before the engine dials a new entry;
 //   - DHCPv4/DHCPv6 and IPv6 neighbour discovery, to keep the link up;
 //   - the LAN allow-list, if the policy enables it;
-//   - with AllowInboundReplies, replies to connections that a peer opened
-//     to this host (SSH from the LAN keeps working; nothing this host
-//     initiates can pass this way).
+//   - with AllowInboundReplies, replies to new inbound connections from
+//     the LAN allow-list (and from explicit InboundPorts, pure TCP SYN
+//     only). An input chain tags those new flows with a conntrack mark,
+//     and output accepts only replies carrying that mark (after the DNS
+//     and IPv6 blocks), so mid-stream pickups, expired UDP flows, non-LAN
+//     peers, and IPv6 under IPv6Block cannot bypass the kill switch.
 //
 // With DNSRedirect, DNS (port 53) that the host sends anywhere but loopback
 // is rewritten (DNAT) to that address inside the TUN, where the engine
@@ -62,6 +65,11 @@ import (
 
 // DefaultTable is the name of the nft table (family inet) the agent owns.
 const DefaultTable = "meshvpn_client"
+
+// inboundCTMark tags conntrack entries created by allowed inbound connections
+// (new pure-SYN TCP or UDP from the LAN allow-list, or pure-SYN TCP to
+// InboundPorts) so output accepts replies only for those flows.
+const inboundCTMark = 0x4d59
 
 // Counter names exposed by the rendered table.
 const (
@@ -130,11 +138,21 @@ type Config struct {
 	AllowLAN bool
 	// LAN overrides DefaultLAN when AllowLAN is set.
 	LAN []netip.Prefix
+	// DynamicLAN keeps lan4/lan6 sets (and their rules) empty instead of
+	// falling back to DefaultLAN when AllowLAN is true and LAN is empty,
+	// so UpdateLAN can populate them later (e.g. after boot DHCP).
+	DynamicLAN bool
 	// IPv6 is the IPv6 policy.
 	IPv6 IPv6Mode
-	// AllowInboundReplies accepts packets in the reply direction of
-	// connections opened from outside (ct direction reply).
+	// AllowInboundReplies accepts replies to new inbound connections from
+	// the LAN allow-list (and from InboundPorts, if set). Non-LAN peers
+	// and IPv6 under IPv6Block are not marked or accepted by default.
 	AllowInboundReplies bool
+	// InboundPorts optionally lists TCP ports that may receive new inbound
+	// connections (pure TCP SYN only) from outside the LAN allow-list when
+	// AllowInboundReplies is true (e.g. 22 for SSH). Ports 0, 53, and 853
+	// are rejected.
+	InboundPorts []uint16
 	// DNSRedirect, if valid, is an IPv4 address inside the TUN that all
 	// port-53 DNS of this host (except to loopback and from marked sockets)
 	// is redirected to.
@@ -177,26 +195,22 @@ func (c Config) normalize() (Config, error) {
 	c.Endpoints = eps
 	if c.AllowLAN {
 		lan := c.LAN
-		if len(lan) == 0 {
+		if len(lan) == 0 && !c.DynamicLAN {
 			lan = DefaultLAN
 		}
-		norm := make([]netip.Prefix, 0, len(lan))
-		for _, p := range lan {
-			if !p.IsValid() {
-				return c, fmt.Errorf("killswitch: invalid LAN prefix %v", p)
-			}
-			norm = append(norm, p.Masked())
+		norm, err := normalizeLAN(lan)
+		if err != nil {
+			return c, err
 		}
-		slices.SortFunc(norm, func(a, b netip.Prefix) int {
-			if r := a.Addr().Compare(b.Addr()); r != 0 {
-				return r
-			}
-			return a.Bits() - b.Bits()
-		})
-		c.LAN = slices.Compact(norm)
+		c.LAN = norm
 	} else {
 		c.LAN = nil
 	}
+	ports, err := normalizeInboundPorts(c.InboundPorts)
+	if err != nil {
+		return c, err
+	}
+	c.InboundPorts = ports
 	if c.DNSRedirect.IsValid() && (!c.DNSRedirect.Is4() || c.DNSRedirect.IsUnspecified()) {
 		return c, fmt.Errorf("killswitch: DNS redirect %v must be a unicast IPv4 address", c.DNSRedirect)
 	}
@@ -213,6 +227,50 @@ func (c Config) normalize() (Config, error) {
 		return c, fmt.Errorf("killswitch: invalid IPv6 mode %d", c.IPv6)
 	}
 	return c, nil
+}
+
+func normalizeLAN(in []netip.Prefix) ([]netip.Prefix, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	norm := make([]netip.Prefix, 0, len(in))
+	for _, p := range in {
+		if !p.IsValid() {
+			return nil, fmt.Errorf("killswitch: invalid LAN prefix %v", p)
+		}
+		norm = append(norm, p.Masked())
+	}
+	slices.SortFunc(norm, func(a, b netip.Prefix) int {
+		if r := a.Addr().Compare(b.Addr()); r != 0 {
+			return r
+		}
+		return a.Bits() - b.Bits()
+	})
+	// Drop duplicates and prefixes already covered by a broader prefix so
+	// nftables interval sets never fail with an overlap error.
+	out := make([]netip.Prefix, 0, len(norm))
+	for _, p := range norm {
+		if len(out) > 0 && out[len(out)-1].Bits() <= p.Bits() && out[len(out)-1].Contains(p.Addr()) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func normalizeInboundPorts(in []uint16) ([]uint16, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]uint16, 0, len(in))
+	for _, p := range in {
+		if p == 0 || p == 53 || p == 853 {
+			return nil, fmt.Errorf("killswitch: invalid inbound port %d", p)
+		}
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 func normalizeEndpoints(in []Endpoint) ([]Endpoint, error) {
@@ -281,6 +339,7 @@ func Render(cfg Config) (string, error) {
 		w("\tcounter %s {}", CounterMonitor)
 	}
 	w("")
+	inboundActive := c.AllowInboundReplies && (c.AllowLAN || len(c.InboundPorts) > 0)
 	v4, v6 := splitEndpoints(c.Endpoints)
 	writeSet(w, "endpoints4", "ipv4_addr . inet_proto . inet_service", "", endpointElems(v4))
 	writeSet(w, "endpoints6", "ipv6_addr . inet_proto . inet_service", "", endpointElems(v6))
@@ -288,6 +347,13 @@ func Render(cfg Config) (string, error) {
 		l4, l6 := splitPrefixes(c.LAN)
 		writeSet(w, "lan4", "ipv4_addr", "interval", l4)
 		writeSet(w, "lan6", "ipv6_addr", "interval", l6)
+	}
+	if inboundActive && len(c.InboundPorts) > 0 {
+		elems := make([]string, len(c.InboundPorts))
+		for i, p := range c.InboundPorts {
+			elems[i] = fmt.Sprintf("%d", p)
+		}
+		writeSet(w, "inbound_ports", "inet_service", "", elems)
 	}
 
 	markMatch := ""
@@ -302,9 +368,6 @@ func Render(cfg Config) (string, error) {
 	if c.MonitorMark != 0 {
 		// Before every drop, the DNS and IPv6 blocks included.
 		w("\t\tmeta mark 0x%08x counter name %q accept", c.MonitorMark, CounterMonitor)
-	}
-	if c.AllowInboundReplies {
-		w("\t\tct direction reply ct state established,related accept")
 	}
 	w("\t\t%sip daddr . meta l4proto . th dport @endpoints4 accept", markMatch)
 	w("\t\t%sip6 daddr . meta l4proto . th dport @endpoints6 accept", markMatch)
@@ -329,6 +392,17 @@ func Render(cfg Config) (string, error) {
 		w("\t\tct status dnat ip daddr %s meta l4proto { tcp, udp } th dport 53 accept", c.DNSRedirect)
 	}
 	w("\t\tmeta l4proto { tcp, udp } th dport { 53, 853 } counter name %q drop", CounterDNSBlocked)
+	if inboundActive {
+		ctMatch := fmt.Sprintf("ct direction reply ct state established,related ct mark & 0x%08x == 0x%08x", inboundCTMark, inboundCTMark)
+		if len(c.InboundPorts) > 0 {
+			w("\t\t%s accept", ctMatch)
+		} else {
+			w("\t\t%s ip daddr @lan4 accept", ctMatch)
+			if c.IPv6 == IPv6Tunnel {
+				w("\t\t%s ip6 daddr @lan6 accept", ctMatch)
+			}
+		}
+	}
 	if c.AllowLAN {
 		w("\t\tip daddr @lan4 accept")
 		w("\t\tip6 daddr @lan6 accept")
@@ -376,6 +450,34 @@ func Render(cfg Config) (string, error) {
 		w("\tchain dns_guard {")
 		w("\t\ttype filter hook postrouting priority filter; policy accept;")
 		w("\t\tip daddr %s oifname != %s counter name %q drop", c.DNSRedirect, tun, CounterDNSBlocked)
+		w("\t}")
+	}
+	if inboundActive {
+		w("")
+		// Tag only genuinely new inbound flows from the LAN allow-list
+		// (pure TCP SYN or UDP) and explicit InboundPorts (pure TCP SYN)
+		// so mid-stream pickups (nf_conntrack_tcp_loose=1), expired UDP
+		// flows, non-LAN peers, and IPv6 under IPv6Block are never marked.
+		w("\tchain input {")
+		w("\t\ttype filter hook input priority filter; policy accept;")
+		w("\t\tiifname \"lo\" accept")
+		w("\t\tiifname %s accept", tun)
+		w("\t\tmeta l4proto { tcp, udp } th dport { 53, 853 } accept")
+		markStmt := fmt.Sprintf("ct mark set ct mark | 0x%08x", inboundCTMark)
+		if c.AllowLAN {
+			w("\t\tip saddr @lan4 ct state new tcp flags & (fin|syn|rst|ack) == syn %s", markStmt)
+			w("\t\tip saddr @lan4 ct state new meta l4proto udp %s", markStmt)
+			if c.IPv6 == IPv6Tunnel {
+				w("\t\tip6 saddr @lan6 ct state new tcp flags & (fin|syn|rst|ack) == syn %s", markStmt)
+				w("\t\tip6 saddr @lan6 ct state new meta l4proto udp %s", markStmt)
+			}
+		}
+		if len(c.InboundPorts) > 0 {
+			w("\t\tmeta nfproto ipv4 tcp dport @inbound_ports ct state new tcp flags & (fin|syn|rst|ack) == syn %s", markStmt)
+			if c.IPv6 == IPv6Tunnel {
+				w("\t\tmeta nfproto ipv6 tcp dport @inbound_ports ct state new tcp flags & (fin|syn|rst|ack) == syn %s", markStmt)
+			}
+		}
 		w("\t}")
 	}
 	w("}")
@@ -463,6 +565,33 @@ func RenderUpdate(table string, endpoints []Endpoint) (string, error) {
 	return b.String(), nil
 }
 
+// RenderUpdateLAN returns the nft script that atomically swaps the lan4 and
+// lan6 sets of an installed table without touching endpoints or other rules.
+func RenderUpdateLAN(table string, lan []netip.Prefix) (string, error) {
+	if table == "" {
+		table = DefaultTable
+	}
+	if !tableRe.MatchString(table) {
+		return "", fmt.Errorf("killswitch: invalid table name %q", table)
+	}
+	norm, err := normalizeLAN(lan)
+	if err != nil {
+		return "", err
+	}
+	l4, l6 := splitPrefixes(norm)
+	var b strings.Builder
+	for _, s := range []struct {
+		name  string
+		elems []string
+	}{{"lan4", l4}, {"lan6", l6}} {
+		fmt.Fprintf(&b, "flush set inet %s %s\n", table, s.name)
+		if len(s.elems) > 0 {
+			fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, s.name, strings.Join(s.elems, ", "))
+		}
+	}
+	return b.String(), nil
+}
+
 // KillSwitch installs and maintains the table through a Runner.
 type KillSwitch struct {
 	Runner sysexec.Runner
@@ -498,6 +627,20 @@ func (k KillSwitch) Update(ctx context.Context, table string, endpoints []Endpoi
 	}
 	if _, err := k.Runner.Run(ctx, script, k.nft(), "-f", "-"); err != nil {
 		return fmt.Errorf("killswitch: update: %w", err)
+	}
+	return nil
+}
+
+// UpdateLAN atomically replaces the lan4 and lan6 sets of an installed table.
+// The table must have been applied with AllowLAN (and DynamicLAN if LAN was
+// initially empty).
+func (k KillSwitch) UpdateLAN(ctx context.Context, table string, lan []netip.Prefix) error {
+	script, err := RenderUpdateLAN(table, lan)
+	if err != nil {
+		return err
+	}
+	if _, err := k.Runner.Run(ctx, script, k.nft(), "-f", "-"); err != nil {
+		return fmt.Errorf("killswitch: update lan: %w", err)
 	}
 	return nil
 }
