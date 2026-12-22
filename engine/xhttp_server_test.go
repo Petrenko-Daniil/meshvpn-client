@@ -332,7 +332,7 @@ func startXrayXHTTPClient(t *testing.T, bin string, s *xsServer, mode string) *x
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		_ = logf.Close()
-		t.Skipf("cannot start xray: %v", err)
+		skipOrFatalXray(t, "cannot start xray: %v", err)
 	}
 	var once sync.Once
 	kill := func() {

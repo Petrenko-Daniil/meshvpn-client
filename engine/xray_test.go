@@ -44,7 +44,18 @@ import (
 	"meshvpn.local/core/path"
 )
 
-const xrayVersion = "v26.11.9" // keep in sync with tools/fetch-xray.sh
+const (
+	xrayVersion    = "v26.11.9" // keep in sync with tools/fetch-xray.sh
+	envRequireXray = "MESHVPN_REQUIRE_XRAY"
+)
+
+func skipOrFatalXray(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv(envRequireXray) == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
 
 func xrayBinary(t *testing.T) string {
 	t.Helper()
@@ -55,13 +66,13 @@ func xrayBinary(t *testing.T) string {
 	if cache == "" {
 		dir, err := os.UserCacheDir()
 		if err != nil {
-			t.Skipf("Xray %s unavailable: no cache dir (%v); set MESHVPN_XRAY", xrayVersion, err)
+			skipOrFatalXray(t, "Xray %s unavailable: no cache dir (%v); set MESHVPN_XRAY", xrayVersion, err)
 		}
 		cache = filepath.Join(dir, "meshvpn")
 	}
 	bin := filepath.Join(cache, "xray-"+xrayVersion, "xray")
 	if _, err := os.Stat(bin); err != nil { //nolint:gosec // test-only cache path
-		t.Skipf("Xray %s unavailable (%v): run tools/fetch-xray.sh (make check does) or set MESHVPN_XRAY", xrayVersion, err)
+		skipOrFatalXray(t, "Xray %s unavailable (%v): run tools/fetch-xray.sh (make check does) or set MESHVPN_XRAY", xrayVersion, err)
 	}
 	return bin
 }
@@ -238,7 +249,7 @@ func startXray(t *testing.T, bin, uuid, sni string, target *realityCamo, ins []x
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		cancel()
-		t.Skipf("cannot start xray: %v", err)
+		skipOrFatalXray(t, "cannot start xray: %v", err)
 	}
 	t.Cleanup(func() {
 		cancel()
