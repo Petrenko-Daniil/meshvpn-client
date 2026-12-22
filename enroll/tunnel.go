@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -21,8 +22,9 @@ import (
 const ChannelTunnel = "tunnel"
 
 const (
-	tunnelInfoFile    = "tunnel.json"
-	tunnelInfoVersion = 1
+	tunnelInfoFile          = "tunnel.json"
+	tunnelInfoVersion       = 1
+	maxConnectResponseBytes = 64 << 10
 )
 
 // TunnelInfo advertises the running engine's control proxy (issue #19): a
@@ -156,15 +158,18 @@ func DialHTTPConnect(ctx context.Context, base func(ctx context.Context, network
 	defer stop()
 
 	req := "CONNECT " + addr + " HTTP/1.1\r\nHost: " + addr + "\r\n"
+	var basicAuth string
 	if user != "" || pass != "" {
-		req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)) + "\r\n"
+		basicAuth = base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		req += "Proxy-Authorization: Basic " + basicAuth + "\r\n"
 	}
 	req += "\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("tunnel proxy %s: %w", proxy, err)
 	}
-	br := bufio.NewReader(conn)
+	capR := &cappedReader{r: conn, remaining: maxConnectResponseBytes}
+	br := bufio.NewReader(capR)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		_ = conn.Close()
@@ -173,8 +178,13 @@ func DialHTTPConnect(ctx context.Context, base func(ctx context.Context, network
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return nil, fmt.Errorf("tunnel proxy %s: CONNECT %s: %s", proxy, addr, resp.Status)
+		status := sanitizeServerText(resp.Status, basicAuth)
+		if pass != "" {
+			status = sanitizeServerText(status, pass)
+		}
+		return nil, fmt.Errorf("tunnel proxy %s: CONNECT %s: %s", proxy, addr, status)
 	}
+	capR.disabled = true
 	if !stop() {
 		_ = conn.Close()
 		return nil, ctx.Err()
@@ -184,6 +194,29 @@ func DialHTTPConnect(ctx context.Context, base func(ctx context.Context, network
 		return &bufferedConn{Conn: conn, r: br}, nil
 	}
 	return conn, nil
+}
+
+// cappedReader bounds the number of bytes read while parsing an HTTP CONNECT
+// response header, then passes reads through unrestricted once disabled.
+type cappedReader struct {
+	r         io.Reader
+	remaining int
+	disabled  bool
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.disabled {
+		return c.r.Read(p)
+	}
+	if c.remaining <= 0 {
+		return 0, fmt.Errorf("CONNECT response exceeds %d-byte limit", maxConnectResponseBytes)
+	}
+	if len(p) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= n
+	return n, err
 }
 
 // bufferedConn returns bytes the CONNECT response reader read ahead.

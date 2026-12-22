@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,6 +30,8 @@ import (
 const (
 	cborContentType        = "application/cbor"
 	maxHealthResponseBytes = 64 << 10
+	maxErrorResponseBytes  = 64 << 10
+	maxErrorTextBytes      = 256
 )
 
 // AuthorityError is a non-200 HTTP error returned by an authority endpoint.
@@ -51,7 +54,8 @@ func (e *AuthorityError) Error() string {
 
 // AuthorityClient speaks the v1 authority HTTPS/CBOR protocol (ADR-0031).
 type AuthorityClient struct {
-	// Timeout bounds each HTTP request. Defaults to 30s per ADR-0031 §6.1.
+	// Timeout bounds each HTTP request. When zero, ADR-0031 §6.1 per-endpoint
+	// defaults apply: 15s for Health and GetBundleChallenge, 30s for GetBundle.
 	Timeout time.Duration
 	// RootCAs optionally overrides system CAs for WebPKI authorities (tests).
 	RootCAs *x509.CertPool
@@ -66,9 +70,14 @@ type AuthorityClient struct {
 
 // NewAuthorityClient creates an AuthorityClient with ADR-0031 default timeouts.
 func NewAuthorityClient() *AuthorityClient {
-	return &AuthorityClient{
-		Timeout: time.Duration(csync.DefaultSyncOpsTimeoutMs) * time.Millisecond,
+	return &AuthorityClient{}
+}
+
+func (c *AuthorityClient) requestTimeout() time.Duration {
+	if c != nil && c.Timeout > 0 {
+		return c.Timeout
 	}
+	return time.Duration(csync.DefaultRequestTimeoutMs) * time.Millisecond
 }
 
 func (c *AuthorityClient) timeout() time.Duration {
@@ -137,7 +146,7 @@ func (c *AuthorityClient) TLSConfigFor(a Authority) (*tls.Config, error) {
 	return nil, errors.New("authority TLS authentication not configured")
 }
 
-func (c *AuthorityClient) httpClient(a Authority) (*http.Client, error) {
+func (c *AuthorityClient) httpClient(a Authority, reqTimeout time.Duration) (*http.Client, error) {
 	tlsCfg, err := c.TLSConfigFor(a)
 	if err != nil {
 		return nil, err
@@ -145,13 +154,17 @@ func (c *AuthorityClient) httpClient(a Authority) (*http.Client, error) {
 	tr := &http.Transport{
 		DialContext:           c.DialContext,
 		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+		TLSHandshakeTimeout:   min(10*time.Second, reqTimeout),
+		ResponseHeaderTimeout: min(15*time.Second, reqTimeout),
 		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   c.timeout(),
+		Timeout:   reqTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}, nil
 }
 
@@ -167,20 +180,33 @@ func endpointURL(base, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	u.User = nil
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String(), nil
 }
 
+func safeAuthorityURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 // Health calls GET /v1/health on authority a (spec/proto/authority/README.md §4.6).
 func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.HealthResponse, error) {
-	hc, err := c.httpClient(a)
+	hc, err := c.httpClient(a, c.requestTimeout())
 	if err != nil {
 		return nil, err
 	}
 	defer hc.CloseIdleConnections()
 
+	safeURL := safeAuthorityURL(a.URL)
 	target, err := endpointURL(a.URL, csync.PathHealth)
 	if err != nil {
 		return nil, err
@@ -193,20 +219,23 @@ func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.Healt
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s health: %w", a.URL, err)
+		return nil, fmt.Errorf("authority %s health: %w", safeURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := readBounded(resp.Body, maxHealthResponseBytes)
-	if err != nil {
-		return nil, fmt.Errorf("authority %s health: %w", a.URL, err)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+		return nil, readAuthorityError(safeURL, resp, "")
+	}
+	if err := checkCBORContentType(resp.Header, ""); err != nil {
+		return nil, fmt.Errorf("authority %s health: %w", safeURL, err)
+	}
+	body, err := readResponseBody(resp, maxHealthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("authority %s health: %w", safeURL, err)
 	}
 	out, err := csync.DecodeHealthResponse(body)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s health decode: %w", a.URL, err)
+		return nil, fmt.Errorf("authority %s health decode: %w", safeURL, err)
 	}
 	return out, nil
 }
@@ -217,7 +246,7 @@ func (c *AuthorityClient) GetBundleChallenge(ctx context.Context, a Authority, r
 	if req == nil {
 		return nil, errors.New("enroll: nil GetBundleChallengeRequest")
 	}
-	hc, err := c.httpClient(a)
+	hc, err := c.httpClient(a, c.requestTimeout())
 	if err != nil {
 		return nil, err
 	}
@@ -233,11 +262,15 @@ func (c *AuthorityClient) postChallenge(ctx context.Context, hc *http.Client, a 
 	if len(reqBytes) > csync.MaxGetBundleChallengeRequestBytes {
 		return nil, fmt.Errorf("enroll: GetBundleChallengeRequest exceeds %d bytes", csync.MaxGetBundleChallengeRequestBytes)
 	}
+	safeURL := safeAuthorityURL(a.URL)
 	target, err := endpointURL(a.URL, csync.PathGetBundleChallenge)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(reqBytes))
+	// Apply the spec §6.1 challenge timeout even when reusing hc from GetBundleWithPoP.
+	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout())
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(reqBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -249,20 +282,23 @@ func (c *AuthorityClient) postChallenge(ctx context.Context, hc *http.Client, a 
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s challenge: %w", a.URL, err)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s challenge", safeURL), err, bearerToken)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := readBounded(resp.Body, csync.MaxGetBundleChallengeResponseBytes)
-	if err != nil {
-		return nil, fmt.Errorf("authority %s challenge: %w", a.URL, err)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+		return nil, readAuthorityError(safeURL, resp, bearerToken)
+	}
+	if err := checkCBORContentType(resp.Header, bearerToken); err != nil {
+		return nil, fmt.Errorf("authority %s challenge: %w", safeURL, err)
+	}
+	body, err := readResponseBody(resp, csync.MaxGetBundleChallengeResponseBytes)
+	if err != nil {
+		return nil, wrapRedacted(fmt.Sprintf("authority %s challenge", safeURL), err, bearerToken)
 	}
 	out, err := csync.DecodeGetBundleChallengeResponse(body)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s decode GetBundleChallengeResponse: %w", a.URL, err)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s decode GetBundleChallengeResponse", safeURL), err, bearerToken)
 	}
 	return out, nil
 }
@@ -273,7 +309,7 @@ func (c *AuthorityClient) GetBundle(ctx context.Context, a Authority, req *csync
 	if req == nil {
 		return nil, errors.New("enroll: nil GetBundleRequest")
 	}
-	hc, err := c.httpClient(a)
+	hc, err := c.httpClient(a, c.timeout())
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +326,7 @@ func (c *AuthorityClient) postBundle(ctx context.Context, hc *http.Client, a Aut
 		return nil, fmt.Errorf("enroll: GetBundleRequest exceeds %d bytes", csync.MaxGetBundleRequestBytes)
 	}
 
+	safeURL := safeAuthorityURL(a.URL)
 	target, err := endpointURL(a.URL, csync.PathGetBundle)
 	if err != nil {
 		return nil, err
@@ -306,20 +343,23 @@ func (c *AuthorityClient) postBundle(ctx context.Context, hc *http.Client, a Aut
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s: %w", a.URL, err)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s", safeURL), err, bearerToken)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := readBounded(resp.Body, csync.MaxGetBundleResponseBytes)
-	if err != nil {
-		return nil, fmt.Errorf("authority %s: %w", a.URL, err)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAuthorityError(a.URL, resp.StatusCode, body)
+		return nil, readAuthorityError(safeURL, resp, bearerToken)
+	}
+	if err := checkCBORContentType(resp.Header, bearerToken); err != nil {
+		return nil, fmt.Errorf("authority %s: %w", safeURL, err)
+	}
+	body, err := readResponseBody(resp, csync.MaxGetBundleResponseBytes)
+	if err != nil {
+		return nil, wrapRedacted(fmt.Sprintf("authority %s", safeURL), err, bearerToken)
 	}
 	out, err := csync.DecodeGetBundleResponse(body)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s decode GetBundleResponse: %w", a.URL, err)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s decode GetBundleResponse", safeURL), err, bearerToken)
 	}
 	return out, nil
 }
@@ -336,12 +376,13 @@ func (c *AuthorityClient) GetBundleWithPoP(ctx context.Context, a Authority, req
 	if len(deviceSK) != crypto.BoxKeySize {
 		return nil, fmt.Errorf("enroll: %w", crypto.ErrBoxKeySize)
 	}
-	hc, err := c.httpClient(a)
+	hc, err := c.httpClient(a, c.timeout())
 	if err != nil {
 		return nil, err
 	}
 	defer hc.CloseIdleConnections()
 
+	safeURL := safeAuthorityURL(a.URL)
 	chReq := &csync.GetBundleChallengeRequest{
 		Version:   csync.ProtocolVersion,
 		NetworkID: req.NetworkID,
@@ -365,7 +406,7 @@ func (c *AuthorityClient) GetBundleWithPoP(ctx context.Context, a Authority, req
 		}
 		proof, err := pop.BuildProof(deviceSK, chResp.Box, chResp.ChallengeID, chResp.ExpiresAt, binding)
 		if err != nil {
-			return nil, fmt.Errorf("authority %s pop challenge open/prove: %w", a.URL, err)
+			return nil, wrapRedacted(fmt.Sprintf("authority %s pop challenge open/prove", safeURL), err, bearerToken)
 		}
 		reqWithPop := *req
 		reqWithPop.Pop = &csync.BundlePop{
@@ -385,6 +426,33 @@ func (c *AuthorityClient) GetBundleWithPoP(ctx context.Context, a Authority, req
 	return nil, errors.New("enroll: pop retry exhausted")
 }
 
+func isCBORContentType(h http.Header) bool {
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	return err == nil && mediaType == cborContentType
+}
+
+func checkCBORContentType(h http.Header, secret string) error {
+	if isCBORContentType(h) {
+		return nil
+	}
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		return fmt.Errorf("missing Content-Type (expected %s)", cborContentType)
+	}
+	return fmt.Errorf("unexpected Content-Type %q (expected %s)", sanitizeServerText(ct, secret), cborContentType)
+}
+
+func readResponseBody(resp *http.Response, limit int64) ([]byte, error) {
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("response content-length %d exceeds %d-byte limit", resp.ContentLength, limit)
+	}
+	return readBounded(resp.Body, limit)
+}
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
@@ -396,18 +464,60 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-func parseAuthorityError(rawURL string, status int, body []byte) error {
+func readAuthorityError(safeURL string, resp *http.Response, secret string) error {
+	if !isCBORContentType(resp.Header) || resp.ContentLength > maxErrorResponseBytes {
+		return &AuthorityError{URL: safeURL, HTTPStatus: resp.StatusCode}
+	}
+	body, err := readBounded(resp.Body, maxErrorResponseBytes)
+	if err != nil {
+		return &AuthorityError{URL: safeURL, HTTPStatus: resp.StatusCode}
+	}
+	return parseAuthorityError(safeURL, resp.StatusCode, body, secret)
+}
+
+func parseAuthorityError(rawURL string, status int, body []byte, secret string) error {
 	ae := &AuthorityError{URL: rawURL, HTTPStatus: status}
 	if len(body) > 0 {
 		if er, err := csync.DecodeErrorResponse(body); err == nil {
-			ae.Code = er.Code
-			ae.Detail = er.Detail
+			ae.Code = sanitizeServerText(er.Code, secret)
+			ae.Detail = sanitizeServerText(er.Detail, secret)
 			if ae.Detail == "" {
-				ae.Detail = er.Message
+				ae.Detail = sanitizeServerText(er.Message, secret)
 			}
 		}
 	}
 	return ae
+}
+
+func sanitizeServerText(s, secret string) string {
+	if s == "" {
+		return ""
+	}
+	if secret != "" && strings.Contains(s, secret) {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxErrorTextBytes))
+	for i := 0; i < len(s); i++ {
+		if b.Len() >= maxErrorTextBytes {
+			b.WriteString("...")
+			break
+		}
+		ch := s[i]
+		if ch < 0x20 || ch == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+func wrapRedacted(prefix string, err error, secret string) error {
+	if secret != "" && strings.Contains(err.Error(), secret) {
+		return fmt.Errorf("%s: %s", prefix, strings.ReplaceAll(err.Error(), secret, "[REDACTED]"))
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 // UpdateStatus describes the outcome of a bundle update check.
@@ -617,6 +727,7 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 // A local failure (saving state) is returned as fatal and ends the update.
 func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s *State, req *csync.GetBundleRequest, local *bundle.Local, key *DeviceKey, isEnroll bool) (res *UpdateResult, errs []error, fatal error) {
 	for _, auth := range s.Authorities {
+		safeURL := safeAuthorityURL(auth.URL)
 		resp, err := client.GetBundleWithPoP(ctx, auth, req, s.BundleToken, key.Private[:])
 		if err != nil {
 			errs = append(errs, err)
@@ -624,11 +735,11 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 		}
 		switch resp.Status {
 		case csync.BundleStale:
-			errs = append(errs, fmt.Errorf("authority %s: stale (behind local state)", auth.URL))
+			errs = append(errs, fmt.Errorf("authority %s: stale (behind local state)", safeURL))
 			continue
 		case csync.BundleNotModified:
 			if local == nil || !m.Store.HasActiveBundle() {
-				errs = append(errs, fmt.Errorf("authority %s: returned not_modified with no local bundle", auth.URL))
+				errs = append(errs, fmt.Errorf("authority %s: returned not_modified with no local bundle", safeURL))
 				continue
 			}
 			if isEnroll {
@@ -640,7 +751,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 			}
 			return &UpdateResult{
 				Status:       UpdateNotModified,
-				AuthorityURL: auth.URL,
+				AuthorityURL: safeURL,
 				Seq:          local.Seq,
 				BundleHash:   local.BundleHash,
 				ChainHead:    local.Chain[len(local.Chain)-1],
@@ -648,7 +759,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 		case csync.BundleOK:
 			inst, vErr := m.installLocked(resp.Bundle, s, key, resp.OpsDigest, isEnroll)
 			if vErr != nil {
-				errs = append(errs, fmt.Errorf("authority %s: bundle rejected: %w", auth.URL, vErr))
+				errs = append(errs, wrapRedacted(fmt.Sprintf("authority %s: bundle rejected", safeURL), vErr, s.BundleToken))
 				continue
 			}
 			status := UpdateUpdated
@@ -662,7 +773,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 			}
 			return &UpdateResult{
 				Status:       status,
-				AuthorityURL: auth.URL,
+				AuthorityURL: safeURL,
 				Seq:          inst.Seq,
 				BundleHash:   inst.BundleHash,
 				ChainHead:    inst.ChainHead,
@@ -670,7 +781,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				Verified:     inst.Verified,
 			}, nil, nil
 		default:
-			errs = append(errs, fmt.Errorf("authority %s: unexpected GetBundle status %d", auth.URL, resp.Status))
+			errs = append(errs, fmt.Errorf("authority %s: unexpected GetBundle status %d", safeURL, resp.Status))
 			continue
 		}
 	}
