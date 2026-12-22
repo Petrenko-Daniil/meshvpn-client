@@ -11,11 +11,14 @@ import (
 
 	"meshvpn.local/client/engine"
 	"meshvpn.local/client/engine/geosplit"
-	"meshvpn.local/client/platform/linux/session"
 )
 
 // DefaultGeoDir holds the operator's list overrides (docs/CLIENT.md §11.6).
 const DefaultGeoDir = "/etc/meshvpn/geo"
+
+// defaultDirectMark matches platform/linux/session.DefaultDirectMark so the
+// flag definition compiles without importing Linux session code on Android.
+const defaultDirectMark = 0x4d57
 
 // geoFlags are the geo-split flags of `meshvpn up`.
 type geoFlags struct {
@@ -34,7 +37,7 @@ func addGeoFlagsDefault(fs *flag.FlagSet, enabled bool) geoFlags {
 		enabled: fs.Bool("geo-split", enabled, "send Russian destinations (IP list + domain list) DIRECT, outside the tunnel; false tunnels everything"),
 		dir:     fs.String("geo-dir", DefaultGeoDir, "directory with list overrides "+geosplit.CIDRFile+" and "+geosplit.DomainFile+" (missing files: built-in lists); SIGHUP reloads them"),
 		dns:     fs.String("geo-dns", "77.88.8.8", "domestic resolver (IPv4, port 53) for names in the domain list, reached directly"),
-		mark:    fs.Uint("geo-mark", session.DefaultDirectMark, "fwmark of the engine's direct sockets; must differ from --mark"),
+		mark:    fs.Uint("geo-mark", defaultDirectMark, "fwmark of the engine's direct sockets; must differ from --mark"),
 	}
 }
 
@@ -102,12 +105,4 @@ func (s *geoSplit) engine() *engine.GeoSplitConfig {
 		return nil
 	}
 	return &engine.GeoSplitConfig{IPRuleSet: s.ipPath, DomainRuleSet: s.domPath, DirectMark: s.mark, DomesticDNS: s.dns}
-}
-
-// session fills the geo-split fields of the session config.
-func (s *geoSplit) session(c *session.Config) {
-	if s == nil {
-		return
-	}
-	c.DirectMark, c.DirectDNS = s.mark, s.dns
 }

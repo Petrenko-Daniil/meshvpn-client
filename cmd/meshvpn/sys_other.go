@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !android
 
 package main
 
@@ -81,7 +81,9 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 	if err != nil {
 		return nil, err
 	}
-	geo.session(&scfg)
+	if geo != nil {
+		scfg.DirectMark, scfg.DirectDNS = geo.mark, geo.dns
+	}
 	lockAttrs := []any{"table", killswitch.DefaultTable, "endpoints", len(scfg.Endpoints),
 		"lan", fmt.Sprint(scfg.LAN), "ipv6", "block"}
 	if scfg.MonitorMark != 0 {

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !android
 
 package main
 
@@ -6,8 +6,11 @@ import (
 	"flag"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"meshvpn.local/client/engine/geosplit"
 	"meshvpn.local/client/platform/linux/session"
 )
 
@@ -57,5 +60,28 @@ func TestMonitorMarkFlag(t *testing.T) {
 	// With geo-split off its mark is free.
 	if err := parseSysFlags(t, "--geo-split=false", "--monitor-mark", "0x4d57").validate(); err != nil {
 		t.Errorf("geo mark rejected with geo-split off: %v", err)
+	}
+}
+
+func TestGeoSessionWiring(t *testing.T) {
+	if defaultDirectMark != session.DefaultDirectMark {
+		t.Fatalf("defaultDirectMark=%#x, want session.DefaultDirectMark=%#x", defaultDirectMark, session.DefaultDirectMark)
+	}
+	t.Setenv("RUNTIME_DIRECTORY", t.TempDir())
+	over := t.TempDir()
+	if err := os.WriteFile(filepath.Join(over, geosplit.CIDRFile), []byte("198.51.100.0/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sf := parseSysFlags(t, "--geo-dir", over, "--geo-dns", "198.51.100.53")
+	if err := sf.validate(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := sf.newSystem(nil, nil, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := s.Session.(*session.Session).Config
+	if sc.DirectMark != session.DefaultDirectMark || sc.DirectDNS.String() != "198.51.100.53" {
+		t.Fatalf("session geo config: %+v", sc)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // Package killswitch renders and installs the client's nftables kill switch
 // (docs/CLIENT.md §11.1).
 //
@@ -54,6 +56,7 @@ import (
 	"slices"
 	"strings"
 
+	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/sysexec"
 )
 
@@ -109,14 +112,7 @@ func IPv6ModeFor(pathsCarryIPv6 bool) IPv6Mode {
 }
 
 // DefaultLAN is used when AllowLAN is set and LAN is empty.
-var DefaultLAN = []netip.Prefix{
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
-}
+var DefaultLAN = slices.Clone(platform.DefaultLAN)
 
 // Config describes the kill switch.
 type Config struct {

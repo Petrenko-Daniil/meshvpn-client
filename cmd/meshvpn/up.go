@@ -19,7 +19,6 @@ import (
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
 	"meshvpn.local/client/platform"
-	"meshvpn.local/client/platform/linux/session"
 	"meshvpn.local/client/telemetry"
 	"meshvpn.local/core/hlc"
 )
@@ -338,7 +337,7 @@ func parseLAN(v, tun string) ([]netip.Prefix, error) {
 	case "off", "":
 		return nil, nil
 	case "auto":
-		return session.LocalLAN(interfacePrefixes(tun)), nil
+		return platform.LocalLAN(interfacePrefixes(tun)), nil
 	}
 	var out []netip.Prefix
 	for _, f := range strings.Split(v, ",") {

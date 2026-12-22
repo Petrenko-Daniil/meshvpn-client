@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // Package routes sends all traffic into the TUN with fwmark-based policy
 // routing, except the engine's own outer sockets (docs/CLIENT.md §11.1).
 //

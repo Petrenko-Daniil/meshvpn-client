@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // Package dns points the system resolver at the tunnel (docs/CLIENT.md
 // §11.2).
 //

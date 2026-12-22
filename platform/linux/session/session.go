@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // Package session puts the leak-proof pieces of client/platform/linux
 // together in the order `meshvpn up` and `meshvpn down` need
 // (docs/CLIENT.md §11, §12):
@@ -18,10 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 	"time"
 
+	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/dns"
 	"meshvpn.local/client/platform/linux/killswitch"
 	"meshvpn.local/client/platform/linux/routes"
@@ -220,34 +222,10 @@ func isAbsentDeviceError(err error) bool {
 		strings.Contains(s, "no such file or directory")
 }
 
-// privateRanges bound the automatic LAN allow-list: a connected prefix is
-// allowed only inside them, so a public address on an interface never
-// opens its whole subnet.
-var privateRanges = killswitch.DefaultLAN
-
 // LocalLAN returns the masked prefixes of the given interface addresses
 // that lie in private or link-local ranges, sorted and deduplicated. The
 // caller passes the addresses of every interface except loopback and the
 // TUN.
 func LocalLAN(addrs []netip.Prefix) []netip.Prefix {
-	var out []netip.Prefix
-	for _, a := range addrs {
-		p := a.Masked()
-		if !p.IsValid() {
-			continue
-		}
-		for _, r := range privateRanges {
-			if r.Bits() <= p.Bits() && r.Contains(p.Addr()) {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	slices.SortFunc(out, func(a, b netip.Prefix) int {
-		if r := a.Addr().Compare(b.Addr()); r != 0 {
-			return r
-		}
-		return a.Bits() - b.Bits()
-	})
-	return slices.Compact(out)
+	return platform.LocalLAN(addrs)
 }

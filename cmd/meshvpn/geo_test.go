@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"meshvpn.local/client/engine/geosplit"
-	"meshvpn.local/client/platform/linux/session"
 )
 
 func parseGeo(t *testing.T, args ...string) geoFlags {
@@ -28,7 +27,9 @@ func TestSetupGeo(t *testing.T) {
 	t.Setenv("RUNTIME_DIRECTORY", run)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	off, err := setupGeo(parseGeo(t, "--geo-split=false"), session.DefaultMark, false, log)
+	const testOuterMark = 0x4d56
+
+	off, err := setupGeo(parseGeo(t, "--geo-split=false"), testOuterMark, false, log)
 	if err != nil || off != nil || off.engine() != nil {
 		t.Fatalf("disabled geo-split: %v %v", off, err)
 	}
@@ -37,23 +38,18 @@ func TestSetupGeo(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(over, geosplit.CIDRFile), []byte("198.51.100.0/24\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g, err := setupGeo(parseGeo(t, "--geo-dir", over, "--geo-dns", "198.51.100.53"), session.DefaultMark, false, log)
+	g, err := setupGeo(parseGeo(t, "--geo-dir", over, "--geo-dns", "198.51.100.53"), testOuterMark, false, log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ec := g.engine()
-	if ec.DirectMark != session.DefaultDirectMark || ec.DomesticDNS.String() != "198.51.100.53" ||
+	if ec.DirectMark != defaultDirectMark || ec.DomesticDNS.String() != "198.51.100.53" ||
 		ec.IPRuleSet != filepath.Join(run, "geo", geosplit.IPRuleSetFile) {
 		t.Fatalf("engine config %+v", ec)
 	}
 	b, err := os.ReadFile(ec.IPRuleSet)
 	if err != nil || string(b) != `{"rules":[{"ip_cidr":["198.51.100.0/24"]}],"version":3}` {
 		t.Fatalf("ip rule set %s %v", b, err)
-	}
-	var sc session.Config
-	g.session(&sc)
-	if sc.DirectMark != session.DefaultDirectMark || sc.DirectDNS != ec.DomesticDNS {
-		t.Fatalf("session %+v", sc)
 	}
 
 	// A broken override on reload keeps the previous files.
@@ -75,7 +71,7 @@ func TestSetupGeo(t *testing.T) {
 		{"--geo-dns", "127.0.0.53"},
 		{"--geo-dir", over}, // broken list fails the start
 	} {
-		if _, err := setupGeo(parseGeo(t, bad...), session.DefaultMark, false, log); err == nil {
+		if _, err := setupGeo(parseGeo(t, bad...), testOuterMark, false, log); err == nil {
 			t.Errorf("%v: want error", bad)
 		}
 	}
