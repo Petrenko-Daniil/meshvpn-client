@@ -29,6 +29,12 @@
    registers the `MeshVPN` Windows service (automatic start, 5 s restart on
    failure). Because no enrollment exists yet, the service is not started.
 
+   Upgrading a running service keeps the kill switch armed: the old service
+   is stopped with `service stop --keep-kill-switch` and removed without
+   `down`, and the new service takes the kill switch over when it starts.
+   If the upgrade stops midway, or no service is started afterwards, the
+   installer prints the recovery step; it is always `meshvpn.exe down`.
+
 4. Generate a device key and enroll with the invite sent by the operator:
 
    ```powershell

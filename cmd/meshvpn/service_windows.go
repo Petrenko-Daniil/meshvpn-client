@@ -22,10 +22,30 @@ import (
 
 const serviceTimeout = 60 * time.Second
 
+// keepKillSwitchMarker is a file in the data directory written by `meshvpn
+// service stop --keep-kill-switch` and `service uninstall --keep-kill-switch`
+// (the installer's upgrade path). While it exists, a Stop from the service
+// manager is handled like a system shutdown: `up` leaves the kill switch
+// armed instead of opening the network, so an upgrade never leaves the host
+// unprotected. The service removes the marker when it starts, so a leftover
+// marker cannot change a later user stop.
+const keepKillSwitchMarker = "keep-kill-switch"
+
+// stopSignal returns the signal `up` gets for a service manager stop. A user
+// Stop is a clean stop (SIGTERM, kill switch removed) unless the upgrade
+// marker is present; a system shutdown always keeps the kill switch armed.
+func stopSignal(reason service.StopReason, markerPresent bool) os.Signal {
+	if reason == service.StopShutdown || (reason == service.StopUser && markerPresent) {
+		return sigShutdown
+	}
+	return syscall.SIGTERM
+}
+
 // runAsService serves the service control manager when the process was
 // started by it: the configured arguments ("up ...") are dispatched as on
 // the command line, a Stop request is delivered to `up` as SIGTERM (a
-// clean stop), and the log goes to %ProgramData%\MeshVPN\meshvpn.log.
+// clean stop, or a kill-switch-keeping stop when the upgrade marker is set),
+// and the log goes to %ProgramData%\MeshVPN\meshvpn.log.
 // The state directory under %ProgramData% (and any configured --state-dir)
 // is created or tightened to SYSTEM and Administrators before opening files.
 func runAsService(args []string) (bool, int) {
@@ -37,6 +57,9 @@ func runAsService(args []string) (bool, int) {
 		_, _ = fmt.Fprintf(os.Stderr, "meshvpn service: %v\n", err)
 		return true, 1
 	}
+	// A new service run ends any upgrade hand-over: from now on a Stop
+	// is a user stop again.
+	_ = os.Remove(filepath.Join(data, keepKillSwitchMarker))
 	logw := io.Discard
 	if lf, err := os.OpenFile(filepath.Join(data, "meshvpn.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // fixed name in restricted data dir
 		defer func() { _ = lf.Close() }()
@@ -56,11 +79,8 @@ func runAsService(args []string) (bool, int) {
 		go func() {
 			select {
 			case reason := <-stop:
-				if reason == service.StopShutdown {
-					serviceStop <- sigShutdown
-				} else {
-					serviceStop <- syscall.SIGTERM
-				}
+				_, statErr := os.Stat(filepath.Join(data, keepKillSwitchMarker))
+				serviceStop <- stopSignal(reason, statErr == nil)
 			case <-done:
 			}
 		}()
@@ -79,12 +99,16 @@ func runAsService(args []string) (bool, int) {
 // cmdService manages the Windows service:
 //
 //	meshvpn service install [up flags...]
-//	meshvpn service uninstall
+//	meshvpn service uninstall [--keep-kill-switch]
 //	meshvpn service start
-//	meshvpn service stop
+//	meshvpn service stop [--keep-kill-switch]
+//
+// --keep-kill-switch is for the installer's upgrade: the kill switch stays
+// armed while the service is replaced, and the network is not opened until
+// the new service starts or `meshvpn down` runs.
 func cmdService(args []string, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: meshvpn service install [up flags...] | uninstall | start | stop")
+		return errors.New("usage: meshvpn service install [up flags...] | uninstall [--keep-kill-switch] | start | stop [--keep-kill-switch]")
 	}
 	switch args[0] {
 	case "install":
@@ -117,6 +141,22 @@ func cmdService(args []string, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stderr, "installed %s (automatic start); start it with `meshvpn service start`\n", service.DefaultName)
 		return nil
 	case "uninstall":
+		keep, err := keepKillSwitchArg(args[1:])
+		if err != nil {
+			return err
+		}
+		if keep {
+			// The service is stopped with the kill switch armed and
+			// nothing is removed: the new service takes the kill switch over
+			// when it starts (or `meshvpn down` opens the network).
+			if err := stopKeepingKillSwitch(func() error {
+				return service.Uninstall(service.DefaultName, serviceTimeout)
+			}); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(stderr, "service removed; the kill switch stays armed until the new service starts or `meshvpn down` runs")
+			return nil
+		}
 		if err := service.Uninstall(service.DefaultName, serviceTimeout); err != nil {
 			return err
 		}
@@ -128,9 +168,53 @@ func cmdService(args []string, stderr io.Writer) error {
 	case "start":
 		return service.Start(service.DefaultName, serviceTimeout)
 	case "stop":
+		keep, err := keepKillSwitchArg(args[1:])
+		if err != nil {
+			return err
+		}
+		if keep {
+			return stopKeepingKillSwitch(func() error {
+				return service.Stop(service.DefaultName, serviceTimeout)
+			})
+		}
 		return service.Stop(service.DefaultName, serviceTimeout)
 	}
 	return fmt.Errorf("unknown service command %q", args[0])
+}
+
+// keepKillSwitchArg parses the optional --keep-kill-switch of stop and
+// uninstall; any other argument is an error.
+func keepKillSwitchArg(args []string) (bool, error) {
+	keep := false
+	for _, a := range args {
+		switch a {
+		case "--keep-kill-switch", "-keep-kill-switch":
+			keep = true
+		default:
+			return false, fmt.Errorf("unexpected argument %q", a)
+		}
+	}
+	return keep, nil
+}
+
+// stopKeepingKillSwitch runs fn (a service stop) with the upgrade marker set,
+// so the running `up` keeps the kill switch armed. If fn fails, the marker is
+// removed again: a service that is still running then keeps user-stop
+// semantics.
+func stopKeepingKillSwitch(fn func() error) error {
+	data := dataDir()
+	if err := service.EnsureDir(data); err != nil {
+		return err
+	}
+	marker := filepath.Join(data, keepKillSwitchMarker)
+	if err := os.WriteFile(marker, []byte("upgrade: keep the kill switch armed\n"), 0o600); err != nil {
+		return fmt.Errorf("write upgrade marker: %w", err)
+	}
+	if err := fn(); err != nil {
+		_ = os.Remove(marker)
+		return err
+	}
+	return nil
 }
 
 // stateDirFromArgs extracts --state-dir (or -state-dir) from service `up`
