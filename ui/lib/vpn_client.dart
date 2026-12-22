@@ -43,12 +43,37 @@ enum VpnState {
       this == VpnState.degraded;
 }
 
+/// Visual state presented by the status screen, extending [VpnState] with
+/// freshness indicators for stale and missing status reports.
+enum VisualStatusKind {
+  starting,
+  connecting,
+  connected,
+  degraded,
+  noPath,
+  stopping,
+  stopped,
+  error,
+  stale,
+  missing,
+}
+
 /// Secret-free runtime status matching `statusReport` in
 /// `client/cmd/meshvpn/status.go` (`meshvpn status --json`).
 ///
 /// Only logical node IDs, transport profile IDs, lifecycle state, uptime, and
 /// sanitized error messages are represented.
 class VpnStatus {
+  /// Default threshold after which an active status report whose `updated_at`
+  /// timestamp has stopped advancing is treated as stale (`meshvpn` refreshes
+  /// `status.json` every 5 s in `waitForSignal`).
+  static const Duration defaultStaleThreshold = Duration(seconds: 30);
+
+  /// Returns whether [value] is null or represents Go's zero `time.Time`
+  /// (`0001-01-01T00:00:00Z`).
+  static bool isZeroTime(DateTime? value) =>
+      value == null || value.toUtc().year <= 1;
+
   const VpnStatus({
     this.state = 'stopped',
     this.mode = '',
@@ -131,6 +156,77 @@ class VpnStatus {
 
   /// Parsed enum form of [state].
   VpnState get vpnState => VpnState.fromWire(state);
+
+  /// Whether this report represents an absent `status.json` (no runtime data
+  /// recorded yet, matching `readStatus` returning `statusReport{State: "stopped"}`
+  /// on `os.ErrNotExist`).
+  bool get isMissing =>
+      !running &&
+      vpnState == VpnState.stopped &&
+      isZeroTime(updatedAt) &&
+      isZeroTime(startedAt) &&
+      (pid == null || pid! <= 0) &&
+      mode.isEmpty &&
+      pathId.isEmpty &&
+      server.isEmpty &&
+      exit.isEmpty &&
+      transport.isEmpty &&
+      pathState.isEmpty &&
+      lastError.isEmpty &&
+      (bundleSeq == null || bundleSeq! <= 0);
+
+  /// Elapsed time since [updatedAt], or `null` when [updatedAt] is unset/zero.
+  Duration? statusAge({required DateTime now}) {
+    if (isZeroTime(updatedAt)) {
+      return null;
+    }
+    final diff = now.toUtc().difference(updatedAt!.toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  /// Whether an active or running status report has stopped updating beyond
+  /// [threshold].
+  bool isStale({
+    required DateTime now,
+    Duration threshold = defaultStaleThreshold,
+  }) {
+    if (!running && vpnState == VpnState.stopped) {
+      return false;
+    }
+    final age = statusAge(now: now);
+    if (age == null) {
+      return false;
+    }
+    return age > threshold;
+  }
+
+  /// Resolves the prominent visual state, prioritizing errors, missing reports,
+  /// and stale active reports.
+  VisualStatusKind visualKind({
+    required DateTime now,
+    Duration staleThreshold = defaultStaleThreshold,
+  }) {
+    final parsed = vpnState;
+    if (parsed == VpnState.error) {
+      return VisualStatusKind.error;
+    }
+    if (isMissing) {
+      return VisualStatusKind.missing;
+    }
+    if (isStale(now: now, threshold: staleThreshold)) {
+      return VisualStatusKind.stale;
+    }
+    return switch (parsed) {
+      VpnState.starting => VisualStatusKind.starting,
+      VpnState.connecting => VisualStatusKind.connecting,
+      VpnState.connected => VisualStatusKind.connected,
+      VpnState.degraded => VisualStatusKind.degraded,
+      VpnState.noPath => VisualStatusKind.noPath,
+      VpnState.stopping => VisualStatusKind.stopping,
+      VpnState.stopped => VisualStatusKind.stopped,
+      VpnState.error => VisualStatusKind.error,
+    };
+  }
 
   /// Display form matching `formatStatus` in `client/cmd/meshvpn/status.go`.
   String get formattedPath {

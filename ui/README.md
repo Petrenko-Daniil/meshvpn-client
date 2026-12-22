@@ -6,8 +6,13 @@ dependencies.
 
 ## Current scope
 
-- Status screen showing lifecycle state, current path, transport/path metadata, uptime, last
-  error, and a **Connect / Disconnect** control.
+- Status screen with a dark theme and clear visual states (`connected`, `connecting`,
+  `starting`, `degraded`, `no_path`, `stopping`, `stopped`, `error`, plus `stale` and missing
+  status detection), key connection summary, last error, **Connect / Disconnect** control, and
+  a collapsible **Details** section showing all 14 `meshvpn status --json` fields.
+- English and Russian UI strings selected automatically from the system locale (pure Flutter
+  SDK `LocalizationsDelegate`, no extra pub packages).
+- Vector status glyphs drawn with `CustomPaint` (`uses-material-design: false`).
 - Abstract [`VpnClient`](lib/vpn_client.dart) interface and immutable `VpnStatus` model whose
   JSON field names match `meshvpn status --json` in `client/cmd/meshvpn/status.go`:
   `state`, `mode`, `pid`, `running`, `started_at`, `updated_at`, `uptime_seconds`, `path_id`,
