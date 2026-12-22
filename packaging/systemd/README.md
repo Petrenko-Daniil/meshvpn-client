@@ -71,6 +71,21 @@ Useful `install.sh` flags (mapped to real `meshvpn up` flags): `--lan auto|off|C
 `--no-inbound-replies`, `--tun NAME`, `--mark VAL`, `--log-level LEVEL`, `--no-start`,
 `--no-enable`, `--dry-run`, `--destdir DIR`.
 
+## Inbound SSH while `up` runs
+
+The kill switch cuts existing SSH sessions that it does not allow:
+
+- With `--lan auto` (default) only the private and link-local IPv4 subnets of
+  this host's own interfaces keep their sessions. The addresses are re-read
+  every 2 s, so a start before DHCP or a move to another network is picked up.
+- A peer in another subnet (behind a second router, a public address on the
+  local segment, CGNAT `100.64.0.0/10`) is cut. Add its subnet with
+  `--lan auto,10.20.0.0/16`; the host needs a specific route to it, the default
+  route leads into the tunnel.
+- SSH over IPv6 is cut: the paths carry no IPv6, so all IPv6 is blocked, and
+  `--lan` does not change that. Connect over IPv4.
+- An explicit `--lan` list without `auto` is never rewritten; `off` allows none.
+
 ## Operate
 
 ```sh

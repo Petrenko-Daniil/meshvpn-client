@@ -55,6 +55,9 @@ type upSystem struct {
 	// pollGateway returns the active physical IPv4 default gateway outside
 	// the TUN (nil where unsupported).
 	pollGateway func() (platform.Gateway, error)
+	// refreshLAN re-reads the interface subnets into the installed kill
+	// switch (`--lan auto`); nil where the LAN set is fixed.
+	refreshLAN func(ctx context.Context) error
 	// saveBootKillSwitch persists a fail-closed early-boot firewall ruleset
 	// (no entry endpoints) so the host stays closed on reboot before `up`
 	// starts; nil where unused (Windows uses persistent WFP objects).
@@ -78,9 +81,11 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
 	networkID := fs.String("network-id", "", "pinned network_id hex (only needed with --bundle before enroll)")
 	deviceID := fs.String("device-id", "", "device_id hex (only needed with --bundle before enroll)")
-	lan := fs.String("lan", "auto", "LAN reachable outside the tunnel: auto (private subnets of this host's interfaces), off, or a comma list of CIDRs")
+	lan := fs.String("lan", "auto", "subnets reachable outside the tunnel, which also keep their SSH sessions to this host: "+
+		"auto (private subnets of this host's interfaces), off, or a comma list of CIDRs that may include auto "+
+		"(auto,10.20.0.0/16 adds a routed subnet). Peers outside them, and IPv6, are cut")
 	dnsServer := fs.String("dns", "1.1.1.1", "resolver reached through the tunnel (DNS over TCP), host[:port]")
-	inbound := fs.Bool("inbound-replies", true, "allow replies to connections opened from outside (e.g. SSH from the LAN)")
+	inbound := fs.Bool("inbound-replies", true, "allow connections opened from outside; on Linux only the --lan subnets can get replies")
 	rulesFile := addRulesFlag(fs)
 	sf := addSysFlags(fs) // includes the geo-split flags
 	kf := addKernelFlags(fs)
@@ -133,14 +138,14 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	if err != nil {
 		return preLockFail(err)
 	}
-	lanPrefixes, err := parseLAN(*lan, sf.tunName())
+	lanCfg, err := parseLAN(*lan)
 	if err != nil {
 		return preLockFail(err)
 	}
 	// Geo-split lists are read here, before anything changes on the host:
 	// a broken list fails the start instead of leaving a half-configured
 	// session.
-	s, err := sf.newSystem(eps, lanPrefixes, *inbound, log)
+	s, err := sf.newSystem(eps, lanCfg, *inbound, log)
 	if err != nil {
 		return preLockFail(err)
 	}
@@ -177,6 +182,10 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		}
 	}
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
+	// From here on: with `up` started before DHCP the LAN is still empty,
+	// and SSH from it stays cut until the address is picked up.
+	stopLAN := startLANWatcher(s.refreshLAN, lanPollInterval, sysTimeout, log)
+	defer stopLAN()
 	if overrideRules != nil {
 		log.Info("local override rules loaded", "count", overrideRules.Len())
 	}
@@ -273,6 +282,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
 	stopRecover()
+	stopLAN()
 	stopUpdates()
 	at.withdraw(log)
 	a.StopWithReason(telemetry.DownSignal, signalDetail(sig))
@@ -480,21 +490,41 @@ func loadUpConfigMeta(opts upConfigOptions, log *slog.Logger) (*pathconf.File, u
 	return cfg, 0, time.Time{}, err
 }
 
-// parseLAN turns the --lan flag into prefixes.
-func parseLAN(v, tun string) ([]netip.Prefix, error) {
-	switch v {
-	case "off", "":
-		return nil, nil
-	case "auto":
-		return platform.LocalLAN(interfacePrefixes(tun)), nil
-	}
+// lanSpec is the parsed --lan flag.
+type lanSpec struct {
+	// auto adds the private subnets of the host's interfaces.
+	auto bool
+	// extra are the CIDRs given explicitly.
+	extra []netip.Prefix
+}
+
+// prefixes is the allow-list as of now.
+func (l lanSpec) prefixes(tun string) []netip.Prefix {
 	var out []netip.Prefix
+	if l.auto {
+		out = platform.LocalLAN(interfacePrefixes(tun))
+	}
+	return append(out, l.extra...)
+}
+
+// parseLAN parses the --lan flag: "off", or a comma list of CIDRs and
+// "auto".
+func parseLAN(v string) (lanSpec, error) {
+	var out lanSpec
+	if v == "off" || v == "" {
+		return out, nil
+	}
 	for _, f := range strings.Split(v, ",") {
-		p, err := netip.ParsePrefix(strings.TrimSpace(f))
-		if err != nil {
-			return nil, fmt.Errorf("--lan: %w", err)
+		f = strings.TrimSpace(f)
+		if f == "auto" {
+			out.auto = true
+			continue
 		}
-		out = append(out, p.Masked())
+		p, err := netip.ParsePrefix(f)
+		if err != nil {
+			return lanSpec{}, fmt.Errorf("--lan: %w", err)
+		}
+		out.extra = append(out.extra, p.Masked())
 	}
 	return out, nil
 }

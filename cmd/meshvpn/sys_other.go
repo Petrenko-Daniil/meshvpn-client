@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -141,20 +140,24 @@ func (f *sysFlags) validate() error {
 	return nil
 }
 
-func (f *sysFlags) tunName() string { return *f.tun }
-
-func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inbound bool, log *slog.Logger) (*upSystem, error) {
+func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan lanSpec, inbound bool, log *slog.Logger) (*upSystem, error) {
 	scfg := session.Config{
 		TUN:            *f.tun,
 		Mark:           uint32(*f.mark), //nolint:gosec // range checked by validate
 		Endpoints:      killswitchEndpoints(eps),
-		LAN:            lan,
 		InboundReplies: inbound,
 		// The paths carry no IPv6 yet (fixture and v0 configs are IPv4):
 		// block it rather than let it pass outside the tunnel.
 		IPv6:        killswitch.IPv6Block,
 		MonitorMark: uint32(*f.monitorMark), //nolint:gosec // range checked by validate
 	}.WithDefaults()
+	// With auto the session detects the interface subnets itself, at Lock
+	// and again while running; an explicit list is never rewritten.
+	if lan.auto {
+		scfg.AutoLAN, scfg.ExtraLAN = true, lan.extra
+	} else {
+		scfg.LAN = lan.extra
+	}
 	geo, err := setupGeo(f.geo, scfg.Mark, scfg.IPv6 == killswitch.IPv6Tunnel, log)
 	if err != nil {
 		return nil, err
@@ -163,20 +166,27 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		scfg.DirectMark, scfg.DirectDNS = geo.mark, geo.dns
 	}
 	lockAttrs := []any{"table", killswitch.DefaultTable, "endpoints", len(scfg.Endpoints),
-		"lan", fmt.Sprint(scfg.LAN), "ipv6", "block"}
+		"lan", fmt.Sprint(lan.prefixes(scfg.TUN)), "lan_auto", lan.auto, "ipv6", "block",
+		// Said in the log because it cuts existing sessions.
+		"inbound", "replies only to the lan subnets over IPv4 (add others with --lan auto,CIDR)"}
 	if scfg.MonitorMark != 0 {
 		lockAttrs = append(lockAttrs, "monitor_mark", fmt.Sprintf("%#x", scfg.MonitorMark))
 	}
 	s := &session.Session{Runner: sysexec.Exec{}, Config: scfg}
+	var refreshLAN func(context.Context) error
+	if scfg.AutoLAN {
+		refreshLAN = s.RefreshLAN
+	}
 	return &upSystem{
-		Session:   s,
-		tun:       scfg.TUN,
-		tunAddr:   scfg.TUNAddr,
-		mark:      scfg.Mark,
-		ipv4Only:  scfg.IPv6 == killswitch.IPv6Block,
-		lockAttrs: lockAttrs,
-		dnsMode:   func() string { return s.DNSMode.String() },
-		geo:       geo,
+		refreshLAN: refreshLAN,
+		Session:    s,
+		tun:        scfg.TUN,
+		tunAddr:    scfg.TUNAddr,
+		mark:       scfg.Mark,
+		ipv4Only:   scfg.IPv6 == killswitch.IPv6Block,
+		lockAttrs:  lockAttrs,
+		dnsMode:    func() string { return s.DNSMode.String() },
+		geo:        geo,
 		allowEndpoints: func(ctx context.Context, eps []pathconf.Endpoint) error {
 			ctx, cancel := context.WithTimeout(ctx, sysTimeout)
 			defer cancel()

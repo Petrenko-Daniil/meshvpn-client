@@ -33,19 +33,29 @@ func (f *fakeSession) Unlock(context.Context) error {
 }
 
 func TestParseLAN(t *testing.T) {
-	if p, err := parseLAN("off", "mvtun0"); err != nil || p != nil {
-		t.Fatalf("off: %v %v", p, err)
+	pfx := netip.MustParsePrefix
+	for _, c := range []struct {
+		in    string
+		auto  bool
+		extra []netip.Prefix
+	}{
+		{in: "off"},
+		{in: ""},
+		{in: "auto", auto: true},
+		{in: "192.168.1.36/24, 10.1.0.0/16", extra: []netip.Prefix{pfx("192.168.1.0/24"), pfx("10.1.0.0/16")}},
+		// auto plus routed subnets the interfaces do not show.
+		{in: "auto, 10.20.0.0/16", auto: true, extra: []netip.Prefix{pfx("10.20.0.0/16")}},
+		{in: "100.64.0.0/10,auto", auto: true, extra: []netip.Prefix{pfx("100.64.0.0/10")}},
+	} {
+		l, err := parseLAN(c.in)
+		if err != nil || l.auto != c.auto || !reflect.DeepEqual(l.extra, c.extra) {
+			t.Fatalf("%q: %+v %v", c.in, l, err)
+		}
 	}
-	p, err := parseLAN("192.168.1.36/24, 10.1.0.0/16", "mvtun0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("10.1.0.0/16")}
-	if !reflect.DeepEqual(p, want) {
-		t.Fatalf("got %v", p)
-	}
-	if _, err := parseLAN("lan", "mvtun0"); err == nil {
-		t.Fatal("bad value accepted")
+	for _, bad := range []string{"lan", "auto,off", "off,10.0.0.0/8"} {
+		if _, err := parseLAN(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
 	}
 	for _, pr := range interfacePrefixes("lo") {
 		if pr.Addr().IsLoopback() {

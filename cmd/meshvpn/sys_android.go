@@ -8,7 +8,6 @@ import (
 	"flag"
 	"io"
 	"log/slog"
-	"net/netip"
 
 	"meshvpn.local/client/pathconf"
 )
@@ -33,9 +32,7 @@ func addSysFlags(fs *flag.FlagSet) *sysFlags {
 
 func (f *sysFlags) validate() error { return nil }
 
-func (f *sysFlags) tunName() string { return *f.tun }
-
-func (f *sysFlags) newSystem([]pathconf.Endpoint, []netip.Prefix, bool, *slog.Logger) (*upSystem, error) {
+func (f *sysFlags) newSystem([]pathconf.Endpoint, lanSpec, bool, *slog.Logger) (*upSystem, error) {
 	return nil, errors.New("up is not supported on android yet (requires VpnService)")
 }
 

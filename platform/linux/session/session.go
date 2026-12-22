@@ -70,6 +70,10 @@ type Config struct {
 	// atomically swapping only the lan4/lan6 sets when host interface
 	// addresses change.
 	AutoLAN bool
+	// ExtraLAN is allowed in addition to LAN and, with AutoLAN, kept
+	// through recalculation: subnets the interfaces do not show (routed
+	// ones, public or CGNAT addresses).
+	ExtraLAN []netip.Prefix
 	// InboundReplies keeps new inbound connections from the LAN allow-list
 	// (and InboundPorts, if set) working.
 	InboundReplies bool
@@ -121,8 +125,8 @@ func (c Config) KillSwitch() killswitch.Config {
 		TUN:                 c.TUN,
 		Mark:                c.Mark,
 		Endpoints:           c.Endpoints,
-		AllowLAN:            c.AutoLAN || len(c.LAN) > 0,
-		LAN:                 c.LAN,
+		AllowLAN:            c.AutoLAN || len(c.LAN) > 0 || len(c.ExtraLAN) > 0,
+		LAN:                 slices.Concat(c.LAN, c.ExtraLAN),
 		DynamicLAN:          c.AutoLAN,
 		IPv6:                c.IPv6,
 		AllowInboundReplies: c.InboundReplies,
@@ -172,16 +176,18 @@ func (s *Session) Lock(ctx context.Context) error {
 		return err
 	}
 	ksCfg := s.Config.KillSwitch()
-	if s.Config.AutoLAN && len(ksCfg.LAN) == 0 {
+	detected := LocalLAN(s.Config.LAN)
+	if s.Config.AutoLAN && len(s.Config.LAN) == 0 {
 		if addrs, err := s.interfacePrefixes(); err == nil {
-			ksCfg.LAN = LocalLAN(addrs)
+			detected = LocalLAN(addrs)
+			ksCfg.LAN = s.withExtraLAN(detected)
 		}
 	}
 	if err := (killswitch.KillSwitch{Runner: s.Runner}).Apply(ctx, ksCfg); err != nil {
 		return err
 	}
 	if s.Config.AutoLAN {
-		s.lastLAN = LocalLAN(ksCfg.LAN)
+		s.lastLAN = s.withExtraLAN(detected)
 		s.hasLAN = true
 	}
 	return nil
@@ -255,11 +261,15 @@ func (s *Session) refreshLANLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("session: refresh lan: %w", err)
 	}
-	lan := LocalLAN(addrs)
+	lan := s.withExtraLAN(LocalLAN(addrs))
 	if s.hasLAN && slices.Equal(lan, s.lastLAN) {
 		return nil
 	}
 	return s.updateLANLocked(ctx, lan)
+}
+
+func (s *Session) withExtraLAN(detected []netip.Prefix) []netip.Prefix {
+	return slices.Concat(detected, s.Config.ExtraLAN)
 }
 
 func (s *Session) updateLANLocked(ctx context.Context, lan []netip.Prefix) error {

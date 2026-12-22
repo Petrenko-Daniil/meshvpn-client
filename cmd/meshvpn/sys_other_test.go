@@ -37,7 +37,7 @@ func TestMonitorMarkFlag(t *testing.T) {
 		if err := sf.validate(); err != nil {
 			t.Fatal(err)
 		}
-		s, err := sf.newSystem(nil, nil, true, log)
+		s, err := sf.newSystem(nil, lanSpec{}, true, log)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +79,7 @@ func TestGeoSessionWiring(t *testing.T) {
 	if err := sf.validate(); err != nil {
 		t.Fatal(err)
 	}
-	s, err := sf.newSystem(nil, nil, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s, err := sf.newSystem(nil, lanSpec{}, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

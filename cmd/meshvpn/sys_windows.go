@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net/netip"
 	"os"
 	"path/filepath"
 
@@ -80,9 +79,7 @@ func (f *sysFlags) validate() error {
 	return nil
 }
 
-func (f *sysFlags) tunName() string { return *f.tun }
-
-func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inbound bool, _ *slog.Logger) (*upSystem, error) {
+func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan lanSpec, inbound bool, _ *slog.Logger) (*upSystem, error) {
 	if *f.geo.enabled {
 		return nil, errors.New("geo-split is not yet supported on Windows (drop --geo-split or pass --geo-split=false)")
 	}
@@ -97,7 +94,7 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan []netip.Prefix, inboun
 		TUN:            *f.tun,
 		App:            exe,
 		Endpoints:      wfpEndpoints(eps),
-		LAN:            lan,
+		LAN:            lan.prefixes(*f.tun),
 		InboundReplies: inbound,
 		// The paths carry no IPv6 yet: block it, as on Linux.
 		IPv6Tunnel: false,
