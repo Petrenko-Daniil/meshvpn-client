@@ -225,3 +225,133 @@ func TestMonitorAppReachesEveryApply(t *testing.T) {
 		t.Fatal("monitor app set by default")
 	}
 }
+
+func TestDownUnlocksOnCorruptState(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.Config.StateFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Config.StateFile, []byte("{truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.log = nil
+	err := Down(ctx, w, w, s.Config.StateFile)
+	if err == nil {
+		t.Fatal("expected corrupt state error")
+	}
+	if w.installed != nil {
+		t.Fatal("kill switch left installed when state file is corrupt")
+	}
+	if _, statErr := os.Stat(s.Config.StateFile); statErr != nil {
+		t.Fatalf("corrupt state file removed: %v", statErr)
+	}
+}
+
+func TestDetachKeepsStateOnRouteDeleteFailure(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.failCmd = "delete route prefix=192.0.2.10/32"
+	if err := s.Detach(ctx); err == nil {
+		t.Fatal("expected Detach error when route delete fails")
+	}
+	if _, err := os.Stat(s.Config.StateFile); err != nil {
+		t.Fatalf("state file removed despite failed route delete: %v", err)
+	}
+	if len(s.routes) == 0 {
+		t.Fatal("s.routes cleared despite failed route delete")
+	}
+}
+
+func TestAttachRejectsInvalidTUN(t *testing.T) {
+	for name, tun := range map[string]netcfg.Interface{
+		"zero_luid":  {Name: "mvtun0", Index: 23, LUID: 0, Up: true},
+		"zero_index": {Name: "mvtun0", Index: 0, LUID: 0x83000000000003, Up: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &world{}
+			s := newSession(t, w)
+			s.Interfaces = func() ([]netcfg.Interface, error) {
+				return []netcfg.Interface{
+					{Name: "Wi-Fi", Index: 7, LUID: 0x47000000000001, Up: true, Gateway: netip.MustParseAddr("192.168.1.1"), Metric: 35},
+					tun,
+				}, nil
+			}
+			if err := s.Attach(context.Background()); err == nil {
+				t.Fatalf("Attach accepted %s", name)
+			}
+			if _, err := os.Stat(s.Config.StateFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state file written for invalid TUN: %v", err)
+			}
+			if w.installed != nil {
+				t.Fatalf("firewall updated for invalid TUN: %+v", w.installed)
+			}
+		})
+	}
+}
+
+func TestAttachResetsRoutesOnRetry(t *testing.T) {
+	w := &world{failCmd: "add route prefix=128.0.0.0/1"}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Attach(ctx); err == nil {
+		t.Fatal("expected first Attach to fail")
+	}
+	w.failCmd = ""
+	if err := s.Attach(ctx); err != nil {
+		t.Fatalf("retry Attach: %v", err)
+	}
+	if len(s.routes) != 4 {
+		t.Fatalf("len(s.routes) = %d, want 4 (no duplicates from prior partial attach)", len(s.routes))
+	}
+}
+
+func TestSaveStateAtomicPermsAndCleanup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	path := filepath.Join(dir, "routes.json")
+	if err := saveState(path, state{}); err != nil {
+		t.Fatal(err)
+	}
+	di, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := di.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("state dir mode = %o, want 0700", perm)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state file mode = %o, want 0600", perm)
+	}
+	// Make target path a directory so Rename fails; temp files must be cleaned up.
+	bad := filepath.Join(dir, "is-dir")
+	if err := os.Mkdir(bad, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveState(bad, state{}); err == nil {
+		t.Fatal("expected saveState failure when target is a directory")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file %s after failed saveState", e.Name())
+		}
+	}
+}

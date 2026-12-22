@@ -181,4 +181,34 @@ func TestPlanRejects(t *testing.T) {
 	if _, err := Plan(c); err == nil || !strings.Contains(err.Error(), "sctp") {
 		t.Fatalf("bad proto: %v", err)
 	}
+	c = base()
+	c.LAN = []netip.Prefix{{}}
+	if _, err := Plan(c); err == nil {
+		t.Fatal("invalid LAN prefix accepted")
+	}
+	c = base()
+	c.LAN = []netip.Prefix{netip.MustParsePrefix("::ffff:192.168.1.0/80")}
+	if _, err := Plan(c); err == nil {
+		t.Fatal("IPv4-mapped LAN prefix shorter than /96 accepted")
+	}
+	c = base()
+	c.LAN = []netip.Prefix{netip.MustParsePrefix("::ffff:192.168.1.0/120")}
+	fs, err := Plan(c)
+	if err != nil {
+		t.Fatalf("IPv4-mapped /120 LAN prefix rejected: %v", err)
+	}
+	want := netip.MustParsePrefix("192.168.1.0/24")
+	found := false
+	for _, f := range fs {
+		if f.Name == "lan" {
+			for _, cond := range f.Conditions {
+				if cond.Field == FieldRemoteAddr && cond.Prefix == want {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected IPv4-mapped /120 LAN prefix normalized to %s, got:\n%s", want, Render(fs))
+	}
 }

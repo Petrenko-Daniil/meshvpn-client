@@ -29,6 +29,9 @@ func Interfaces() ([]Interface, error) {
 		if !errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
 			return nil, fmt.Errorf("netcfg: GetAdaptersAddresses: %w", err)
 		}
+		if size == 0 {
+			return nil, errors.New("netcfg: GetAdaptersAddresses: zero required buffer size")
+		}
 	}
 	return nil, errors.New("netcfg: GetAdaptersAddresses: buffer keeps growing")
 }
@@ -44,6 +47,9 @@ func parse(a *windows.IpAdapterAddresses) []Interface {
 			Metric: a.Ipv4Metric,
 		}
 		for g := a.FirstGatewayAddress; g != nil; g = g.Next {
+			if g.Address.Sockaddr == nil {
+				continue
+			}
 			sa, err := g.Address.Sockaddr.Sockaddr()
 			if err != nil {
 				continue

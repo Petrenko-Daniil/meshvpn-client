@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -90,8 +91,10 @@ func EnsureDir(dir string) error {
 		dacl,
 		nil,
 	); err != nil {
+		runtime.KeepAlive(sd)
 		return fmt.Errorf("service: restrict ACL on %s: %w", dir, err)
 	}
+	runtime.KeepAlive(sd)
 	return nil
 }
 

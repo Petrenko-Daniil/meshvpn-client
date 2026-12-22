@@ -65,22 +65,23 @@ func DeleteRoute(ctx context.Context, run sysexec.Runner, r Route) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
-	_, err := run.Run(ctx, "", "netsh", r.args("delete")...)
-	if err != nil && notFound(err) {
+	out, err := run.Run(ctx, "", "netsh", r.args("delete")...)
+	if err != nil && notFound(out, err) {
 		return nil
 	}
 	return err
 }
 
 // notFound recognises netsh's "Element not found." and "The system cannot
-// find the file specified." (English UI). On a localised Windows the text
-// differs; callers that tolerate absence must ignore errors themselves.
-func notFound(err error) bool {
+// find the file specified." (English UI), which netsh may print to stdout
+// or stderr. On a localised Windows the text differs; callers that tolerate
+// absence must ignore errors themselves.
+func notFound(stdout string, err error) bool {
 	var ee *sysexec.ExitError
 	if !errors.As(err, &ee) {
 		return false
 	}
-	s := strings.ToLower(ee.Stderr + " " + ee.Cmd)
+	s := strings.ToLower(stdout + " " + ee.Stderr)
 	return strings.Contains(s, "not found") || strings.Contains(s, "cannot find")
 }
 
@@ -98,6 +99,9 @@ func SetDNS(ctx context.Context, run sysexec.Runner, ifIndex int, addr netip.Add
 
 // ClearDNS removes the static DNS servers of the interface.
 func ClearDNS(ctx context.Context, run sysexec.Runner, ifIndex int) error {
+	if ifIndex <= 0 {
+		return fmt.Errorf("netcfg: invalid interface %d", ifIndex)
+	}
 	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "dnsservers",
 		"name="+strconv.Itoa(ifIndex), "source=static", "address=none", "register=none", "validate=no")
 	return err
@@ -106,6 +110,9 @@ func ClearDNS(ctx context.Context, run sysexec.Runner, ifIndex int) error {
 // SetMetric sets the interface metric. The TUN gets the lowest one, so
 // that the DNS client prefers its resolver and its routes win ties.
 func SetMetric(ctx context.Context, run sysexec.Runner, ifIndex, metric int) error {
+	if ifIndex <= 0 || metric < 0 {
+		return fmt.Errorf("netcfg: invalid metric %d on interface %d", metric, ifIndex)
+	}
 	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "interface",
 		"interface="+strconv.Itoa(ifIndex), "metric="+strconv.Itoa(metric), "store=active")
 	return err

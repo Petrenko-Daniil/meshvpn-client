@@ -156,8 +156,10 @@ func withEngine(fn func(h uintptr) error) error {
 	session := newSession(name)
 	var h uintptr
 	if err := call(procEngineOpen0, 0, rpcCAuthnWinNT, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&h))); err != nil {
+		runtime.KeepAlive(name)
 		return fmt.Errorf("wfp: open engine (administrator rights needed): %w", err)
 	}
+	runtime.KeepAlive(name)
 	defer func() { _ = call(procEngineClose0, h) }()
 	return fn(h)
 }
@@ -211,10 +213,13 @@ func ourFilterIDs(h uintptr) ([]uint64, error) {
 			return nil, err
 		}
 		if n == 0 || entries == nil {
+			if entries != nil {
+				freeMemory(unsafe.Pointer(&entries))
+			}
 			return ids, nil
 		}
 		for _, f := range unsafe.Slice(entries, n) {
-			if f.providerKey != nil && *f.providerKey == ProviderKey {
+			if f != nil && f.providerKey != nil && *f.providerKey == ProviderKey {
 				ids = append(ids, f.filterID)
 			}
 		}

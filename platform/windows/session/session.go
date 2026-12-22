@@ -32,6 +32,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"meshvpn.local/client/platform"
 	"meshvpn.local/client/platform/linux/sysexec"
@@ -164,6 +165,9 @@ func (s *Session) Attach(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if tun.Index <= 0 || tun.LUID == 0 {
+		return fmt.Errorf("session: TUN adapter %q has invalid index %d or LUID %#x", tun.Name, tun.Index, tun.LUID)
+	}
 	gw, err := netcfg.DefaultGateway(ifs, c.TUN)
 	if err != nil {
 		return err
@@ -191,6 +195,7 @@ func (s *Session) Attach(ctx context.Context) error {
 		return err
 	}
 	s.tun = tun
+	s.routes = nil
 	for _, r := range routes {
 		if err := netcfg.AddRoute(ctx, s.Runner, r); err != nil {
 			return err
@@ -215,11 +220,19 @@ func (s *Session) Detach(ctx context.Context) error {
 	}
 	// Reverse order: the split routes into the TUN go before the host
 	// routes that keep the entries reachable.
+	var remaining []netcfg.Route
 	for i := len(s.routes) - 1; i >= 0; i-- {
-		errs = append(errs, netcfg.DeleteRoute(ctx, s.Runner, s.routes[i]))
+		if err := netcfg.DeleteRoute(ctx, s.Runner, s.routes[i]); err != nil {
+			errs = append(errs, err)
+			remaining = append(remaining, s.routes[i])
+		}
 	}
-	s.routes = nil
-	errs = append(errs, removeState(s.Config.StateFile), netcfg.FlushDNS(ctx, s.Runner))
+	slices.Reverse(remaining)
+	s.routes = remaining
+	if len(remaining) == 0 {
+		errs = append(errs, removeState(s.Config.StateFile))
+	}
+	errs = append(errs, netcfg.FlushDNS(ctx, s.Runner))
 	return errors.Join(errs...)
 }
 
@@ -230,17 +243,20 @@ func (s *Session) Unlock(context.Context) error {
 
 // Down removes everything a session may have left: the host routes listed
 // in the state file, then the kill switch. Absent pieces are fine; route
-// deletions are best-effort (the adapter they were on may be gone).
+// deletions are best-effort (the adapter they were on may be gone). Even
+// if the state file is corrupt, the kill switch is still removed while
+// keeping the corrupt file for inspection.
 func Down(ctx context.Context, run sysexec.Runner, fw Firewall, stateFile string) error {
-	st, err := loadState(stateFile)
-	if err != nil {
-		return err
-	}
+	st, loadErr := loadState(stateFile)
 	for i := len(st.Routes) - 1; i >= 0; i-- {
 		_ = netcfg.DeleteRoute(ctx, run, st.Routes[i])
 	}
 	_ = netcfg.FlushDNS(ctx, run)
-	return errors.Join(removeState(stateFile), fw.Remove())
+	var rmErr error
+	if loadErr == nil {
+		rmErr = removeState(stateFile)
+	}
+	return errors.Join(loadErr, rmErr, fw.Remove())
 }
 
 type state struct {
@@ -252,14 +268,33 @@ func saveState(path string, st state) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("session: state dir: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("session: state: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		cleanup()
+		return fmt.Errorf("session: state: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("session: state: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("session: state: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("session: state: %w", err)
 	}
 	return nil

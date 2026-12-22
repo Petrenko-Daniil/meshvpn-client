@@ -328,7 +328,16 @@ func Plan(c Config) ([]Filter, error) {
 	}
 	var lan4, lan6 []Condition
 	for _, p := range c.LAN {
-		p = netip.PrefixFrom(p.Addr().Unmap(), min(p.Bits(), p.Addr().Unmap().BitLen())).Masked()
+		if !p.IsValid() {
+			return nil, fmt.Errorf("wfp: invalid LAN prefix %v", p)
+		}
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return nil, fmt.Errorf("wfp: invalid IPv4-mapped LAN prefix %v", p)
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		p = p.Masked()
 		cond := Condition{Field: FieldRemoteAddr, Prefix: p}
 		if p.Addr().Is4() {
 			lan4 = append(lan4, cond)

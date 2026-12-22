@@ -61,4 +61,36 @@ func TestRouteCommands(t *testing.T) {
 	if SetDNS(ctx, f, 0, netip.MustParseAddr("198.18.0.3")) == nil {
 		t.Fatal("interface 0 accepted")
 	}
+	if ClearDNS(ctx, f, 0) == nil {
+		t.Fatal("ClearDNS interface 0 accepted")
+	}
+	if SetMetric(ctx, f, 0, 1) == nil {
+		t.Fatal("SetMetric interface 0 accepted")
+	}
+	if SetMetric(ctx, f, 7, -1) == nil {
+		t.Fatal("SetMetric negative metric accepted")
+	}
+}
+
+func TestDeleteRouteToleratesStdoutNotFound(t *testing.T) {
+	r := Route{Prefix: netip.MustParsePrefix("192.0.2.10/32"), IfIndex: 7, NextHop: netip.MustParseAddr("192.168.1.1")}
+	for name, stdout := range map[string]string{
+		"element_not_found": "Element not found.\r\n",
+		"cannot_find_file":  "The system cannot find the file specified.\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+				return stdout, &sysexec.ExitError{Cmd: c.String(), Code: 1}
+			}}
+			if err := DeleteRoute(context.Background(), f, r); err != nil {
+				t.Fatalf("stdout %q treated as error: %v", stdout, err)
+			}
+		})
+	}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		return "Access is denied.\r\n", &sysexec.ExitError{Cmd: c.String(), Code: 1}
+	}}
+	if err := DeleteRoute(context.Background(), f, r); err == nil {
+		t.Fatal("non-absent error swallowed")
+	}
 }
