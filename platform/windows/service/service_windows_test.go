@@ -14,16 +14,31 @@ import (
 
 // Compile-time checks for the SCM entry points (never invoked in tests).
 var (
-	_ func(Config) error                              = Install
-	_ func(string, time.Duration) error               = Uninstall
-	_ func(string, time.Duration) error               = Start
-	_ func(string, time.Duration) error               = Stop
-	_ func(string, func(<-chan struct{}) error) error = Run
-	_ func(string) error                              = EnsureDir
-	_ func(string) error                              = EnsurePrivateDir
-	_ func(string) (*os.File, error)                  = CreatePrivateFile
-	_ func(string) (*os.File, error)                  = OpenPrivateFile
+	_ func(Config) error                                = Install
+	_ func(string, time.Duration) error                 = Uninstall
+	_ func(string, time.Duration) error                 = Start
+	_ func(string, time.Duration) error                 = Stop
+	_ func(string, func(<-chan struct{}) error) error   = Run
+	_ func(string, func(<-chan StopReason) error) error = RunWithReason
+	_ func(string) error                                = EnsureDir
+	_ func(string) error                                = EnsurePrivateDir
+	_ func(string) (*os.File, error)                    = CreatePrivateFile
+	_ func(string) (*os.File, error)                    = OpenPrivateFile
 )
+
+func TestMgrServiceConfigDependencies(t *testing.T) {
+	cfg := mgrServiceConfig(Config{
+		Name:        DefaultName,
+		DisplayName: "MeshVPN client",
+		Description: "desc",
+	})
+	if len(cfg.Dependencies) != 1 || cfg.Dependencies[0] != "BFE" {
+		t.Fatalf("Dependencies = %v, want [BFE]", cfg.Dependencies)
+	}
+	if cfg.StartType != mgr.StartAutomatic {
+		t.Fatalf("StartType = %v, want StartAutomatic", cfg.StartType)
+	}
+}
 
 func TestMgrRecoveryActions(t *testing.T) {
 	got, err := mgrRecoveryActions(DefaultRecoveryPolicy())
@@ -51,7 +66,7 @@ func TestMgrRecoveryActions(t *testing.T) {
 
 func TestHandlerExecute(t *testing.T) {
 	t.Run("failure triggers recovery exit code", func(t *testing.T) {
-		h := &handler{run: func(<-chan struct{}) error { return errors.New("boom") }}
+		h := &handler{run: func(<-chan StopReason) error { return errors.New("boom") }}
 		req := make(chan svc.ChangeRequest)
 		status := make(chan svc.Status, 4)
 		svcSpecific, code := h.Execute(nil, req, status)
@@ -66,12 +81,17 @@ func TestHandlerExecute(t *testing.T) {
 		}
 	})
 
-	for _, cmd := range []svc.Cmd{svc.Stop, svc.Shutdown} {
-		t.Run(cmdName(cmd), func(t *testing.T) {
-			stopped := make(chan struct{})
-			h := &handler{run: func(stop <-chan struct{}) error {
-				<-stop
-				close(stopped)
+	for _, tc := range []struct {
+		cmd  svc.Cmd
+		want StopReason
+	}{
+		{cmd: svc.Stop, want: StopUser},
+		{cmd: svc.Shutdown, want: StopShutdown},
+	} {
+		t.Run(cmdName(tc.cmd), func(t *testing.T) {
+			gotReason := make(chan StopReason, 1)
+			h := &handler{run: func(stop <-chan StopReason) error {
+				gotReason <- <-stop
 				return nil
 			}}
 			req := make(chan svc.ChangeRequest, 2)
@@ -98,11 +118,13 @@ func TestHandlerExecute(t *testing.T) {
 			if st := <-status; st != cur {
 				t.Fatalf("interrogate echoed %+v, want %+v", st, cur)
 			}
-			req <- svc.ChangeRequest{Cmd: cmd}
+			req <- svc.ChangeRequest{Cmd: tc.cmd}
 			if st := <-status; st.State != svc.StopPending {
 				t.Fatalf("stop state = %v, want StopPending", st.State)
 			}
-			<-stopped
+			if r := <-gotReason; r != tc.want {
+				t.Fatalf("stop reason = %v, want %v", r, tc.want)
+			}
 			res := <-done
 			if res.spec || res.code != 0 {
 				t.Fatalf("clean stop returned (%v, %d), want (false, 0)", res.spec, res.code)

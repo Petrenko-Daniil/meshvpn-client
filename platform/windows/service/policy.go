@@ -25,6 +25,16 @@ const (
 	DefaultResetPeriodSeconds = uint32(24 * 60 * 60)
 )
 
+// StopReason reports why the service control manager asked the service to stop.
+type StopReason uint8
+
+const (
+	// StopUser is an explicit service stop (sc stop, meshvpn service stop, uninstall).
+	StopUser StopReason = iota + 1
+	// StopShutdown is a system shutdown or reboot (SERVICE_CONTROL_SHUTDOWN).
+	StopShutdown
+)
+
 // Config describes the service to install.
 type Config struct {
 	Name        string

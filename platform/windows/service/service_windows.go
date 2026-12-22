@@ -2,13 +2,13 @@
 
 // Package service runs `meshvpn up` as a Windows service, the counterpart
 // of the systemd unit on Linux (client/packaging/systemd): automatic start
-// at boot, restart on failure, a clean stop on `meshvpn service stop` or
-// shutdown.
+// at boot, restart on failure, a clean stop on `meshvpn service stop`, and
+// kill-switch preservation across system shutdown/reboot.
 //
 // Crash semantics follow the kill switch (client/platform/windows/wfp):
-// the WFP filters are persistent, so between a crash and the restart by
-// the service manager the host stays closed, and the restarted process
-// takes the filters over atomically. A clean stop removes them.
+// the WFP filters are persistent, so between a crash or reboot and the
+// restart by the service manager the host stays closed, and the restarted
+// process takes the filters over atomically. An explicit stop removes them.
 //
 // It uses golang.org/x/sys/windows/svc and svc/mgr, part of the
 // golang.org/x/sys module the client already requires.
@@ -460,8 +460,19 @@ func mgrRecoveryActions(p RecoveryPolicy) ([]mgr.RecoveryAction, error) {
 	return actions, nil
 }
 
-// Install registers the service: automatic start, restart 5 s after a
-// crash or a non-zero exit (three entries, reset daily).
+func mgrServiceConfig(c Config) mgr.Config {
+	return mgr.Config{
+		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
+		StartType:    mgr.StartAutomatic,
+		ErrorControl: mgr.ErrorNormal,
+		Dependencies: []string{"BFE"},
+		DisplayName:  c.DisplayName,
+		Description:  c.Description,
+	}
+}
+
+// Install registers the service: automatic start (after BFE), restart 5 s
+// after a crash or a non-zero exit (three entries, reset daily).
 // If configuring recovery fails, the newly created service is deleted so no
 // half-configured service without auto-restart is left behind.
 func Install(c Config) error {
@@ -479,13 +490,7 @@ func Install(c Config) error {
 		_ = s.Close()
 		return fmt.Errorf("service: %s is already installed (uninstall it first)", c.Name)
 	}
-	s, err := m.CreateService(c.Name, c.Exe, mgr.Config{
-		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
-		StartType:    mgr.StartAutomatic,
-		ErrorControl: mgr.ErrorNormal,
-		DisplayName:  c.DisplayName,
-		Description:  c.Description,
-	}, c.Args...)
+	s, err := m.CreateService(c.Name, c.Exe, mgrServiceConfig(c), c.Args...)
 	if err != nil {
 		return fmt.Errorf("service: create %s: %w", c.Name, err)
 	}
@@ -598,16 +603,30 @@ func waitState(s *mgr.Service, done func(svc.State) bool, timeout time.Duration)
 // non-nil error from run is reported as a service-specific exit code 1,
 // which makes the manager apply the recovery actions (restart).
 func Run(name string, run func(stop <-chan struct{}) error) error {
+	return RunWithReason(name, func(stop <-chan StopReason) error {
+		ch := make(chan struct{})
+		go func() {
+			<-stop
+			close(ch)
+		}()
+		return run(ch)
+	})
+}
+
+// RunWithReason serves the service control manager until run returns,
+// delivering StopUser on explicit Stop and StopShutdown on OS shutdown/reboot
+// before closing stop.
+func RunWithReason(name string, run func(stop <-chan StopReason) error) error {
 	return svc.Run(name, &handler{run: run})
 }
 
 type handler struct {
-	run func(stop <-chan struct{}) error
+	run func(stop <-chan StopReason) error
 }
 
 func (h *handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
-	stopCh := make(chan struct{})
+	stopCh := make(chan StopReason, 1)
 	done := make(chan error, 1)
 	go func() { done <- h.run(stopCh) }()
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
@@ -618,10 +637,18 @@ func (h *handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 			switch c.Cmd {
 			case svc.Interrogate:
 				status <- c.CurrentStatus
-			case svc.Stop, svc.Shutdown:
+			case svc.Stop:
 				if !stopping {
 					stopping = true
 					status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
+					stopCh <- StopUser
+					close(stopCh)
+				}
+			case svc.Shutdown:
+				if !stopping {
+					stopping = true
+					status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
+					stopCh <- StopShutdown
 					close(stopCh)
 				}
 			default:
