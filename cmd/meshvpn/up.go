@@ -169,6 +169,8 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		sw.setBundleMeta(startSeq, softExpiryAt)
 	}
 	defer func() { sw.finish(retErr) }()
+	stopLocalAPI := startLocalAPI(sw, log)
+	defer stopLocalAPI()
 
 	ctx, cancel := sys()
 	err = s.Lock(ctx)
@@ -281,6 +283,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	sw.setState(statusStopping)
 	notify(log, "STOPPING=1")
 	log.Info("stopping", "signal", signalDetail(sig))
+	stopLocalAPI()
 	stopRecover()
 	stopLAN()
 	stopUpdates()

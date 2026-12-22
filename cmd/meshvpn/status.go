@@ -18,6 +18,7 @@ import (
 	"meshvpn.local/client/pathconf"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/path"
+	spec "meshvpn.local/spec/localapi"
 )
 
 const (
@@ -467,6 +468,67 @@ func deriveStatus(infos []path.Info, primary path.PathID) (string, *path.Info) {
 		return statusDegraded, best
 	}
 	return statusConnecting, best
+}
+
+func (sw *statusWriter) snapshot() statusReport {
+	if sw == nil {
+		return statusReport{State: statusStopped}
+	}
+	sw.mu.Lock()
+	rep := sw.rep
+	now := sw.now()
+	sw.mu.Unlock()
+	if rep.State == "" {
+		rep.State = statusStopped
+	}
+	if rep.Running && !rep.StartedAt.IsZero() {
+		sec := int64(now.Sub(rep.StartedAt).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		rep.UptimeSeconds = sec
+	} else if !rep.Running {
+		rep.UptimeSeconds = 0
+	}
+	applySoftExpiry(&rep, now)
+	return rep
+}
+
+func (r statusReport) toLocalAPI() spec.StatusReport {
+	formatTime := func(t time.Time) *string {
+		if t.IsZero() {
+			return nil
+		}
+		s := t.UTC().Format(time.RFC3339)
+		return &s
+	}
+	state := r.State
+	if state == "" {
+		state = statusStopped
+	}
+	minV := spec.MinProtocolVersion
+	maxV := spec.MaxProtocolVersion
+	return spec.StatusReport{
+		State:              state,
+		Mode:               r.Mode,
+		PID:                r.PID,
+		Running:            r.Running,
+		StartedAt:          formatTime(r.StartedAt),
+		UpdatedAt:          formatTime(r.UpdatedAt),
+		UptimeSeconds:      r.UptimeSeconds,
+		PathID:             r.PathID,
+		Server:             r.Server,
+		Exit:               r.Exit,
+		Transport:          r.Transport,
+		PathState:          r.PathState,
+		LastError:          r.LastError,
+		BundleSeq:          r.BundleSeq,
+		BundleSoftExpired:  r.BundleSoftExpired,
+		BundleSoftExpiryAt: formatTime(r.BundleSoftExpiryAt),
+		Warning:            r.Warning,
+		APIMin:             &minV,
+		APIMax:             &maxV,
+	}
 }
 
 func (sw *statusWriter) finish(err error) {
