@@ -480,12 +480,133 @@ func TestCLIEndToEndKeygenEnrollUpdateAndUpBundle(t *testing.T) {
 	}
 }
 
+func TestCLIEnrollStdinAndRedaction(t *testing.T) {
+	f := newCLITestFixture(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	var out, errBuf bytes.Buffer
+	if code := dispatch([]string{"keygen", "--state-dir", stateDir, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("keygen exit=%d stderr=%s", code, errBuf.String())
+	}
+	key, err := enroll.LoadKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privHex := hex.EncodeToString(key.Private[:])
+
+	_, tok := f.token(t)
+	_, authCfg, setBundle := startCLITLSAuthority(t, f, tok, key.Public)
+	setBundle(f.makeBundle(t, key.Public, 1, 21, false), 1)
+
+	inv := &enroll.Invite{
+		Version:     enroll.InviteVersion,
+		NetworkID:   hex.EncodeToString(f.netID[:]),
+		DeviceID:    hex.EncodeToString(f.deviceID),
+		BundleToken: tok,
+		Authorities: []enroll.Authority{authCfg},
+	}
+	invURI, err := enroll.EncodeInviteURI(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invJSON, err := enroll.EncodeInviteJSON(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --stdin accepts a meshvpn-invite:... URI and outputs JSON without secrets.
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatchIO([]string{"enroll", "--stdin", "--json", "--state-dir", stateDir}, strings.NewReader(invURI+"\n"), &out, &errBuf); code != 0 {
+		t.Fatalf("enroll --stdin exit=%d stderr=%s", code, errBuf.String())
+	}
+	for _, secret := range []string{tok, invURI, privHex} {
+		if strings.Contains(out.String(), secret) || strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("enroll --stdin leaked secret material")
+		}
+	}
+	var summary struct {
+		Status    string `json:"status"`
+		NetworkID string `json:"network_id"`
+		DeviceID  string `json:"device_id"`
+		Seq       uint64 `json:"seq"`
+		Authority string `json:"authority"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &summary); err != nil {
+		t.Fatalf("decode enroll JSON %q: %v", out.String(), err)
+	}
+	if summary.Status != string(enroll.UpdateUpdated) || summary.Seq != 1 || summary.Authority != authCfg.URL {
+		t.Fatalf("unexpected enroll summary: %+v", summary)
+	}
+
+	// 2. Positional "-" accepts raw JSON invite on stdin (with --force).
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatchIO([]string{"enroll", "-", "--force", "--json", "--state-dir", stateDir}, bytes.NewReader(invJSON), &out, &errBuf); code != 0 {
+		t.Fatalf("enroll - exit=%d stderr=%s", code, errBuf.String())
+	}
+	for _, secret := range []string{tok, string(invJSON), privHex} {
+		if strings.Contains(out.String(), secret) || strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("enroll - leaked secret material")
+		}
+	}
+
+	// 3. Rejects positional args when --stdin is set.
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatchIO([]string{"enroll", "--stdin", "extra", "--state-dir", stateDir}, strings.NewReader(invURI), &out, &errBuf); code == 0 {
+		t.Fatal("enroll --stdin with positional arg succeeded")
+	}
+
+	// 4. Rejects nil stdin, empty stdin, invalid URI, and oversized stdin without echoing input.
+	secretMarker := "super-secret-invite-marker-xyz"
+	cases := []struct {
+		name  string
+		stdin io.Reader
+		args  []string
+	}{
+		{"nil-stdin", nil, []string{"enroll", "--stdin", "--state-dir", stateDir}},
+		{"empty-stdin", strings.NewReader("   \n"), []string{"enroll", "--stdin", "--state-dir", stateDir}},
+		{"bad-uri", strings.NewReader(enroll.InviteURIPrefix + secretMarker), []string{"enroll", "--stdin", "--state-dir", stateDir}},
+		{"bad-url-secret", strings.NewReader(`{"version":1,"network_id":"` + inv.NetworkID + `","device_id":"` + inv.DeviceID + `","bundle_token":"` + tok + `","authorities":[{"url":"http://` + secretMarker + `","webpki":true}]}`), []string{"enroll", "--stdin", "--state-dir", stateDir}},
+		{"oversized", strings.NewReader(strings.Repeat("a", maxInviteInputBytes+1)), []string{"enroll", "--stdin", "--state-dir", stateDir}},
+	}
+	for _, tc := range cases {
+		out.Reset()
+		errBuf.Reset()
+		if code := dispatchIO(tc.args, tc.stdin, &out, &errBuf); code == 0 {
+			t.Fatalf("%s unexpectedly succeeded", tc.name)
+		}
+		for _, secret := range []string{secretMarker, tok, invURI, privHex} {
+			if strings.Contains(out.String(), secret) || strings.Contains(errBuf.String(), secret) {
+				t.Fatalf("%s leaked secret in output/stderr: out=%q err=%q", tc.name, out.String(), errBuf.String())
+			}
+		}
+	}
+
+	// 5. Rejects bad token from authority without leaking token.
+	badInv := *inv
+	badInv.BundleToken = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	badURI, err := enroll.EncodeInviteURI(&badInv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatchIO([]string{"enroll", "--stdin", "--force", "--state-dir", stateDir}, strings.NewReader(badURI), &out, &errBuf); code == 0 {
+		t.Fatal("enroll with bad token succeeded")
+	}
+	if strings.Contains(out.String(), badInv.BundleToken) || strings.Contains(errBuf.String(), badInv.BundleToken) {
+		t.Fatal("enroll error leaked bad bundle_token")
+	}
+}
+
 func TestCLIHelpEnglish(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := dispatch([]string{"--help"}, &out, &errBuf); code != 0 {
 		t.Fatalf("--help exit=%d", code)
 	}
-	for _, want := range []string{"meshvpn keygen", "meshvpn enroll", "meshvpn bundle update", "--bundle FILE"} {
+	for _, want := range []string{"meshvpn keygen", "meshvpn enroll", "--stdin", "meshvpn bundle update", "--bundle FILE"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("help output missing %q:\n%s", want, out.String())
 		}
@@ -496,5 +617,10 @@ func TestCLIHelpEnglish(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "meshvpn bundle update") {
 		t.Fatalf("bundle help missing update: %s", out.String())
+	}
+	errBuf.Reset()
+	_ = dispatch([]string{"enroll", "--help"}, &out, &errBuf)
+	if !strings.Contains(errBuf.String(), "-stdin") {
+		t.Fatalf("enroll --help stderr missing -stdin: %s", errBuf.String())
 	}
 }

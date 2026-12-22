@@ -8,10 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"meshvpn.local/client/enroll"
 )
+
+const maxInviteInputBytes = 64 << 10
 
 func resolveStateDir(flagVal string) string {
 	if flagVal != "" {
@@ -47,23 +50,38 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
-func cmdEnroll(args []string, stdout, stderr io.Writer) error {
+func cmdEnrollIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
 	force := fs.Bool("force", false, "replace an existing enrollment")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-authority request timeout")
 	asJSON := fs.Bool("json", false, "print enrollment summary as JSON")
+	fromStdin := fs.Bool("stdin", false, "read invite (meshvpn-invite:... URI or JSON) from stdin")
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return errors.New("need exactly one invite (file path or meshvpn-invite:... URI)")
+	var inv *enroll.Invite
+	var rawSecret string
+	switch {
+	case *fromStdin:
+		if len(pos) != 0 {
+			return errors.New("no positional arguments when --stdin is set")
+		}
+		inv, rawSecret, err = readInviteFromStdin(stdin)
+	case len(pos) != 1:
+		return errors.New("need exactly one invite (file path, -, --stdin, or meshvpn-invite:... URI)")
+	case pos[0] == "-":
+		inv, rawSecret, err = readInviteFromStdin(stdin)
+	default:
+		if strings.HasPrefix(strings.TrimSpace(pos[0]), enroll.InviteURIPrefix) || strings.HasPrefix(strings.TrimSpace(pos[0]), "{") {
+			rawSecret = pos[0]
+		}
+		inv, err = enroll.ParseInvite(pos[0])
 	}
-	inv, err := enroll.ParseInvite(pos[0])
 	if err != nil {
-		return err
+		return redactInviteErr(err, rawSecret, "")
 	}
 	mgr := enroll.NewManager(resolveStateDir(*stateDir))
 	mgr.Client.Timeout = *timeout
@@ -72,7 +90,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) error {
 
 	res, err := mgr.Enroll(ctx, inv, *force)
 	if err != nil {
-		return err
+		return redactInviteErr(err, rawSecret, inv.BundleToken)
 	}
 	if *asJSON {
 		return json.NewEncoder(stdout).Encode(struct {
@@ -95,6 +113,49 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) error {
 	}
 	_, err = fmt.Fprintf(stdout, "enrolled network=%s device=%s seq=%d status=%s authority=%s\n",
 		inv.NetworkID, inv.DeviceID, res.Seq, res.Status, res.AuthorityURL)
+	return err
+}
+
+func readInviteFromStdin(stdin io.Reader) (*enroll.Invite, string, error) {
+	if stdin == nil {
+		return nil, "", errors.New("stdin is not available")
+	}
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxInviteInputBytes+1))
+	if err != nil {
+		return nil, "", errors.New("failed to read invite from stdin")
+	}
+	if len(raw) > maxInviteInputBytes {
+		return nil, "", fmt.Errorf("invite input exceeds %d-byte limit", maxInviteInputBytes)
+	}
+	text := string(raw)
+	inv, err := enroll.ParseInviteArg(text)
+	if err != nil {
+		if code := enroll.InviteErrorCode(err); code != "" {
+			return nil, text, fmt.Errorf("enroll: %s", code)
+		}
+		return nil, text, err
+	}
+	return inv, text, nil
+}
+
+func redactInviteErr(err error, rawInput, token string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	changed := false
+	if token != "" && strings.Contains(msg, token) {
+		msg = strings.ReplaceAll(msg, token, "[REDACTED]")
+		changed = true
+	}
+	trimmed := strings.TrimSpace(rawInput)
+	if trimmed != "" && strings.Contains(msg, trimmed) {
+		msg = strings.ReplaceAll(msg, trimmed, "[REDACTED]")
+		changed = true
+	}
+	if changed {
+		return errors.New(msg)
+	}
 	return err
 }
 

@@ -37,6 +37,34 @@ const (
 	stateFileVersion = 1
 )
 
+// Upper bounds for files read back from the state directory or from the
+// invite argument. Each file is attacker-influenced only through what a
+// caller hands us, but a hostile or corrupted file must not make the client
+// allocate without limit. maxBundleFileBytes matches
+// csync.MaxGetBundleResponseBytes, the largest bundle the protocol allows.
+const (
+	maxStateFileBytes  = 8 << 20
+	maxBundleFileBytes = 8 << 20
+	maxKeyFileBytes    = 64 << 10
+	maxInviteFileBytes = 64 << 10
+	maxTunnelFileBytes = 64 << 10
+)
+
+// readFileBounded reads path, failing with a wrapped error when the file is
+// larger than limit bytes. A missing file keeps its os.ErrNotExist error.
+func readFileBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // paths are controlled by the caller
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := readBounded(f, limit)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	return b, nil
+}
+
 // ErrNotEnrolled is returned when an operation requires prior enrollment.
 var ErrNotEnrolled = errors.New("enroll: client is not enrolled")
 
@@ -310,7 +338,7 @@ func (st *Store) HasActiveBundle() bool {
 
 // LoadState reads and validates state.json.
 func (st *Store) LoadState() (*State, error) {
-	raw, err := os.ReadFile(st.StatePath()) //nolint:gosec // controlled path inside stateDir
+	raw, err := readFileBounded(st.StatePath(), maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w in %s (run 'meshvpn enroll <invite>' first)", ErrNotEnrolled, st.dir)
@@ -361,7 +389,7 @@ func (st *Store) SaveState(s *State) error {
 
 // LoadActiveBundleRaw returns the raw CBOR bytes of the active bundle.
 func (st *Store) LoadActiveBundleRaw() ([]byte, error) {
-	raw, err := os.ReadFile(st.BundlePath()) //nolint:gosec // controlled path inside stateDir
+	raw, err := readFileBounded(st.BundlePath(), maxBundleFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w in %s", ErrNoActiveBundle, st.dir)

@@ -92,7 +92,7 @@ func WriteTunnelInfo(dir string, ti *TunnelInfo) error {
 // error wraps os.ErrNotExist when no engine advertises one. A stale file
 // (engine killed) loads fine; dialing it then fails fast.
 func LoadTunnelInfo(dir string) (*TunnelInfo, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, tunnelInfoFile)) //nolint:gosec // fixed name in the state dir
+	raw, err := readFileBounded(filepath.Join(dir, tunnelInfoFile), maxTunnelFileBytes) // fixed name in the state dir
 	if err != nil {
 		return nil, err
 	}

@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/url"
-	"os"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -317,7 +316,7 @@ func ParseInvite(arg string) (*Invite, error) {
 	if strings.HasPrefix(trimmed, InviteURIPrefix) || strings.HasPrefix(trimmed, "{") {
 		return ParseInviteArg(trimmed)
 	}
-	raw, err := os.ReadFile(trimmed) //nolint:gosec // user-supplied invite file path
+	raw, err := readFileBounded(trimmed, maxInviteFileBytes) // user-supplied invite file path
 	if err != nil {
 		return nil, fmt.Errorf("enroll: read invite file: %w", err)
 	}

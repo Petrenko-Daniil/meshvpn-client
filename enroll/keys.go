@@ -111,7 +111,7 @@ func LoadKey(stateDir string) (*DeviceKey, error) {
 		return nil, errors.New("enroll: empty state dir")
 	}
 	path := KeyPath(stateDir)
-	raw, err := os.ReadFile(path) //nolint:gosec // controlled path inside stateDir
+	raw, err := readFileBounded(path, maxKeyFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w in %s (run 'meshvpn keygen' first)", ErrKeyNotFound, stateDir)

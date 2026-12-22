@@ -1,7 +1,7 @@
 // meshvpn is the MeshVPN native client for Linux and Windows.
 //
 //	meshvpn keygen [--state-dir DIR] [--force] [--json]
-//	meshvpn enroll <invite> [--state-dir DIR] [--force] [--timeout 30s] [--json]
+//	meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
 //	meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--explain-log FILE]
 //	meshvpn down
@@ -47,7 +47,7 @@ func main() {
 	if ok, code := runAsService(os.Args[1:]); ok {
 		os.Exit(code)
 	}
-	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(dispatchIO(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 // serviceStop delivers a service manager Stop to waitForSignal (Windows
@@ -59,7 +59,7 @@ func usage(w io.Writer) int {
 
 usage:
   meshvpn keygen [--state-dir DIR] [--force] [--json]
-  meshvpn enroll <invite> [--state-dir DIR] [--force] [--timeout 30s] [--json]
+  meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
   meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--explain-log FILE]
   meshvpn down
@@ -75,6 +75,10 @@ usage:
 }
 
 func dispatch(args []string, stdout, stderr io.Writer) int {
+	return dispatchIO(args, nil, stdout, stderr)
+}
+
+func dispatchIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		return usage(stderr)
 	}
@@ -83,7 +87,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "keygen":
 		err = cmdKeygen(args[1:], stdout, stderr)
 	case "enroll":
-		err = cmdEnroll(args[1:], stdout, stderr)
+		err = cmdEnrollIO(args[1:], stdin, stdout, stderr)
 	case "bundle":
 		err = cmdBundle(args[1:], stdout, stderr)
 	case "run":
