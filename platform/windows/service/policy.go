@@ -3,10 +3,19 @@
 // service_windows.go.
 package service
 
-import "time"
+import (
+	"errors"
+	"strings"
+	"time"
+	"unicode/utf16"
+)
 
 // DefaultName is the service name.
 const DefaultName = "MeshVPN"
+
+// BFEDependency is the Windows Base Filtering Engine service name that MeshVPN
+// depends on so persistent WFP filters are active before MeshVPN starts.
+const BFEDependency = "BFE"
 
 // StateDirSDDL restricts the service state directory to NT AUTHORITY\SYSTEM
 // and BUILTIN\Administrators with a protected DACL (blocking inheritance from
@@ -83,4 +92,56 @@ func DefaultRecoveryPolicy() RecoveryPolicy {
 		ResetPeriodSeconds: DefaultResetPeriodSeconds,
 		OnNonCrashFailures: true,
 	}
+}
+
+// withBFEDependency returns deps with BFEDependency appended when not already
+// present (case-insensitive), without mutating the input slice.
+func withBFEDependency(deps []string) ([]string, bool) {
+	for _, d := range deps {
+		if strings.EqualFold(d, BFEDependency) {
+			return deps, false
+		}
+	}
+	out := make([]string, len(deps)+1)
+	copy(out, deps)
+	out[len(deps)] = BFEDependency
+	return out, true
+}
+
+// ensureBFEDependencyWith reads the current dependencies via get and calls set
+// only when BFEDependency is missing.
+func ensureBFEDependencyWith(get func() ([]string, error), set func([]string) error) (bool, error) {
+	deps, err := get()
+	if err != nil {
+		return false, err
+	}
+	updated, changed := withBFEDependency(deps)
+	if !changed {
+		return false, nil
+	}
+	if err := set(updated); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// encodeDependenciesBlock encodes service dependency names as the
+// double-null-terminated UTF-16 multi-string expected by ChangeServiceConfig.
+func encodeDependenciesBlock(deps []string) ([]uint16, error) {
+	var b strings.Builder
+	for _, d := range deps {
+		if d == "" {
+			continue
+		}
+		if strings.ContainsRune(d, 0) {
+			return nil, errors.New("service: dependency name contains NUL byte")
+		}
+		b.WriteString(d)
+		b.WriteByte(0)
+	}
+	if b.Len() == 0 {
+		return nil, nil
+	}
+	b.WriteByte(0)
+	return utf16.Encode([]rune(b.String())), nil
 }

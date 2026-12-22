@@ -465,10 +465,49 @@ func mgrServiceConfig(c Config) mgr.Config {
 		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
 		StartType:    mgr.StartAutomatic,
 		ErrorControl: mgr.ErrorNormal,
-		Dependencies: []string{"BFE"},
+		Dependencies: []string{BFEDependency},
 		DisplayName:  c.DisplayName,
 		Description:  c.Description,
 	}
+}
+
+// ensureBFEDependency checks an already-installed service's Dependencies and
+// adds BFEDependency via ChangeServiceConfig when missing, leaving all other
+// service settings untouched.
+func ensureBFEDependency(s *mgr.Service) (bool, error) {
+	return ensureBFEDependencyWith(
+		func() ([]string, error) {
+			cfg, err := s.Config()
+			if err != nil {
+				return nil, err
+			}
+			return cfg.Dependencies, nil
+		},
+		func(deps []string) error {
+			block, err := encodeDependenciesBlock(deps)
+			if err != nil {
+				return err
+			}
+			var depsPtr *uint16
+			if len(block) > 0 {
+				depsPtr = &block[0]
+			}
+			defer runtime.KeepAlive(block)
+			return windows.ChangeServiceConfig(
+				s.Handle,
+				windows.SERVICE_NO_CHANGE,
+				windows.SERVICE_NO_CHANGE,
+				windows.SERVICE_NO_CHANGE,
+				nil,
+				nil,
+				nil,
+				depsPtr,
+				nil,
+				nil,
+				nil,
+			)
+		},
+	)
 }
 
 // Install registers the service: automatic start (after BFE), restart 5 s
@@ -487,7 +526,14 @@ func Install(c Config) error {
 	}
 	defer func() { _ = m.Disconnect() }()
 	if s, err := m.OpenService(c.Name); err == nil {
+		updated, migErr := ensureBFEDependency(s)
 		_ = s.Close()
+		if migErr != nil {
+			return fmt.Errorf("service: %s is already installed (ensure BFE dependency: %w)", c.Name, migErr)
+		}
+		if updated {
+			return fmt.Errorf("service: %s is already installed (added BFE dependency; uninstall it first to reinstall)", c.Name)
+		}
 		return fmt.Errorf("service: %s is already installed (uninstall it first)", c.Name)
 	}
 	s, err := m.CreateService(c.Name, c.Exe, mgrServiceConfig(c), c.Args...)
@@ -528,9 +574,13 @@ func Uninstall(name string, timeout time.Duration) error {
 	return nil
 }
 
-// Start starts the service and waits until it runs or stops.
+// Start ensures the BFE dependency is present on already-installed services,
+// then starts the service and waits until it runs or stops.
 func Start(name string, timeout time.Duration) error {
 	return withService(name, func(s *mgr.Service) error {
+		if _, err := ensureBFEDependency(s); err != nil {
+			return fmt.Errorf("service: ensure BFE dependency for %s: %w", name, err)
+		}
 		if err := s.Start(); err != nil {
 			return fmt.Errorf("service: start %s: %w", name, err)
 		}

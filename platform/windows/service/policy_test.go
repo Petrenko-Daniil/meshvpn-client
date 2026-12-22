@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -62,3 +63,95 @@ func TestServiceConstantsAndConfig(t *testing.T) {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
+
+func TestWithBFEDependency(t *testing.T) {
+	orig := []string{"RpcSs", "nsi"}
+	got, changed := withBFEDependency(orig)
+	if !changed {
+		t.Fatal("expected changed=true when BFE is missing")
+	}
+	if !slices.Equal(got, []string{"RpcSs", "nsi", "BFE"}) {
+		t.Fatalf("got %v, want [RpcSs nsi BFE]", got)
+	}
+	if !slices.Equal(orig, []string{"RpcSs", "nsi"}) {
+		t.Fatalf("input slice mutated: %v", orig)
+	}
+
+	emptyGot, changed := withBFEDependency(nil)
+	if !changed || !slices.Equal(emptyGot, []string{"BFE"}) {
+		t.Fatalf("nil deps -> (%v, %v), want ([BFE], true)", emptyGot, changed)
+	}
+
+	for _, existing := range [][]string{{"BFE"}, {"bfe"}, {"RpcSs", "Bfe"}} {
+		same, changed := withBFEDependency(existing)
+		if changed || !slices.Equal(same, existing) {
+			t.Errorf("withBFEDependency(%v) = (%v, %v), want unchanged", existing, same, changed)
+		}
+	}
+}
+
+func TestEnsureBFEDependencyWith(t *testing.T) {
+	var saved []string
+	updated, err := ensureBFEDependencyWith(
+		func() ([]string, error) { return []string{"RpcSs"}, nil },
+		func(deps []string) error {
+			saved = deps
+			return nil
+		},
+	)
+	if err != nil || !updated {
+		t.Fatalf("got (%v, %v), want (true, nil)", updated, err)
+	}
+	if !slices.Equal(saved, []string{"RpcSs", "BFE"}) {
+		t.Fatalf("saved = %v, want [RpcSs BFE]", saved)
+	}
+
+	called := false
+	updated, err = ensureBFEDependencyWith(
+		func() ([]string, error) { return []string{"bfe"}, nil },
+		func([]string) error {
+			called = true
+			return nil
+		},
+	)
+	if err != nil || updated || called {
+		t.Fatalf("existing BFE should be no-op: updated=%v err=%v called=%v", updated, err, called)
+	}
+
+	wantErr := errTestSentinel
+	if _, err := ensureBFEDependencyWith(
+		func() ([]string, error) { return nil, wantErr },
+		func([]string) error { return nil },
+	); !errors.Is(err, wantErr) {
+		t.Fatalf("get error = %v, want %v", err, wantErr)
+	}
+	if _, err := ensureBFEDependencyWith(
+		func() ([]string, error) { return nil, nil },
+		func([]string) error { return wantErr },
+	); !errors.Is(err, wantErr) {
+		t.Fatalf("set error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestEncodeDependenciesBlock(t *testing.T) {
+	got, err := encodeDependenciesBlock([]string{"RpcSs", "", "BFE"})
+	if err != nil {
+		t.Fatalf("encodeDependenciesBlock: %v", err)
+	}
+	want := []uint16{'R', 'p', 'c', 'S', 's', 0, 'B', 'F', 'E', 0, 0}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if empty, err := encodeDependenciesBlock(nil); err != nil || empty != nil {
+		t.Fatalf("nil deps = (%v, %v), want (nil, nil)", empty, err)
+	}
+	if _, err := encodeDependenciesBlock([]string{"bad\x00dep"}); err == nil {
+		t.Fatal("expected error for embedded NUL in dependency name")
+	}
+}
+
+var errTestSentinel = &sentinelErr{"boom"}
+
+type sentinelErr struct{ msg string }
+
+func (e *sentinelErr) Error() string { return e.msg }
