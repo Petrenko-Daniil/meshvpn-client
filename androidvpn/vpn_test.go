@@ -1,0 +1,278 @@
+package androidvpn
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"meshvpn.local/client/agent"
+	"meshvpn.local/client/engine"
+	"meshvpn.local/client/pathconf"
+	"meshvpn.local/core/path"
+)
+
+type fakeProtector struct {
+	fds []int32
+	err error
+}
+
+func (p *fakeProtector) Protect(fd int32) error {
+	p.fds = append(p.fds, fd)
+	return p.err
+}
+
+type fakeRuntime struct {
+	started  bool
+	stopped  bool
+	startErr error
+	stopErr  error
+	dropped  uint64
+}
+
+func (f *fakeRuntime) Start() error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	return nil
+}
+
+func (f *fakeRuntime) Shutdown() error {
+	f.stopped = true
+	return f.stopErr
+}
+
+func (f *fakeRuntime) Dropped() uint64 { return f.dropped }
+
+type fakeStatus struct {
+	snap    agent.Snapshot
+	primary path.PathID
+}
+
+func (f *fakeStatus) Snapshot() agent.Snapshot   { return f.snap }
+func (f *fakeStatus) Primary(string) path.PathID { return f.primary }
+
+func testPathFile() *pathconf.File {
+	return &pathconf.File{
+		Version: pathconf.Version,
+		Probe:   pathconf.Probe{Target: "192.0.2.1:80"},
+		Paths: []pathconf.Entry{
+			{
+				ID:        "p1",
+				Entry:     "entry-1",
+				Exit:      "exit-1",
+				Transport: "socks",
+				Outbound:  json.RawMessage(`{"type":"socks","tag":"x","server":"192.0.2.1","server_port":1080,"version":"5"}`),
+			},
+		},
+	}
+}
+
+func TestRunnerValidation(t *testing.T) {
+	r := NewRunner()
+	p := &fakeProtector{}
+	stateDir := t.TempDir()
+
+	if err := r.Start(nil, p); err == nil {
+		t.Fatal("expected error for nil config")
+	}
+	if err := r.Start(&Config{TunFD: 10, StateDir: stateDir}, nil); err == nil {
+		t.Fatal("expected error for nil protector")
+	}
+	for i, bad := range []Config{
+		{TunFD: 0, StateDir: stateDir},
+		{TunFD: -3, StateDir: stateDir},
+		{TunFD: 10, StateDir: ""},
+		{TunFD: 10, StateDir: stateDir, TunName: "this-name-is-too-long"},
+		{TunFD: 10, StateDir: stateDir, MTU: -1},
+		{TunFD: 10, StateDir: stateDir, TunAddress: "not-a-cidr"},
+		{TunFD: 10, StateDir: stateDir, TunAddress: "198.18.0.1/31"},
+		{TunFD: 10, StateDir: stateDir, TunAddress: "2001:db8::1/64"},
+	} {
+		c := bad
+		if err := r.Start(&c, p); err == nil {
+			t.Errorf("case %d: expected validation error", i)
+		}
+	}
+}
+
+func TestRunnerLifecycleAndParams(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	var gotEngCfg engine.Config
+	rt := &fakeRuntime{dropped: 3}
+	snap := &fakeStatus{
+		primary: "p1",
+		snap: agent.Snapshot{
+			Paths: []path.Info{
+				{Path: "p1", Verified: true, State: path.Healthy},
+			},
+		},
+	}
+
+	r := NewRunner()
+	r.now = func() time.Time { return now }
+	r.loadConfig = func(sd, pf string, _ func() time.Time) (*loadedConfig, error) {
+		if sd != stateDir {
+			t.Errorf("loadConfig stateDir = %q, want %q", sd, stateDir)
+		}
+		if pf != "" {
+			t.Errorf("loadConfig pathsFile = %q, want empty", pf)
+		}
+		return &loadedConfig{file: testPathFile(), bundleSeq: 7}, nil
+	}
+	r.newRuntime = func(engCfg engine.Config, _ *pathconf.File) (runtimeHandle, statusSource, error) {
+		gotEngCfg = engCfg
+		return rt, snap, nil
+	}
+
+	if st := r.Status(); st.Running || st.State != "stopped" {
+		t.Fatalf("initial status = %+v, want stopped", st)
+	}
+
+	p := &fakeProtector{}
+	cfg := &Config{
+		TunFD:     17,
+		TunName:   "mvtun0",
+		MTU:       1420,
+		DNSServer: "198.51.100.53",
+		IPv4Only:  true,
+		StateDir:  stateDir,
+	}
+	if err := r.Start(cfg, p); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !rt.started {
+		t.Fatal("runtime was not started")
+	}
+
+	// Default cache dir was created under StateDir.
+	if info, err := os.Stat(filepath.Join(stateDir, "cache")); err != nil || !info.IsDir() {
+		t.Fatalf("default cache dir not created: %v", err)
+	}
+
+	// Engine config received TUN fd, gVisor stack, DNS, and Protect callback.
+	if gotEngCfg.TUN == nil {
+		t.Fatal("engine TUN config is nil")
+	}
+	if gotEngCfg.TUN.FD != 17 || gotEngCfg.TUN.Name != "mvtun0" || gotEngCfg.TUN.MTU != 1420 {
+		t.Fatalf("unexpected TUN config: %+v", gotEngCfg.TUN)
+	}
+	if gotEngCfg.TUN.Stack != "gvisor" {
+		t.Fatalf("TUN stack = %q, want gvisor", gotEngCfg.TUN.Stack)
+	}
+	if gotEngCfg.TUN.DNSServer != "198.51.100.53" || !gotEngCfg.TUN.IPv4Only {
+		t.Fatalf("unexpected DNS config: %+v", gotEngCfg.TUN)
+	}
+	if gotEngCfg.Protect == nil {
+		t.Fatal("engine Protect callback is nil")
+	}
+	if err := gotEngCfg.Protect(99); err != nil {
+		t.Fatalf("Protect(99): %v", err)
+	}
+	if len(p.fds) != 1 || p.fds[0] != 99 {
+		t.Fatalf("protector saw %v, want [99]", p.fds)
+	}
+	p.err = errors.New("denied")
+	if err := gotEngCfg.Protect(100); err == nil {
+		t.Fatal("expected Protect error propagation")
+	}
+
+	// Double start rejected.
+	if err := r.Start(cfg, p); err == nil {
+		t.Fatal("expected error on double start")
+	}
+
+	// Status reports live metadata and elapsed uptime.
+	now = now.Add(42 * time.Second)
+	st := r.Status()
+	if !st.Running || st.State != "connected" || st.PathID != "p1" || st.Server != "entry-1" || st.Exit != "exit-1" || st.Transport != "socks" || st.BundleSeq != 7 || st.UptimeSeconds != 42 || st.DroppedEvents != 3 {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// Stop is clean and idempotent.
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !rt.stopped {
+		t.Fatal("runtime was not shut down")
+	}
+	if st := r.Status(); st.Running || st.State != "stopped" || st.UptimeSeconds != 0 {
+		t.Fatalf("status after stop = %+v, want stopped", st)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+}
+
+func TestRunnerStartFailureAndDefaults(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	cacheDir := filepath.Join(base, "cache")
+
+	var gotEngCfg engine.Config
+	rt := &fakeRuntime{startErr: errors.New("boom")}
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: testPathFile()}, nil
+	}
+	r.newRuntime = func(engCfg engine.Config, _ *pathconf.File) (runtimeHandle, statusSource, error) {
+		gotEngCfg = engCfg
+		return rt, &fakeStatus{}, nil
+	}
+
+	err := r.Start(&Config{TunFD: 5, StateDir: stateDir, CacheDir: cacheDir}, &fakeProtector{})
+	if err == nil {
+		t.Fatal("expected Start error")
+	}
+	if !rt.stopped {
+		t.Fatal("failed Start did not shut down runtime")
+	}
+	if gotEngCfg.TUN.DNSServer != "1.1.1.1" || gotEngCfg.TUN.Address.String() != "198.18.0.1/29" {
+		t.Fatalf("unexpected defaults: %+v", gotEngCfg.TUN)
+	}
+	if info, err := os.Stat(cacheDir); err != nil || !info.IsDir() {
+		t.Fatalf("explicit cache dir not created: %v", err)
+	}
+	st := r.Status()
+	if st.Running || st.State != "error" || st.LastError != "boom" {
+		t.Fatalf("status after failed Start = %+v", st)
+	}
+}
+
+func TestRunnerMissingBundle(t *testing.T) {
+	r := NewRunner()
+	err := r.Start(&Config{TunFD: 5, StateDir: t.TempDir()}, &fakeProtector{})
+	if err == nil {
+		t.Fatal("expected error when no active bundle exists")
+	}
+}
+
+func TestRunnerPathsFile(t *testing.T) {
+	base := t.TempDir()
+	pathsFile := filepath.Join(base, "paths.json")
+	raw, err := json.Marshal(testPathFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathsFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRunner()
+	rt := &fakeRuntime{}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, &fakeStatus{}, nil
+	}
+	if err := r.Start(&Config{TunFD: 5, StateDir: filepath.Join(base, "state"), PathsFile: pathsFile}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start with PathsFile: %v", err)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
