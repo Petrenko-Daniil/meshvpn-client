@@ -96,6 +96,76 @@ func TestVerifyAndInstallRollsBackBundleOnSaveStateError(t *testing.T) {
 	}
 }
 
+func TestVerifyAndInstallHoldsStoreLock(t *testing.T) {
+	mgr, w, pub, _, _ := enrolledTwoAuthorities(t)
+	st := mgr.Store
+	s1, err := st.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadKey(st.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
+	b3 := w.makeBundle(t, bundleOpts{seq: 3, devicePub: pub, entryIPByte: 13})
+
+	// Simulate another process (CLI or daemon) holding the store lock.
+	unlock, err := NewStore(st.Dir()).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			unlock()
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.VerifyAndInstall(b2, s1, key, nil, 0)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("VerifyAndInstall proceeded while store lock was held (err=%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Simulate the lock holder committing b3 to bundle.cbor before state.json
+	// becomes unwritable; once VerifyAndInstall acquires the lock it must read
+	// b3 as prevRaw and preserve it on rollback instead of restoring b1.
+	if err := writeFileAtomic(st.BundlePath(), b3, filePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(st.StatePath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(st.StatePath(), dirPerm); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	released = true
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected VerifyAndInstall error when SaveState fails")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("VerifyAndInstall never completed after store lock was released")
+	}
+	gotRaw, err := st.LoadActiveBundleRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotRaw, b3) {
+		t.Fatal("VerifyAndInstall rollback did not preserve bundle written by lock holder")
+	}
+}
+
 func TestVerifyAndInstallRemovesNewBundleOnSaveStateError(t *testing.T) {
 	w := newTestWorld(t)
 	dir := t.TempDir()

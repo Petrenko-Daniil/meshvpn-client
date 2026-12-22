@@ -816,7 +816,7 @@ func (m *Manager) installLocked(raw []byte, s *State, key *DeviceKey, opsDigest 
 			cur = fresh
 		}
 	}
-	return m.Store.VerifyAndInstall(raw, cur, key, opsDigest, 0)
+	return m.Store.verifyAndInstallLocked(raw, cur, key, opsDigest, 0)
 }
 
 func (m *Manager) saveStateLocked(s *State) error {
@@ -865,7 +865,7 @@ func (m *Manager) ImportFile(bundlePath string) (*InstallResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
 }
 
 // ImportFileWithPin is like ImportFile for a fresh offline device that has
@@ -895,7 +895,7 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 		if err != nil {
 			return nil, err
 		}
-		return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+		return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
 	}
 	if !errors.Is(err, ErrNotEnrolled) {
 		return nil, err
@@ -920,7 +920,7 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 	if err != nil {
 		return nil, err
 	}
-	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
 }
 
 func readBundleFile(bundlePath string) ([]byte, error) {

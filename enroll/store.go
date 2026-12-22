@@ -341,11 +341,29 @@ func (st *Store) nowHLC() uint64 {
 }
 
 // VerifyAndInstall verifies raw with core/bundle.Verify (including chain fork
-// resolution per spec/bundle/README.md §6 step 8). If verification fails, the
-// existing active bundle and state on disk remain untouched. If ResultOK, the
-// active bundle and state (including any rotated BundleToken) are atomically
-// replaced.
+// resolution per spec/bundle/README.md §6 step 8). It holds Store.Lock across
+// reading, verifying, writing, saving state, and rollback so concurrent
+// callers (including CLI and daemon processes) cannot interleave and roll back
+// a newer installed bundle. If verification fails, the existing active bundle
+// and state on disk remain untouched. If ResultOK, the active bundle and state
+// (including any rotated BundleToken) are atomically replaced.
 func (st *Store) VerifyAndInstall(raw []byte, s *State, key *DeviceKey, opsDigest []byte, opCount uint64) (*InstallResult, error) {
+	if s == nil {
+		return nil, errors.New("enroll: nil state")
+	}
+	if key == nil {
+		return nil, errors.New("enroll: nil device key")
+	}
+	unlock, err := st.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return st.verifyAndInstallLocked(raw, s, key, opsDigest, opCount)
+}
+
+// verifyAndInstallLocked requires the caller to hold st.Lock.
+func (st *Store) verifyAndInstallLocked(raw []byte, s *State, key *DeviceKey, opsDigest []byte, opCount uint64) (*InstallResult, error) {
 	if s == nil {
 		return nil, errors.New("enroll: nil state")
 	}
