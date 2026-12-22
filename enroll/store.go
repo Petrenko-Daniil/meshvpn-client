@@ -241,7 +241,7 @@ func (st *Store) BundlePath() string { return filepath.Join(st.dir, BundleFileNa
 // bundle and a state.json from different updates. The lock is advisory
 // (flock / LockFileEx) and released by the OS if the process dies.
 func (st *Store) Lock() (func(), error) {
-	if err := os.MkdirAll(st.dir, dirPerm); err != nil {
+	if err := ensureStateDir(st.dir); err != nil {
 		return nil, fmt.Errorf("enroll: create state dir: %w", err)
 	}
 	f, err := os.OpenFile(filepath.Join(st.dir, LockFileName), os.O_RDWR|os.O_CREATE, filePerm) //nolint:gosec // fixed name in the state dir

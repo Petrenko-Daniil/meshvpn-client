@@ -33,14 +33,54 @@ import (
 // so it never briefly inherits permissive %ProgramData% permissions. Existing
 // directories are checked not to be reparse points before their DACL is set.
 func EnsureDir(dir string) error {
+	return ensureDirWithSDDL(dir, StateDirSDDL)
+}
+
+// EnsurePrivateDir creates dir (and any missing parents) and applies a
+// protected DACL restricting access to NT AUTHORITY\SYSTEM and
+// BUILTIN\Administrators (StateDirSDDL). When the process is not running as
+// SYSTEM or with an enabled Administrators group (for example, a standard user
+// or a UAC-filtered token), the current user SID is also granted full access
+// so the caller does not lock itself out while other local users stay blocked.
+func EnsurePrivateDir(dir string) error {
+	sddl, err := privateDirSDDL()
+	if err != nil {
+		return err
+	}
+	return ensureDirWithSDDL(dir, sddl)
+}
+
+func privateDirSDDL() (string, error) {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("service: query current token user: %w", err)
+	}
+	if tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		return StateDirSDDL, nil
+	}
+	groups, err := tok.GetTokenGroups()
+	if err != nil {
+		return "", fmt.Errorf("service: query current token groups: %w", err)
+	}
+	for _, g := range groups.AllGroups() {
+		if g.Sid != nil && g.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) && g.Attributes&windows.SE_GROUP_ENABLED != 0 {
+			return StateDirSDDL, nil
+		}
+	}
+	return StateDirSDDL + "(A;OICI;FA;;;" + tu.User.Sid.String() + ")", nil
+}
+
+func ensureDirWithSDDL(dir, sddl string) error {
 	if dir == "" {
 		return errors.New("service: state directory path is empty")
 	}
 	dir = filepath.Clean(dir)
-	sd, err := windows.SecurityDescriptorFromString(StateDirSDDL)
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("service: parse state dir SDDL: %w", err)
 	}
+	defer runtime.KeepAlive(sd)
 	dacl, _, err := sd.DACL()
 	if err != nil {
 		return fmt.Errorf("service: state dir DACL: %w", err)
@@ -91,10 +131,8 @@ func EnsureDir(dir string) error {
 		dacl,
 		nil,
 	); err != nil {
-		runtime.KeepAlive(sd)
 		return fmt.Errorf("service: restrict ACL on %s: %w", dir, err)
 	}
-	runtime.KeepAlive(sd)
 	return nil
 }
 

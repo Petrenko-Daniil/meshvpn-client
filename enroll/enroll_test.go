@@ -698,20 +698,8 @@ func TestKeygenPermissionsAndRedaction(t *testing.T) {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 
-	fi, err := os.Stat(KeyPath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key file mode = %o, want 0600", perm)
-	}
-	di, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := di.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("state dir mode = %o, want 0700", perm)
-	}
+	assertPrivateFile(t, KeyPath(dir))
+	assertPrivateDir(t, dir)
 
 	loaded, err := LoadKey(dir)
 	if err != nil {
@@ -947,15 +935,9 @@ func TestEnrollUpdateAndTokenRotation(t *testing.T) {
 		t.Fatalf("Enroll result = %+v, want updated seq=1", res)
 	}
 
-	// Verify 0600 permissions on state.json and bundle.cbor.
+	// Verify restrictive permissions on state.json and bundle.cbor.
 	for _, name := range []string{StateFileName, BundleFileName} {
-		fi, err := os.Stat(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fi.Mode().Perm() != 0o600 {
-			t.Fatalf("%s mode = %o, want 0600", name, fi.Mode().Perm())
-		}
+		assertPrivateFile(t, filepath.Join(dir, name))
 	}
 
 	// Second update with unchanged authority -> not_modified.

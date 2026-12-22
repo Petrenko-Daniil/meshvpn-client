@@ -377,20 +377,8 @@ func TestSaveStateAtomicPermsAndCleanup(t *testing.T) {
 	if err := saveState(path, state{}); err != nil {
 		t.Fatal(err)
 	}
-	di, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := di.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("state dir mode = %o, want 0700", perm)
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("state file mode = %o, want 0600", perm)
-	}
+	assertPrivateDir(t, dir)
+	assertPrivateFile(t, path)
 	// Make target path a directory so Rename fails; temp files must be cleaned up.
 	bad := filepath.Join(dir, "is-dir")
 	if err := os.Mkdir(bad, 0o700); err != nil {

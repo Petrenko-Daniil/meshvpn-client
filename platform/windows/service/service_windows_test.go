@@ -19,6 +19,7 @@ var (
 	_ func(string, time.Duration) error               = Stop
 	_ func(string, func(<-chan struct{}) error) error = Run
 	_ func(string) error                              = EnsureDir
+	_ func(string) error                              = EnsurePrivateDir
 )
 
 func TestMgrRecoveryActions(t *testing.T) {

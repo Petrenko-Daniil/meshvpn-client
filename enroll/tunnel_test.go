@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -265,9 +266,7 @@ func TestTunnelInfoChannel(t *testing.T) {
 	if err := WriteTunnelInfo(dir, ti); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := os.Stat(dir + "/" + tunnelInfoFile); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("tunnel info mode: %v %v", st, err)
-	}
+	assertPrivateFile(t, filepath.Join(dir, tunnelInfoFile))
 	loaded, err := LoadTunnelInfo(dir)
 	if err != nil || *loaded != *ti {
 		t.Fatalf("LoadTunnelInfo = %+v, %v", loaded, err)

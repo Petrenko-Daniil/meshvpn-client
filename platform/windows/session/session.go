@@ -271,7 +271,7 @@ func saveState(path string, st state) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureStateDir(dir); err != nil {
 		return fmt.Errorf("session: state dir: %w", err)
 	}
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
