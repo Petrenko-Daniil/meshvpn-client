@@ -103,7 +103,16 @@ normalize_root() {
 require_abs_path() {
   local name="$1" val="$2"
   [[ -n "$val" && "$val" == /* ]] || die "$name must be an absolute path: $val"
+  [[ "$val" != "/" ]] || die "$name must not be /"
+  [[ "$val" != *"/../"* && "$val" != *"/.." && "$val" != *"/./"* && "$val" != *"/." ]] || \
+    die "$name must not contain . or .. segments: $val"
   [[ "$val" != *$'\n'* && "$val" != *$'\r'* && "$val" != *$'\t'* ]] || die "$name contains control characters"
+}
+
+detect_flag_from_file() {
+  local file="$1" flag="$2"
+  [[ -f "$file" ]] || return 0
+  sed -n -E "s/.*[[:space:]]--${flag}([[:space:]]+|=)([^[:space:]\"';]+).*/\2/p" "$file" | tail -n1
 }
 
 check_no_ctrl_or_space() {
@@ -247,9 +256,17 @@ fi
 if [[ -n "$GEO_DNS" ]]; then
   check_no_ctrl_or_space "--geo-dns" "$GEO_DNS"
 fi
+EXPLAIN_DIR=""
 if [[ -n "$EXPLAIN_LOG" ]]; then
   require_abs_path "--explain-log" "$EXPLAIN_LOG"
   check_no_ctrl_or_space "--explain-log" "$EXPLAIN_LOG"
+  [[ "$EXPLAIN_LOG" != */ ]] || die "--explain-log must be a file path, not a directory: $EXPLAIN_LOG"
+  EXPLAIN_DIR="$(dirname "$EXPLAIN_LOG")"
+  case "$EXPLAIN_DIR" in
+    /|/etc|/usr|/bin|/sbin|/lib|/lib64|/boot|/dev|/proc|/sys)
+      die "--explain-log must not reside directly in system directory: $EXPLAIN_DIR"
+      ;;
+  esac
 fi
 
 [[ -f "$BINARY_SRC" && -r "$BINARY_SRC" ]] || die "missing meshvpn binary: $BINARY_SRC"
@@ -333,11 +350,38 @@ if (( MARK_NUM != 19798 )); then
   DOWN_ARGS+=("--mark" "$MARK_NUM")
 fi
 
+# Collect ReadWritePaths needed under ProtectSystem=strict.
+RW_PATHS=()
+if [[ "$STATE_DIR" != "/var/lib/meshvpn" ]]; then
+  RW_PATHS+=("$STATE_DIR")
+fi
+if [[ -n "$EXPLAIN_DIR" && "$EXPLAIN_DIR" != "/var/lib/meshvpn" && "$EXPLAIN_DIR" != "/run/meshvpn" && "$EXPLAIN_DIR" != "$STATE_DIR" ]]; then
+  RW_PATHS+=("$EXPLAIN_DIR")
+fi
+
+# Capture previously configured tun/mark before rewriting the unit and drop-in
+# so an active upgrade can use SIGKILL to keep the kill switch armed when safe.
+OLD_TUN="mvtun0"
+OLD_MARK="19798"
+for f in "$TARGET_UNIT" "$TARGET_DROPIN"; do
+  val="$(detect_flag_from_file "$f" "tun")"
+  if [[ -n "$val" && "$val" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]]; then
+    OLD_TUN="$val"
+  fi
+  val="$(detect_flag_from_file "$f" "mark")"
+  if [[ -n "$val" && ( "$val" =~ ^[0-9]+$ || "$val" =~ ^0[xX][0-9a-fA-F]+$ ) ]]; then
+    OLD_MARK="$(( val ))"
+  fi
+done
+
 run_cmd install -d -m 0755 "$(dirname "$TARGET_BIN")"
 run_cmd install -d -m 0755 "$(dirname "$TARGET_UNIT")"
 run_cmd install -d -m 0700 "$TARGET_CONFIG_DIR"
 run_cmd install -d -m 0700 "$TARGET_GEO_DIR"
 run_cmd install -d -m 0700 "$TARGET_STATE_DIR"
+if [[ -n "$EXPLAIN_DIR" && ! -d "${DESTDIR}${EXPLAIN_DIR}" ]]; then
+  run_cmd install -d -m 0700 "${DESTDIR}${EXPLAIN_DIR}"
+fi
 
 install_file_atomic "$BINARY_SRC" "$TARGET_BIN" 0755
 
@@ -361,13 +405,17 @@ write_file_atomic "$TARGET_UNIT" 0644 "${unit_content}"$'\n'
 run_cmd install -d -m 0755 "$TARGET_DROPIN_DIR"
 exec_start_cmd="${UP_ARGS[*]}"
 exec_stop_cmd="${DOWN_ARGS[*]}"
+rw_line=""
+if (( ${#RW_PATHS[@]} > 0 )); then
+  rw_line="ReadWritePaths=${RW_PATHS[*]}"$'\n'
+fi
 dropin_content="# Managed by MeshVPN install.sh. Re-run install.sh to update flags.
 [Service]
 ExecStart=
 ExecStart=${exec_start_cmd}
 ExecStopPost=
 ExecStopPost=/bin/sh -c '[ \"\$SERVICE_RESULT\" = success ] && exec ${exec_stop_cmd}; exit 0'
-"
+${rw_line}"
 write_file_atomic "$TARGET_DROPIN" 0644 "$dropin_content"
 
 if [[ -n "$DESTDIR" ]]; then
@@ -408,8 +456,19 @@ fi
 if [[ "$NO_START" -eq 1 ]]; then
   log "installed ${UNIT_NAME} (not started due to --no-start)"
 elif [[ "$has_config" -eq 1 || "$FORCE_START" -eq 1 ]]; then
-  run_cmd systemctl restart "$UNIT_NAME"
-  log "installed and started ${UNIT_NAME}"
+  restart_policy="$(systemctl show -p Restart --value "$UNIT_NAME" 2>/dev/null || true)"
+  if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null && \
+     [[ "$OLD_TUN" == "$TUN" && "$OLD_MARK" == "$MARK_NUM" ]] && \
+     [[ "$restart_policy" == "on-failure" || "$restart_policy" == "always" ]]; then
+    # Fail-closed upgrade: SIGKILL leaves the nftables kill switch and policy
+    # rules in place (SERVICE_RESULT=signal, so ExecStopPost skips `down`), and
+    # systemd auto-restarts the new binary which re-adopts them atomically.
+    run_cmd systemctl kill --signal=SIGKILL --kill-who=main "$UNIT_NAME"
+    log "installed and triggered fail-closed restart of ${UNIT_NAME} (SIGKILL keeps kill switch armed)"
+  else
+    run_cmd systemctl restart "$UNIT_NAME"
+    log "installed and started ${UNIT_NAME} (note: systemctl restart sends SIGTERM, which briefly removes the kill switch if it was running)"
+  fi
 else
   log "installed ${UNIT_NAME} (not started: no enrollment or paths.json found yet)"
   log "next steps:"

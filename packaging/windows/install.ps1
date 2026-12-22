@@ -123,21 +123,407 @@ function Assert-SafeInstallDir {
     Assert-PathChainNoReparse -Path $full
 }
 
-function Set-PrivateStateDirAcl {
+function Assert-SafeStateDir {
     param([Parameter(Mandatory = $true)][string]$Path)
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm($StateDirSDDL)
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw 'StateDir must not be empty.'
+    }
+    if ($Path.StartsWith('\\')) {
+        throw "StateDir '$Path' must not be a UNC or device path."
+    }
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+    if ($full -eq '' -or [string]::Equals($full, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "StateDir '$Path' must not be a drive root."
+    }
+    $leaf = [System.IO.Path]::GetFileName($full)
+    if (-not [string]::Equals($leaf, 'meshvpn', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "StateDir '$full' must have leaf directory name 'MeshVPN' (got '$leaf') so a user directory's ACL is never replaced."
+    }
+    foreach ($exact in @($env:ProgramData, $env:ALLUSERSPROFILE)) {
+        if (-not [string]::IsNullOrWhiteSpace($exact) -and (Test-SameWindowsPath -A $full -B $exact)) {
+            throw "StateDir '$full' must not be protected directory '$exact'."
+        }
+    }
+    $protectedRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in @(
+        $env:SystemRoot,
+        $env:WINDIR,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramW6432,
+        $env:USERPROFILE,
+        $env:PUBLIC,
+        $env:APPDATA,
+        $env:LOCALAPPDATA,
+        $env:OneDrive,
+        $env:TEMP,
+        $env:TMP
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $protectedRoots.Add($candidate)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) {
+        $protectedRoots.Add((Join-Path ($env:SystemDrive.TrimEnd('\', '/') + '\') 'Users'))
+    }
+    foreach ($pRoot in $protectedRoots) {
+        if ((Test-SameWindowsPath -A $full -B $pRoot) -or (Test-IsUnderDirectory -Path $full -Parent $pRoot)) {
+            throw "StateDir '$full' must not be inside protected or user directory '$pRoot'."
+        }
+    }
+    Assert-PathChainNoReparse -Path $full
+}
+
+if (-not ('MeshVpn.StateDirAcl' -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+namespace MeshVpn {
+    public static class StateDirAcl {
+        private const uint SDDL_REVISION_1 = 1;
+        private const uint READ_CONTROL = 0x00020000;
+        private const uint WRITE_DAC = 0x00040000;
+        private const uint WRITE_OWNER = 0x00080000;
+        private const uint FILE_READ_ATTRIBUTES = 0x00000080;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_SHARE_DELETE = 0x00000004;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const int SE_FILE_OBJECT = 1;
+        private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+        private const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+        private const ushort SE_DACL_PROTECTED = 0x1000;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private const int ERROR_ALREADY_EXISTS = 183;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SECURITY_ATTRIBUTES {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateDirectoryW(string lpPathName, ref SECURITY_ATTRIBUTES lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string StringSecurityDescriptor,
+            uint StringSDRevision,
+            out IntPtr SecurityDescriptor,
+            out uint SecurityDescriptorSize);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSecurityDescriptorOwner(
+            IntPtr pSecurityDescriptor,
+            out IntPtr pOwner,
+            [MarshalAs(UnmanagedType.Bool)] out bool lpbOwnerDefaulted);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSecurityDescriptorDacl(
+            IntPtr pSecurityDescriptor,
+            [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclPresent,
+            out IntPtr pDacl,
+            [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclDefaulted);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSecurityDescriptorControl(
+            IntPtr pSecurityDescriptor,
+            out ushort pControl,
+            out uint lpdwRevision);
+
+        [DllImport("advapi32.dll", SetLastError = false)]
+        private static extern uint SetSecurityInfo(
+            IntPtr handle,
+            int ObjectType,
+            uint SecurityInfo,
+            IntPtr psidOwner,
+            IntPtr psidGroup,
+            IntPtr pDacl,
+            IntPtr pSacl);
+
+        [DllImport("advapi32.dll", SetLastError = false)]
+        private static extern uint GetSecurityInfo(
+            IntPtr handle,
+            int ObjectType,
+            uint SecurityInfo,
+            out IntPtr ppsidOwner,
+            out IntPtr ppsidGroup,
+            out IntPtr ppDacl,
+            out IntPtr ppSacl,
+            out IntPtr ppSecurityDescriptor);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+        [DllImport("advapi32.dll", SetLastError = false)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
+
+        private static void VerifyNoReparseAncestors(string dir) {
+            string cur = Path.GetFullPath(dir).TrimEnd('\\', '/');
+            string root = (Path.GetPathRoot(cur) ?? string.Empty).TrimEnd('\\', '/');
+            while (!string.IsNullOrEmpty(cur) && !string.Equals(cur, root, StringComparison.OrdinalIgnoreCase)) {
+                IntPtr h = CreateFileW(
+                    cur,
+                    FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (h == INVALID_HANDLE_VALUE) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                        string parentMissing = Path.GetDirectoryName(cur);
+                        if (string.IsNullOrEmpty(parentMissing) || string.Equals(parentMissing, cur, StringComparison.OrdinalIgnoreCase)) {
+                            break;
+                        }
+                        cur = parentMissing.TrimEnd('\\', '/');
+                        continue;
+                    }
+                    throw new Win32Exception(err, "Failed to open ancestor directory '" + cur + "'.");
+                }
+                try {
+                    BY_HANDLE_FILE_INFORMATION info;
+                    if (!GetFileInformationByHandle(h, out info)) {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to inspect ancestor directory '" + cur + "'.");
+                    }
+                    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                        throw new InvalidOperationException("Ancestor directory '" + cur + "' must not be a symlink or reparse point.");
+                    }
+                    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        throw new InvalidOperationException("Ancestor path '" + cur + "' is not a directory.");
+                    }
+                } finally {
+                    CloseHandle(h);
+                }
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) {
+                    break;
+                }
+                cur = parent.TrimEnd('\\', '/');
+            }
+        }
+
+        public static void EnsureDirectory(string path, string daclSddl) {
+            if (string.IsNullOrWhiteSpace(path)) {
+                throw new ArgumentException("State directory path is empty.", "path");
+            }
+            string full = Path.GetFullPath(path).TrimEnd('\\', '/');
+            string parent = Path.GetDirectoryName(full);
+            bool isSystem = false;
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
+                if (id.User != null && string.Equals(id.User.Value, "S-1-5-18", StringComparison.OrdinalIgnoreCase)) {
+                    isSystem = true;
+                }
+            }
+            string fullSddl = (isSystem ? "O:SY" : "O:BA") + daclSddl;
+            IntPtr sdPtr = IntPtr.Zero;
+            IntPtr sysSid = IntPtr.Zero;
+            IntPtr admSid = IntPtr.Zero;
+            try {
+                uint sdSize;
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(fullSddl, SDDL_REVISION_1, out sdPtr, out sdSize)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to parse state dir SDDL.");
+                }
+                IntPtr ownerPtr;
+                bool ownerDefaulted;
+                if (!GetSecurityDescriptorOwner(sdPtr, out ownerPtr, out ownerDefaulted) || ownerPtr == IntPtr.Zero) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "State dir SDDL produced an empty owner.");
+                }
+                bool daclPresent;
+                IntPtr daclPtr;
+                bool daclDefaulted;
+                if (!GetSecurityDescriptorDacl(sdPtr, out daclPresent, out daclPtr, out daclDefaulted) || !daclPresent || daclPtr == IntPtr.Zero) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "State dir SDDL produced an empty DACL.");
+                }
+
+                if (!string.IsNullOrEmpty(parent)) {
+                    VerifyNoReparseAncestors(parent);
+                }
+
+                SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES {
+                    nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                    lpSecurityDescriptor = sdPtr,
+                    bInheritHandle = false
+                };
+                if (!CreateDirectoryW(full, ref sa)) {
+                    int createErr = Marshal.GetLastWin32Error();
+                    if (createErr == ERROR_PATH_NOT_FOUND && !string.IsNullOrEmpty(parent)) {
+                        VerifyNoReparseAncestors(parent);
+                        Directory.CreateDirectory(parent);
+                        if (!CreateDirectoryW(full, ref sa)) {
+                            createErr = Marshal.GetLastWin32Error();
+                        } else {
+                            createErr = 0;
+                        }
+                    }
+                    if (createErr != 0 && createErr != ERROR_ALREADY_EXISTS) {
+                        throw new Win32Exception(createErr, "Failed to create state directory '" + full + "'.");
+                    }
+                }
+
+                // Open by handle without following reparse points and without FILE_SHARE_DELETE
+                // so the directory cannot be swapped while owner and protected DACL are applied.
+                IntPtr h = CreateFileW(
+                    full,
+                    READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (h == INVALID_HANDLE_VALUE) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open state directory '" + full + "' by handle.");
+                }
+                try {
+                    BY_HANDLE_FILE_INFORMATION info;
+                    if (!GetFileInformationByHandle(h, out info)) {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to inspect state directory '" + full + "'.");
+                    }
+                    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                        throw new InvalidOperationException("Path '" + full + "' must not be a symlink or reparse point.");
+                    }
+                    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        throw new InvalidOperationException("Path '" + full + "' exists and is not a directory.");
+                    }
+                    if (!string.IsNullOrEmpty(parent)) {
+                        VerifyNoReparseAncestors(parent);
+                    }
+
+                    uint secErr = SetSecurityInfo(
+                        h,
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        ownerPtr,
+                        IntPtr.Zero,
+                        daclPtr,
+                        IntPtr.Zero);
+                    if (secErr != 0) {
+                        throw new Win32Exception((int)secErr, "Failed to set owner and protected DACL on '" + full + "'.");
+                    }
+
+                    IntPtr curOwner;
+                    IntPtr curGroup;
+                    IntPtr curDacl;
+                    IntPtr curSacl;
+                    IntPtr curSd = IntPtr.Zero;
+                    uint getErr = GetSecurityInfo(
+                        h,
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        out curOwner,
+                        out curGroup,
+                        out curDacl,
+                        out curSacl,
+                        out curSd);
+                    if (getErr != 0) {
+                        throw new Win32Exception((int)getErr, "Failed to verify owner and DACL on '" + full + "'.");
+                    }
+                    try {
+                        if (!ConvertStringSidToSidW("S-1-5-18", out sysSid)) {
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to construct SYSTEM SID.");
+                        }
+                        if (!ConvertStringSidToSidW("S-1-5-32-544", out admSid)) {
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to construct Administrators SID.");
+                        }
+                        if (curOwner == IntPtr.Zero || (!EqualSid(curOwner, sysSid) && !EqualSid(curOwner, admSid))) {
+                            throw new InvalidOperationException("State directory '" + full + "' owner is not SYSTEM or Administrators.");
+                        }
+                        ushort control;
+                        uint rev;
+                        if (!GetSecurityDescriptorControl(curSd, out control, out rev) || (control & SE_DACL_PROTECTED) == 0) {
+                            throw new InvalidOperationException("State directory '" + full + "' DACL is not protected.");
+                        }
+                    } finally {
+                        if (curSd != IntPtr.Zero) {
+                            LocalFree(curSd);
+                        }
+                    }
+                } finally {
+                    CloseHandle(h);
+                }
+            } finally {
+                if (sysSid != IntPtr.Zero) {
+                    LocalFree(sysSid);
+                }
+                if (admSid != IntPtr.Zero) {
+                    LocalFree(admSid);
+                }
+                if (sdPtr != IntPtr.Zero) {
+                    LocalFree(sdPtr);
+                }
+            }
+        }
+    }
+}
+'@
 }
 
 function Ensure-PrivateStateDir {
     param([Parameter(Mandatory = $true)][string]$Path)
-    Assert-NotReparseOrFile -Path $Path
-    if (-not (Test-Path -LiteralPath $Path)) {
-        [void][System.IO.Directory]::CreateDirectory($Path)
-    }
-    Assert-NotReparseOrFile -Path $Path
-    Set-PrivateStateDirAcl -Path $Path
+    [MeshVpn.StateDirAcl]::EnsureDirectory($Path, $StateDirSDDL)
 }
 
 function Wait-ServiceAbsent {
@@ -207,6 +593,10 @@ if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
 
 # Validate directories before making changes.
 Assert-SafeInstallDir -Path $InstallDir
+Assert-SafeStateDir -Path $DefaultDataDir
+if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
+    Assert-SafeStateDir -Path $StateDir
+}
 Ensure-PrivateStateDir -Path $DefaultDataDir
 if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
     Ensure-PrivateStateDir -Path $StateDir
@@ -318,9 +708,11 @@ if ($LASTEXITCODE -ne 0) {
     throw "meshvpn.exe service install failed (exit code $LASTEXITCODE)."
 }
 
-# Re-assert strict state dir ACLs after service install.
+# Re-assert strict state dir owner and protected DACL after service install.
+Assert-SafeStateDir -Path $DefaultDataDir
 Ensure-PrivateStateDir -Path $DefaultDataDir
 if (-not (Test-SameWindowsPath -A $StateDir -B $DefaultDataDir)) {
+    Assert-SafeStateDir -Path $StateDir
     Ensure-PrivateStateDir -Path $StateDir
 }
 

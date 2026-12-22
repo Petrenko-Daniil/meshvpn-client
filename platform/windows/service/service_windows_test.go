@@ -111,6 +111,54 @@ func TestHandlerExecute(t *testing.T) {
 	}
 }
 
+func TestValidateStrictStateDir(t *testing.T) {
+	t.Setenv("SystemDrive", `C:`)
+	t.Setenv("ProgramData", `C:\ProgramData`)
+	t.Setenv("ALLUSERSPROFILE", `C:\ProgramData`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	t.Setenv("ProgramFiles(x86)", `C:\Program Files (x86)`)
+	t.Setenv("ProgramW6432", `C:\Program Files`)
+	t.Setenv("SystemRoot", `C:\Windows`)
+	t.Setenv("WINDIR", `C:\Windows`)
+	t.Setenv("USERPROFILE", `C:\Users\alice`)
+	t.Setenv("PUBLIC", `C:\Users\Public`)
+	t.Setenv("APPDATA", `C:\Users\alice\AppData\Roaming`)
+	t.Setenv("LOCALAPPDATA", `C:\Users\alice\AppData\Local`)
+	t.Setenv("OneDrive", `C:\Users\alice\OneDrive`)
+	t.Setenv("TEMP", `C:\Users\alice\AppData\Local\Temp`)
+	t.Setenv("TMP", `C:\Users\alice\AppData\Local\Temp`)
+
+	for _, ok := range []string{
+		`C:\ProgramData\MeshVPN`,
+		`C:\ProgramData\meshvpn`,
+		`D:\MeshVPN`,
+		`C:\ProgramData\Custom\MeshVPN`,
+	} {
+		if err := validateStrictStateDir(ok); err != nil {
+			t.Errorf("validateStrictStateDir(%q) unexpected error: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		``,
+		`relative\MeshVPN`,
+		`\\server\share\MeshVPN`,
+		`C:\`,
+		`C:\ProgramData`,
+		`C:\ProgramData\Other`,
+		`C:\Users\alice`,
+		`C:\Users\alice\MeshVPN`,
+		`C:\Users\Public\MeshVPN`,
+		`C:\Windows\MeshVPN`,
+		`C:\Program Files\MeshVPN`,
+		`C:\Users\alice\AppData\Local\Temp\MeshVPN`,
+		`D:\UserData`,
+	} {
+		if err := validateStrictStateDir(bad); err == nil {
+			t.Errorf("validateStrictStateDir(%q) expected error, got nil", bad)
+		}
+	}
+}
+
 func cmdName(c svc.Cmd) string {
 	switch c {
 	case svc.Stop:

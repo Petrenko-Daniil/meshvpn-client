@@ -74,6 +74,24 @@ require_abs_path() {
   local name="$1" val="$2"
   [[ -n "$val" && "$val" == /* ]] || die "$name must be an absolute path: $val"
   [[ "$val" != "/" ]] || die "$name must not be /"
+  [[ "$val" != *"/../"* && "$val" != *"/.." && "$val" != *"/./"* && "$val" != *"/." ]] || \
+    die "$name must not contain . or .. segments: $val"
+}
+
+assert_safe_purge_dir() {
+  local label="$1" target="$2"
+  [[ -n "$target" && "$target" != "/" ]] || die "refusing to purge unsafe ${label} path: $target"
+  [[ "$target" != *"/../"* && "$target" != *"/.." && "$target" != *"/./"* && "$target" != *"/." ]] || \
+    die "refusing to purge path containing . or .. segments: $target"
+  local base
+  base="$(basename -- "$target")"
+  [[ "$base" == "meshvpn" ]] || \
+    die "refusing to purge ${label} directory '$target': basename must be 'meshvpn' (got '$base')"
+  case "$target" in
+    /|/etc|/var|/var/lib|/usr|/bin|/sbin|/lib|/lib64|/boot|/dev|/proc|/sys|/run|/tmp|/home|/root|/opt|/srv|/mnt|/media)
+      die "refusing to purge system directory: $target"
+      ;;
+  esac
 }
 
 parse_uint32() {
@@ -177,8 +195,11 @@ verify_net_clean() {
 
 safe_rm_rf() {
   local target="$1"
-  [[ -n "$target" && "$target" != "/" ]] || die "refusing to remove unsafe path: $target"
-  if [[ -e "$target" || -L "$target" ]]; then
+  assert_safe_purge_dir "target" "$target"
+  if [[ -L "$target" ]]; then
+    die "refusing to recursively remove symlink: $target"
+  fi
+  if [[ -e "$target" ]]; then
     run_cmd rm -rf "$target"
   fi
 }
@@ -263,6 +284,13 @@ TARGET_RUN_DIR="${DESTDIR}${RUN_DIR}"
 UNIT_NAME="$(basename "$UNIT_DEST")"
 WANTS_LINK="${DESTDIR}$(dirname "$UNIT_DEST")/multi-user.target.wants/${UNIT_NAME}"
 
+if [[ "$PURGE" -eq 1 ]]; then
+  assert_safe_purge_dir "--config-dir" "$CONFIG_DIR"
+  assert_safe_purge_dir "--state-dir" "$STATE_DIR"
+  assert_safe_purge_dir "--config-dir" "$TARGET_CONFIG_DIR"
+  assert_safe_purge_dir "--state-dir" "$TARGET_STATE_DIR"
+fi
+
 DETECTED_TUN="mvtun0"
 DETECTED_MARK="19798"
 detect_tun_and_mark
@@ -286,6 +314,11 @@ if [[ -z "$DESTDIR" ]]; then
 
   if [[ "$DRY_RUN" -eq 0 ]]; then
     verify_net_clean "$DETECTED_TUN" "$DETECTED_MARK" || net_err=1
+  fi
+
+  # Abort BEFORE deleting the binary, unit, or state so recovery stays possible.
+  if [[ "$net_err" -ne 0 ]]; then
+    die "aborting uninstall before removing ${TARGET_BIN}, unit, or state because network/kill switch cleanup failed (see warnings above)"
   fi
 fi
 
@@ -312,10 +345,6 @@ fi
 
 if [[ -z "$DESTDIR" ]] && command -v systemctl >/dev/null 2>&1; then
   run_cmd systemctl daemon-reload
-fi
-
-if [[ "$net_err" -ne 0 ]]; then
-  die "files removed, but some network state could not be cleaned up (see warnings above)"
 fi
 
 if [[ -n "$DESTDIR" ]]; then

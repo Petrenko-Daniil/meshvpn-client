@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -32,15 +33,17 @@ import (
 // NT AUTHORITY\SYSTEM and BUILTIN\Administrators with a protected DACL.
 const privateFileSDDLBase = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 
-// EnsureDir creates dir (and any missing parents) and applies StateDirSDDL.
-// A newly created leaf directory receives the restricted DACL at creation time
-// so it never briefly inherits permissive %ProgramData% permissions. Existing
-// directories are checked not to be reparse points before their DACL is set.
+// EnsureDir creates dir (and any missing parents), verifies that neither dir
+// nor its existing ancestors are reparse points, sets owner to SYSTEM (when
+// running as SYSTEM) or BUILTIN\Administrators, and applies StateDirSDDL on an
+// open handle to avoid TOCTOU races.
 //
 // Per docs/CLIENT.md §11.5, the service owns its state directory strictly
 // (SYSTEM and Administrators only). Existing user ACEs are intentionally not
-// preserved; a non-elevated CLI cannot share the service state directory once
-// EnsureDir runs and must either run elevated or use a separate directory.
+// preserved, and a non-admin owner is replaced so a user who pre-created the
+// directory cannot keep ownership privileges to restore access. Refuses root,
+// system, and user-profile directories, and requires leaf name "MeshVPN"
+// (case-insensitive) so a user directory's ACL is never replaced.
 func EnsureDir(dir string) error {
 	return ensureDirWithSDDL(dir, StateDirSDDL, true)
 }
@@ -140,12 +143,199 @@ func privateSDDL(base, flags string) (string, error) {
 	return base + "(A;" + flags + ";FA;;;" + tu.User.Sid.String() + ")", nil
 }
 
+func strictOwnerSID() (*windows.SID, error) {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("service: query current token user: %w", err)
+	}
+	if tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		return windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	}
+	return windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+}
+
+func isStrictOwnerSID(sid *windows.SID) bool {
+	if sid == nil {
+		return false
+	}
+	return sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+}
+
+func normalizeWindowsPath(p string) string {
+	p = filepath.Clean(p)
+	if len(p) > 3 {
+		p = strings.TrimRight(p, `\/`)
+	}
+	return p
+}
+
+func isSameOrUnderWindowsPath(path, parent string, includeEqual bool) bool {
+	fullPath := normalizeWindowsPath(path)
+	fullParent := normalizeWindowsPath(parent)
+	if fullPath == "" || fullParent == "" {
+		return false
+	}
+	if strings.EqualFold(fullPath, fullParent) {
+		return includeEqual
+	}
+	prefix := strings.TrimRight(fullParent, `\/`) + `\`
+	return len(fullPath) > len(prefix) && strings.EqualFold(fullPath[:len(prefix)], prefix)
+}
+
+func validateStrictStateDir(dir string) error {
+	if dir == "" {
+		return errors.New("service: state directory path is empty")
+	}
+	if strings.HasPrefix(dir, `\\`) {
+		return fmt.Errorf("service: state dir %q must not be a UNC or device path", dir)
+	}
+	clean := normalizeWindowsPath(dir)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("service: state dir %q must be an absolute path", dir)
+	}
+	if filepath.Dir(clean) == clean {
+		return fmt.Errorf("service: state dir %q must not be a drive root", dir)
+	}
+	if !strings.EqualFold(filepath.Base(clean), "meshvpn") {
+		return fmt.Errorf("service: state dir %q must have leaf directory name MeshVPN", dir)
+	}
+	exactDenied := []string{
+		os.Getenv("ProgramData"),
+		os.Getenv("ALLUSERSPROFILE"),
+	}
+	for _, root := range exactDenied {
+		if root != "" && strings.EqualFold(clean, normalizeWindowsPath(root)) {
+			return fmt.Errorf("service: state dir %q must not be protected directory %q", dir, root)
+		}
+	}
+	subtreeDenied := []string{
+		os.Getenv("SystemRoot"),
+		os.Getenv("WINDIR"),
+		os.Getenv("ProgramFiles"),
+		os.Getenv("ProgramFiles(x86)"),
+		os.Getenv("ProgramW6432"),
+		os.Getenv("USERPROFILE"),
+		os.Getenv("PUBLIC"),
+		os.Getenv("APPDATA"),
+		os.Getenv("LOCALAPPDATA"),
+		os.Getenv("OneDrive"),
+		os.Getenv("TEMP"),
+		os.Getenv("TMP"),
+	}
+	if sd := os.Getenv("SystemDrive"); sd != "" {
+		subtreeDenied = append(subtreeDenied, filepath.Join(strings.TrimRight(sd, `\/`)+`\`, "Users"))
+	}
+	for _, root := range subtreeDenied {
+		if root != "" && isSameOrUnderWindowsPath(clean, root, true) {
+			return fmt.Errorf("service: state dir %q must not be inside protected or user directory %q", dir, root)
+		}
+	}
+	return nil
+}
+
+func verifyNoReparseAncestors(dir string) error {
+	cur := normalizeWindowsPath(dir)
+	for cur != "" {
+		parent := normalizeWindowsPath(filepath.Dir(cur))
+		if parent == cur {
+			break
+		}
+		p, err := windows.UTF16PtrFromString(cur)
+		if err != nil {
+			return fmt.Errorf("service: ancestor path %q: %w", cur, err)
+		}
+		h, err := windows.CreateFile(
+			p,
+			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				cur = parent
+				continue
+			}
+			return fmt.Errorf("service: open ancestor dir %s: %w", cur, err)
+		}
+		var info windows.ByHandleFileInformation
+		infoErr := windows.GetFileInformationByHandle(h, &info)
+		_ = windows.CloseHandle(h)
+		if infoErr != nil {
+			return fmt.Errorf("service: stat ancestor dir %s: %w", cur, infoErr)
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("service: ancestor dir %s must not be a symlink or reparse point", cur)
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return fmt.Errorf("service: ancestor path %s is not a directory", cur)
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func openVerifiedDirHandle(dir string, access uint32) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, fmt.Errorf("service: state dir path %q: %w", dir, err)
+	}
+	// Omit FILE_SHARE_DELETE so the directory cannot be renamed or unlinked
+	// while we verify and apply security info on the handle.
+	h, err := windows.CreateFile(
+		p,
+		access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("service: open state dir %s: %w", dir, err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return 0, fmt.Errorf("service: stat state dir %s: %w", dir, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return 0, fmt.Errorf("service: state dir %s must not be a symlink or reparse point", dir)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		_ = windows.CloseHandle(h)
+		return 0, fmt.Errorf("service: state dir %s is not a directory", dir)
+	}
+	return h, nil
+}
+
 func ensureDirWithSDDL(dir, sddl string, tightenExisting bool) error {
 	if dir == "" {
 		return errors.New("service: state directory path is empty")
 	}
 	dir = filepath.Clean(dir)
-	sd, err := windows.SecurityDescriptorFromString(sddl)
+	var ownerSID *windows.SID
+	createSDDL := sddl
+	if tightenExisting {
+		if err := validateStrictStateDir(dir); err != nil {
+			return err
+		}
+		var err error
+		ownerSID, err = strictOwnerSID()
+		if err != nil {
+			return err
+		}
+		if ownerSID.IsWellKnown(windows.WinLocalSystemSid) {
+			createSDDL = "O:SY" + sddl
+		} else {
+			createSDDL = "O:BA" + sddl
+		}
+	}
+	sd, err := windows.SecurityDescriptorFromString(createSDDL)
 	if err != nil {
 		return fmt.Errorf("service: parse state dir SDDL: %w", err)
 	}
@@ -156,6 +346,11 @@ func ensureDirWithSDDL(dir, sddl string, tightenExisting bool) error {
 	}
 	if dacl == nil {
 		return errors.New("service: state dir SDDL produced an empty DACL")
+	}
+	if tightenExisting {
+		if err := verifyNoReparseAncestors(filepath.Dir(dir)); err != nil {
+			return err
+		}
 	}
 	sa := &windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})), //nolint:gosec // constant struct size
@@ -169,41 +364,75 @@ func ensureDirWithSDDL(dir, sddl string, tightenExisting bool) error {
 	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		parent := filepath.Dir(dir)
 		if parent != dir {
+			if tightenExisting {
+				if vErr := verifyNoReparseAncestors(parent); vErr != nil {
+					return vErr
+				}
+			}
 			if mkErr := os.MkdirAll(parent, 0o750); mkErr != nil {
 				return fmt.Errorf("service: create parent of %s: %w", dir, mkErr)
 			}
 			err = windows.CreateDirectory(p, sa)
 		}
 	}
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return fmt.Errorf("service: create state dir %s: %w", dir, err)
 	}
-	attrs, err := windows.GetFileAttributes(p)
-	if err != nil {
-		return fmt.Errorf("service: stat state dir %s: %w", dir, err)
-	}
-	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return fmt.Errorf("service: state dir %s must not be a symlink or reparse point", dir)
-	}
-	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		return fmt.Errorf("service: state dir %s is not a directory", dir)
-	}
 	if !tightenExisting {
+		if err == nil {
+			return nil
+		}
+		h, openErr := openVerifiedDirHandle(dir, windows.FILE_READ_ATTRIBUTES)
+		if openErr != nil {
+			return openErr
+		}
+		_ = windows.CloseHandle(h)
 		return nil
 	}
-	if err := windows.SetNamedSecurityInfo(
-		dir,
+	// Open by handle (never following reparse points and blocking delete/rename)
+	// and apply owner + protected DACL directly to the verified handle so a
+	// pre-existing user-owned directory loses ownership and there is no TOCTOU race.
+	h, openErr := openVerifiedDirHandle(dir, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER)
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	if err := verifyNoReparseAncestors(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	if err := windows.SetSecurityInfo(
+		h,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		ownerSID,
 		nil,
 		dacl,
 		nil,
 	); err != nil {
-		return fmt.Errorf("service: restrict ACL on %s: %w", dir, err)
+		return fmt.Errorf("service: restrict owner and ACL on %s: %w", dir, err)
+	}
+	curSD, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return fmt.Errorf("service: verify owner and ACL on %s: %w", dir, err)
+	}
+	defer runtime.KeepAlive(curSD)
+	curOwner, _, err := curSD.Owner()
+	if err != nil {
+		return fmt.Errorf("service: read owner of %s: %w", dir, err)
+	}
+	if !isStrictOwnerSID(curOwner) {
+		return fmt.Errorf("service: state dir %s owner %s is not SYSTEM or Administrators", dir, curOwner)
+	}
+	ctrl, _, err := curSD.Control()
+	if err != nil {
+		return fmt.Errorf("service: read security descriptor control of %s: %w", dir, err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf("service: state dir %s DACL is not protected", dir)
 	}
 	return nil
 }

@@ -56,20 +56,54 @@ function Test-SameWindowsPath {
     return [string]::Equals($fullA, $fullB, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-function Assert-SafeRemoveDir {
+function Assert-SafeRemoveDirName {
     param([Parameter(Mandatory = $true)][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Refusing to remove empty path."
+    }
     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
     if ($full -eq '' -or [string]::Equals($full, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to remove root path '$Path'."
     }
-    foreach ($protected in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:SystemRoot)) {
-        if ($null -ne $protected -and $protected -ne '') {
+    foreach ($protected in @(
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramW6432,
+        $env:ProgramData,
+        $env:ALLUSERSPROFILE,
+        $env:SystemRoot,
+        $env:WINDIR,
+        $env:USERPROFILE,
+        $env:PUBLIC,
+        $env:APPDATA,
+        $env:LOCALAPPDATA,
+        $env:OneDrive,
+        $env:TEMP,
+        $env:TMP
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($protected)) {
             if (Test-SameWindowsPath -A $full -B $protected) {
-                throw "Refusing to remove system directory '$Path'."
+                throw "Refusing to remove system or user directory '$Path'."
             }
         }
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) {
+        $usersDir = Join-Path ($env:SystemDrive.TrimEnd('\', '/') + '\') 'Users'
+        if (Test-SameWindowsPath -A $full -B $usersDir) {
+            throw "Refusing to remove system directory '$Path'."
+        }
+    }
+    $leaf = [System.IO.Path]::GetFileName($full)
+    if (-not [string]::Equals($leaf, 'meshvpn', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove directory '$Path': leaf directory name must be 'MeshVPN' (got '$leaf')."
+    }
+}
+
+function Assert-SafeRemoveDir {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    Assert-SafeRemoveDirName -Path $Path
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     $item = Get-Item -LiteralPath $full -Force
     if (-not $item.PSIsContainer) {
         throw "Path '$Path' exists and is not a directory."
@@ -204,6 +238,12 @@ if ($RoutesFile -eq '') {
 }
 $defaultRoutesFile = Join-Path $DefaultDataDir 'routes.json'
 
+# Validate target directory names before stopping the service or removing anything.
+Assert-SafeRemoveDirName -Path $InstallDir
+if ($Purge) {
+    Assert-SafeRemoveDirName -Path $StateDir
+}
+
 $installedExe = Join-Path $InstallDir 'meshvpn.exe'
 $scriptExe = Join-Path $PSScriptRoot 'meshvpn.exe'
 $helperExe = ''
@@ -274,6 +314,12 @@ if ($helperExe -ne '') {
     if ($LASTEXITCODE -ne 0) {
         $cleanupErrors.Add("ipconfig.exe /flushdns failed with exit code $LASTEXITCODE.")
     }
+}
+
+# Abort BEFORE deleting meshvpn.exe, package files, or state if service
+# removal or kill switch/route cleanup failed, so recovery remains possible.
+if ($cleanupErrors.Count -gt 0) {
+    throw ("Aborting uninstall before removing binaries, installed files, or state because service/kill switch cleanup failed:`n  - " + ($cleanupErrors -join "`n  - "))
 }
 
 # 3. Remove installed package files, and InstallDir only if empty.
