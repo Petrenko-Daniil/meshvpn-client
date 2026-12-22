@@ -317,6 +317,60 @@ func TestAttachResetsRoutesOnRetry(t *testing.T) {
 	}
 }
 
+func TestAttachRetryFailureKeepsTrackedAndPersistedRoutes(t *testing.T) {
+	w := &world{failCmd: "add route prefix=0.0.0.0/1"}
+	s := newSession(t, w)
+	ctx := context.Background()
+	if err := s.Attach(ctx); err == nil {
+		t.Fatal("expected first Attach to fail")
+	}
+	if len(s.routes) != 2 {
+		t.Fatalf("after first partial Attach: len(s.routes) = %d, want 2", len(s.routes))
+	}
+
+	// Retry with a different endpoint and fail before adding any new route:
+	// routes added by the first Attach must remain tracked and persisted so
+	// Detach and Down still remove them.
+	s.Config.Endpoints = []wfp.Endpoint{
+		{Addr: netip.MustParseAddr("203.0.113.5"), Port: 443, Proto: "tcp"},
+	}
+	w.failCmd = "add route prefix=203.0.113.5/32"
+	if err := s.Attach(ctx); err == nil {
+		t.Fatal("expected retry Attach to fail")
+	}
+	if len(s.routes) != 2 {
+		t.Fatalf("after failed retry Attach: len(s.routes) = %d, want 2 (%v)", len(s.routes), s.routes)
+	}
+	st, err := loadState(s.Config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"192.0.2.10/32", "198.51.100.20/32"} {
+		found := false
+		for _, r := range st.Routes {
+			if r.Prefix.String() == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("persisted state lost previously-added route %s: %+v", want, st.Routes)
+		}
+	}
+
+	w.failCmd = ""
+	w.log = nil
+	if err := s.Detach(ctx); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	joined := strings.Join(w.log, "\n")
+	for _, want := range []string{"delete route prefix=192.0.2.10/32", "delete route prefix=198.51.100.20/32"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("Detach did not remove %q:\n%s", want, joined)
+		}
+	}
+}
+
 func TestSaveStateAtomicPermsAndCleanup(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	path := filepath.Join(dir, "routes.json")

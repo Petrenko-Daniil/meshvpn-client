@@ -187,20 +187,22 @@ func (s *Session) Attach(ctx context.Context) error {
 		netcfg.Route{Prefix: netip.MustParsePrefix("0.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink},
 		netcfg.Route{Prefix: netip.MustParsePrefix("128.0.0.0/1"), IfIndex: tun.Index, NextHop: onLink})
 	// Recorded before any is added: a crash half-way still leaves a full
-	// list for Down.
-	if err := saveState(c.StateFile, state{Routes: routes}); err != nil {
+	// list for Down (including routes kept from an earlier partial Attach).
+	persisted := mergeUniqueRoutes(slices.Clone(s.routes), routes)
+	if err := saveState(c.StateFile, state{Routes: persisted}); err != nil {
 		return err
 	}
 	if err := s.Firewall.Apply(c.KillSwitch(tun.LUID)); err != nil {
 		return err
 	}
 	s.tun = tun
-	s.routes = nil
 	for _, r := range routes {
 		if err := netcfg.AddRoute(ctx, s.Runner, r); err != nil {
 			return err
 		}
-		s.routes = append(s.routes, r)
+		if !slices.Contains(s.routes, r) {
+			s.routes = append(s.routes, r)
+		}
 	}
 	if err := netcfg.SetMetric(ctx, s.Runner, tun.Index, TUNMetric); err != nil {
 		return err
@@ -313,6 +315,15 @@ func loadState(path string) (state, error) {
 		return st, fmt.Errorf("session: state %s: %w", path, err)
 	}
 	return st, nil
+}
+
+func mergeUniqueRoutes(dst, src []netcfg.Route) []netcfg.Route {
+	for _, r := range src {
+		if !slices.Contains(dst, r) {
+			dst = append(dst, r)
+		}
+	}
+	return dst
 }
 
 func removeState(path string) error {
