@@ -2,6 +2,7 @@ package killswitch
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/netip"
 	"os"
@@ -257,7 +258,7 @@ func TestApplyUpdateRemoveWithFakeRunner(t *testing.T) {
 			}
 		case "nft list table inet meshvpn_client":
 			if !installed {
-				return "", &sysexec.ExitError{Cmd: "nft", Code: 1}
+				return "", &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: No such file or directory\nlist table inet meshvpn_client\n"}
 			}
 		case "nft delete table inet meshvpn_client":
 			installed = false
@@ -293,6 +294,52 @@ func TestApplyUpdateRemoveWithFakeRunner(t *testing.T) {
 	}
 	if !strings.Contains(f.Calls[3].Stdin, "flush set inet meshvpn_client endpoints4") {
 		t.Errorf("update script: %s", f.Calls[3].Stdin)
+	}
+}
+
+func TestInstalledAndRemoveSurfaceNonAbsentErrors(t *testing.T) {
+	ctx := context.Background()
+	for name, listErr := range map[string]*sysexec.ExitError{
+		"perm":  {Cmd: "nft", Code: 1, Stderr: "Error: cache initialization failed: Operation not permitted\n"},
+		"empty": {Cmd: "nft", Code: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) {
+				return "", listErr
+			}}
+			k := KillSwitch{Runner: f}
+			if ok, err := k.Installed(ctx, ""); ok || !errors.Is(err, listErr) {
+				t.Fatalf("Installed() = (%v, %v), want (false, %v)", ok, err, listErr)
+			}
+			if err := k.Remove(ctx, ""); !errors.Is(err, listErr) {
+				t.Fatalf("Remove() = %v, want %v", err, listErr)
+			}
+		})
+	}
+}
+
+func TestRemoveToleratesConcurrentDisappear(t *testing.T) {
+	ctx := context.Background()
+	absent := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: No such file or directory\n"}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "nft delete table inet meshvpn_client" {
+			return "", absent
+		}
+		return "", nil
+	}}
+	if err := (KillSwitch{Runner: f}).Remove(ctx, ""); err != nil {
+		t.Fatalf("concurrent disappear treated as error: %v", err)
+	}
+
+	permErr := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: Operation not permitted\n"}
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "nft delete table inet meshvpn_client" {
+			return "", permErr
+		}
+		return "", nil
+	}}
+	if err := (KillSwitch{Runner: f}).Remove(ctx, ""); !errors.Is(err, permErr) {
+		t.Fatalf("want delete error %v, got %v", permErr, err)
 	}
 }
 

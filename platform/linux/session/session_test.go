@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/netip"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"meshvpn.local/client/platform/linux/dns"
 	"meshvpn.local/client/platform/linux/killswitch"
 	"meshvpn.local/client/platform/linux/sysexec"
 )
@@ -67,8 +69,10 @@ func fakeHost(resolved, table, tun bool) *sysexec.Fake {
 		case c.Name == "resolvectl" && c.Args[0] == "--no-pager" && !resolved:
 			return "", fail
 		case c.String() == "nft list table inet meshvpn_client" && !table:
+			fail.Stderr = "Error: No such file or directory\nlist table inet meshvpn_client\n"
 			return "", fail
 		case c.String() == "ip link show dev mvtun0" && !tun:
+			fail.Stderr = "Device \"mvtun0\" does not exist.\n"
 			return "", fail
 		}
 		return "", nil
@@ -193,5 +197,115 @@ func TestMonitorMarkPropagates(t *testing.T) {
 	c.MonitorMark = 0x4d58
 	if c.KillSwitch().MonitorMark != 0x4d58 || c.Routes().MonitorMark != 0x4d58 {
 		t.Fatalf("monitor mark not propagated: ks=%#x routes=%#x", c.KillSwitch().MonitorMark, c.Routes().MonitorMark)
+	}
+}
+
+func TestAttachRollsBackOnDNSFailure(t *testing.T) {
+	dnsErr := &sysexec.ExitError{Cmd: "resolvectl domain", Code: 1, Stderr: "failed"}
+	rmErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Operation not permitted\n"}
+
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Name == "resolvectl" && len(c.Args) > 0 && c.Args[0] == "domain" {
+			return "", dnsErr
+		}
+		return "", nil
+	}}
+	s := &Session{Runner: f, Config: testConfig()}
+	err := s.Attach(context.Background())
+	if !errors.Is(err, dnsErr) {
+		t.Fatalf("want dns error %v, got %v", dnsErr, err)
+	}
+	if s.DNSMode != dns.ModeBlockOnly {
+		t.Fatalf("dns mode = %v, want block-only", s.DNSMode)
+	}
+	want := []string{
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+		"ip -4 -batch -",
+		"resolvectl --no-pager status",
+		"resolvectl dns mvtun0 198.18.0.3",
+		"resolvectl domain mvtun0 ~.",
+		"resolvectl revert mvtun0",
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+	}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+
+	// If route rollback also fails, both errors are surfaced.
+	rmCalls := 0
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.Name == "resolvectl" && len(c.Args) > 0 && c.Args[0] == "domain" {
+			return "", dnsErr
+		}
+		if c.String() == "ip -4 -force -batch -" {
+			rmCalls++
+			if rmCalls > 1 {
+				return "", rmErr
+			}
+		}
+		return "", nil
+	}}
+	s = &Session{Runner: f, Config: testConfig()}
+	err = s.Attach(context.Background())
+	if !errors.Is(err, dnsErr) || !errors.Is(err, rmErr) {
+		t.Fatalf("want joined dns+routes error, got %v", err)
+	}
+}
+
+func TestDownSurfacesErrorsAndContinues(t *testing.T) {
+	ctx := context.Background()
+	permErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Operation not permitted\n"}
+	revErr := &sysexec.ExitError{Cmd: "resolvectl", Code: 1, Stderr: "failed"}
+	delErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "Device or resource busy\n"}
+	nftErr := &sysexec.ExitError{Cmd: "nft", Code: 1, Stderr: "Error: Operation not permitted\n"}
+
+	// Non-absent error inspecting TUN is surfaced, and routes/kill switch still run.
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip link show dev mvtun0" {
+			return "", permErr
+		}
+		return "", nil
+	}}
+	err := Down(ctx, f, Config{})
+	if !errors.Is(err, permErr) {
+		t.Fatalf("want inspect error %v, got %v", permErr, err)
+	}
+	got := strings.Join(f.Lines(), "\n")
+	for _, want := range []string{"ip -4 -force -batch -", "nft delete table inet meshvpn_client"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("skipped %q after inspect failure:\n%s", want, got)
+		}
+	}
+
+	// Revert, link delete, routes and unlock errors are all joined and attempted.
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		switch c.String() {
+		case "resolvectl revert mvtun0":
+			return "", revErr
+		case "ip link del dev mvtun0":
+			return "", delErr
+		case "nft delete table inet meshvpn_client":
+			return "", nftErr
+		}
+		return "", nil
+	}}
+	err = Down(ctx, f, Config{})
+	for _, want := range []error{revErr, delErr, nftErr} {
+		if !errors.Is(err, want) {
+			t.Errorf("missing error %v in %v", want, err)
+		}
+	}
+
+	// Link disappearing between show and del is not an error.
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip link del dev mvtun0" {
+			return "", &sysexec.ExitError{Cmd: c.String(), Code: 1, Stderr: "Cannot find device \"mvtun0\"\n"}
+		}
+		return "", nil
+	}}
+	if err := Down(ctx, f, Config{}); err != nil {
+		t.Fatalf("disappeared link treated as error: %v", err)
 	}
 }

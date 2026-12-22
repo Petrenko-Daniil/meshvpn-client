@@ -2,6 +2,7 @@ package routes
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -86,5 +87,134 @@ func TestApplyRemove(t *testing.T) {
 	}
 	if !strings.Contains(f.Calls[0].Stdin, "rule del priority 19798") || !strings.Contains(f.Calls[0].Stdin, "rule del priority 19795") {
 		t.Fatalf("remove script: %q", f.Calls[0].Stdin)
+	}
+}
+
+func TestApplyRollbackOnIPv4Failure(t *testing.T) {
+	ctx := context.Background()
+	permErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Operation not permitted\n"}
+	rbErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Permission denied\n"}
+
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip -4 -batch -" {
+			return "", permErr
+		}
+		return "", nil
+	}}
+	err := (Routes{Runner: f}).Apply(ctx, Config{TUN: "mvtun0", Mark: 7})
+	if !errors.Is(err, permErr) {
+		t.Fatalf("want apply error %v, got %v", permErr, err)
+	}
+	want := []string{
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+		"ip -4 -batch -",
+		"ip -4 -force -batch -",
+	}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+
+	calls := 0
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		calls++
+		switch c.String() {
+		case "ip -4 -batch -":
+			return "", permErr
+		case "ip -4 -force -batch -":
+			if calls > 2 {
+				return "", rbErr
+			}
+		}
+		return "", nil
+	}}
+	err = (Routes{Runner: f}).Apply(ctx, Config{TUN: "mvtun0", Mark: 7})
+	if !errors.Is(err, permErr) || !errors.Is(err, rbErr) {
+		t.Fatalf("want joined apply+rollback error, got %v", err)
+	}
+}
+
+func TestApplyRollbackOnIPv6Failure(t *testing.T) {
+	v6Err := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: File exists\n"}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip -6 -batch -" {
+			return "", v6Err
+		}
+		return "", nil
+	}}
+	err := (Routes{Runner: f}).Apply(context.Background(), Config{TUN: "mvtun0", Mark: 7, IPv6: true})
+	if !errors.Is(err, v6Err) {
+		t.Fatalf("want ipv6 error %v, got %v", v6Err, err)
+	}
+	want := []string{
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+		"ip -4 -batch -",
+		"ip -6 -batch -",
+		"ip -4 -force -batch -",
+		"ip -6 -force -batch -",
+	}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+}
+
+func TestApplySurfacesCleanupError(t *testing.T) {
+	permErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Operation not permitted\n"}
+	f := &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip -4 -force -batch -" {
+			return "", permErr
+		}
+		return "", nil
+	}}
+	err := (Routes{Runner: f}).Apply(context.Background(), Config{TUN: "mvtun0", Mark: 7})
+	if !errors.Is(err, permErr) {
+		t.Fatalf("want cleanup error %v, got %v", permErr, err)
+	}
+	want := []string{"ip -4 -force -batch -", "ip -6 -force -batch -"}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("installed rules after failed cleanup:\n%s", got)
+	}
+}
+
+func TestRemoveToleratesAbsentAndSurfacesErrors(t *testing.T) {
+	absent := &sysexec.ExitError{
+		Cmd:  "ip",
+		Code: 1,
+		Stderr: "RTNETLINK answers: No such file or directory\n" +
+			"Command failed -:1\n" +
+			"Error: ipv4: FIB table does not exist.\n" +
+			"Dump terminated\n" +
+			"Command failed -:5\n",
+	}
+	f := &sysexec.Fake{Respond: func(sysexec.Call) (string, error) {
+		return "", absent
+	}}
+	if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); err != nil {
+		t.Fatalf("absent rules/table treated as error: %v", err)
+	}
+
+	// Real error on v4 must still run v6 cleanup and be surfaced.
+	permErr := &sysexec.ExitError{Cmd: "ip", Code: 2, Stderr: "RTNETLINK answers: Operation not permitted\n"}
+	f = &sysexec.Fake{Respond: func(c sysexec.Call) (string, error) {
+		if c.String() == "ip -4 -force -batch -" {
+			return "", permErr
+		}
+		return "", nil
+	}}
+	err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7})
+	if !errors.Is(err, permErr) {
+		t.Fatalf("want error %v, got %v", permErr, err)
+	}
+	want := []string{"ip -4 -force -batch -", "ip -6 -force -batch -"}
+	if got := strings.Join(f.Lines(), "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+
+	// Empty-stderr ExitError must not be swallowed.
+	emptyErr := &sysexec.ExitError{Cmd: "ip", Code: 1}
+	f = &sysexec.Fake{Respond: func(sysexec.Call) (string, error) { return "", emptyErr }}
+	if err := (Routes{Runner: f}).Remove(context.Background(), Config{TUN: "mvtun0", Mark: 7}); !errors.Is(err, emptyErr) {
+		t.Fatalf("empty-stderr error swallowed: %v", err)
 	}
 }

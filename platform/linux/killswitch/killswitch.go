@@ -505,8 +505,7 @@ func (k KillSwitch) Installed(ctx context.Context, table string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	var ee *sysexec.ExitError
-	if errors.As(err, &ee) {
+	if isTableAbsent(err) {
 		return false, nil
 	}
 	return false, fmt.Errorf("killswitch: list: %w", err)
@@ -524,7 +523,20 @@ func (k KillSwitch) Remove(ctx context.Context, table string) error {
 		table = DefaultTable
 	}
 	if _, err := k.Runner.Run(ctx, "", k.nft(), "delete", "table", "inet", table); err != nil {
+		if isTableAbsent(err) {
+			return nil
+		}
 		return fmt.Errorf("killswitch: remove: %w", err)
 	}
 	return nil
+}
+
+// isTableAbsent reports whether an nft error means the table does not exist,
+// rather than permission, netlink, or syntax failure.
+func isTableAbsent(err error) bool {
+	var ee *sysexec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(ee.Stderr), "no such file or directory")
 }

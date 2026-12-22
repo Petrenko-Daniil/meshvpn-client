@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"meshvpn.local/client/platform/linux/dns"
 	"meshvpn.local/client/platform/linux/killswitch"
@@ -138,14 +139,21 @@ func (s *Session) Lock(ctx context.Context) error {
 }
 
 // Attach routes everything into the TUN (which must exist) and points the
-// system resolver at it.
+// system resolver at it. If DNS setup fails, the routes are rolled back so
+// no orphaned policy rules remain.
 func (s *Session) Attach(ctx context.Context) error {
 	if err := (routes.Routes{Runner: s.Runner}).Apply(ctx, s.Config.Routes()); err != nil {
 		return err
 	}
 	mode, err := dns.Setup(ctx, s.Runner, s.Config.TUN, []netip.Addr{s.Config.DNSAddr})
 	s.DNSMode = mode
-	return err
+	if err != nil {
+		if rmErr := (routes.Routes{Runner: s.Runner}).Remove(ctx, s.Config.Routes()); rmErr != nil {
+			return errors.Join(err, rmErr)
+		}
+		return err
+	}
+	return nil
 }
 
 // Detach removes the resolver settings and the routing. The kill switch
@@ -165,21 +173,41 @@ func (s *Session) Unlock(ctx context.Context) error {
 }
 
 // Down removes everything a session may have left: resolver settings, a
-// stale TUN, the routing and the kill switch. Absent pieces are fine.
+// stale TUN, the routing and the kill switch. Absent pieces are fine; real
+// errors are collected while every remaining cleanup step still runs.
 func Down(ctx context.Context, r sysexec.Runner, c Config) error {
 	c = c.WithDefaults()
 	s := &Session{Runner: r, Config: c}
+	var errs []error
 	// The link and its resolver settings normally vanish with the process.
-	if _, err := r.Run(ctx, "", "ip", "link", "show", "dev", c.TUN); err == nil {
+	_, err := r.Run(ctx, "", "ip", "link", "show", "dev", c.TUN)
+	switch {
+	case err == nil:
 		if (dns.Resolved{Runner: r}).Available(ctx) {
-			_ = dns.Resolved{Runner: r}.Revert(ctx, c.TUN)
+			if rerr := (dns.Resolved{Runner: r}).Revert(ctx, c.TUN); rerr != nil {
+				errs = append(errs, rerr)
+			}
 		}
-		_, _ = r.Run(ctx, "", "ip", "link", "del", "dev", c.TUN)
+		if _, derr := r.Run(ctx, "", "ip", "link", "del", "dev", c.TUN); derr != nil && !isAbsentDeviceError(derr) {
+			errs = append(errs, fmt.Errorf("session: delete %s: %w", c.TUN, derr))
+		}
+	case !isAbsentDeviceError(err):
+		errs = append(errs, fmt.Errorf("session: inspect %s: %w", c.TUN, err))
 	}
-	return errors.Join(
+	errs = append(errs,
 		routes.Routes{Runner: r}.Remove(ctx, c.Routes()),
 		s.Unlock(ctx),
 	)
+	return errors.Join(errs...)
+}
+
+func isAbsentDeviceError(err error) bool {
+	var ee *sysexec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	s := strings.ToLower(ee.Stderr)
+	return strings.Contains(s, "does not exist") || strings.Contains(s, "cannot find device")
 }
 
 // privateRanges bound the automatic LAN allow-list: a connected prefix is

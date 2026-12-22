@@ -28,6 +28,7 @@ package routes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -130,7 +131,8 @@ type Routes struct {
 	Runner sysexec.Runner
 }
 
-// Apply replaces any previous installation (e.g. left by a crash).
+// Apply replaces any previous installation (e.g. left by a crash). If
+// installing fails halfway, the partial rules and table are rolled back.
 func (r Routes) Apply(ctx context.Context, cfg Config) error {
 	c, err := cfg.normalize()
 	if err != nil {
@@ -140,13 +142,23 @@ func (r Routes) Apply(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	r.remove(ctx, c)
+	if err := r.remove(ctx, c); err != nil {
+		return fmt.Errorf("routes: clean previous: %w", err)
+	}
 	if _, err := r.Runner.Run(ctx, v4, "ip", "-4", "-batch", "-"); err != nil {
-		return fmt.Errorf("routes: apply ipv4: %w", err)
+		applyErr := fmt.Errorf("routes: apply ipv4: %w", err)
+		if rbErr := r.removeFamily(ctx, c, "-4"); rbErr != nil {
+			return errors.Join(applyErr, fmt.Errorf("routes: rollback: %w", rbErr))
+		}
+		return applyErr
 	}
 	if v6 != "" {
 		if _, err := r.Runner.Run(ctx, v6, "ip", "-6", "-batch", "-"); err != nil {
-			return fmt.Errorf("routes: apply ipv6: %w", err)
+			applyErr := fmt.Errorf("routes: apply ipv6: %w", err)
+			if rbErr := r.remove(ctx, c); rbErr != nil {
+				return errors.Join(applyErr, fmt.Errorf("routes: rollback: %w", rbErr))
+			}
+			return applyErr
 		}
 	}
 	return nil
@@ -158,13 +170,49 @@ func (r Routes) Remove(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	r.remove(ctx, c)
-	return nil
+	return r.remove(ctx, c)
 }
 
-func (r Routes) remove(ctx context.Context, c Config) {
+func (r Routes) remove(ctx context.Context, c Config) error {
+	return errors.Join(
+		r.removeFamily(ctx, c, "-4"),
+		r.removeFamily(ctx, c, "-6"),
+	)
+}
+
+func (r Routes) removeFamily(ctx context.Context, c Config, family string) error {
 	s := renderRemove(c)
 	// -force: keep going past "No such file or directory" for absent parts.
-	_, _ = r.Runner.Run(ctx, s, "ip", "-4", "-force", "-batch", "-")
-	_, _ = r.Runner.Run(ctx, s, "ip", "-6", "-force", "-batch", "-")
+	_, err := r.Runner.Run(ctx, s, "ip", family, "-force", "-batch", "-")
+	if err == nil || isBenignRemoveError(err) {
+		return nil
+	}
+	return fmt.Errorf("routes: remove %s: %w", strings.TrimPrefix(family, "-"), err)
+}
+
+// isBenignRemoveError reports whether an `ip -force -batch -` failure only
+// reflects rules or a table that were already absent.
+func isBenignRemoveError(err error) bool {
+	var ee *sysexec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	sawAbsent := false
+	for _, line := range strings.Split(ee.Stderr, "\n") {
+		l := strings.TrimSpace(strings.ToLower(line))
+		if l == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(l, "no such file or directory"),
+			strings.Contains(l, "fib table does not exist"),
+			strings.Contains(l, "nothing to flush"):
+			sawAbsent = true
+		case strings.Contains(l, "command failed"),
+			strings.Contains(l, "dump terminated"):
+		default:
+			return false
+		}
+	}
+	return sawAbsent
 }

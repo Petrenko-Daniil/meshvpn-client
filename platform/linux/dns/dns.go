@@ -10,6 +10,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -43,8 +44,24 @@ type Resolved struct {
 
 // Available reports whether systemd-resolved is running.
 func (r Resolved) Available(ctx context.Context) bool {
+	ok, _ := r.checkAvailable(ctx)
+	return ok
+}
+
+// checkAvailable distinguishes an unavailable systemd-resolved from context
+// cancellation or deadline errors.
+func (r Resolved) checkAvailable(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("dns: %w", err)
+	}
 	_, err := r.Runner.Run(ctx, "", "resolvectl", "--no-pager", "status")
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, fmt.Errorf("dns: %w", err)
+	}
+	return false, nil
 }
 
 // Commands returns the resolvectl invocations for the link (pure).
@@ -72,15 +89,22 @@ func Commands(link string, servers []netip.Addr) ([][]string, error) {
 	}, nil
 }
 
-// Configure applies Commands to resolved.
+// Configure applies Commands to resolved. If a step fails after earlier
+// steps changed the link, it reverts the link so no partial settings remain.
 func (r Resolved) Configure(ctx context.Context, link string, servers []netip.Addr) error {
 	cmds, err := Commands(link, servers)
 	if err != nil {
 		return err
 	}
-	for _, c := range cmds {
+	for i, c := range cmds {
 		if _, err := r.Runner.Run(ctx, "", "resolvectl", c...); err != nil {
-			return fmt.Errorf("dns: resolvectl %v: %w", c, err)
+			cfgErr := fmt.Errorf("dns: resolvectl %v: %w", c, err)
+			if i > 0 {
+				if revErr := r.Revert(ctx, link); revErr != nil {
+					return errors.Join(cfgErr, revErr)
+				}
+			}
+			return cfgErr
 		}
 	}
 	return nil
@@ -100,11 +124,15 @@ func (r Resolved) Revert(ctx context.Context, link string) error {
 // Setup configures resolved if it is present and otherwise falls back to
 // ModeBlockOnly without touching resolv.conf.
 func Setup(ctx context.Context, r sysexec.Runner, link string, servers []netip.Addr) (Mode, error) {
+	if _, err := Commands(link, servers); err != nil {
+		return ModeBlockOnly, err
+	}
 	res := Resolved{Runner: r}
-	if !res.Available(ctx) {
-		if _, err := Commands(link, servers); err != nil {
-			return ModeBlockOnly, err
-		}
+	ok, err := res.checkAvailable(ctx)
+	if err != nil {
+		return ModeBlockOnly, err
+	}
+	if !ok {
 		return ModeBlockOnly, nil
 	}
 	if err := res.Configure(ctx, link, servers); err != nil {
