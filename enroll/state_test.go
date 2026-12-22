@@ -1,9 +1,12 @@
 package enroll
 
 import (
+	"bytes"
 	"encoding/hex"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadStateValidatesBundleMeta(t *testing.T) {
@@ -55,5 +58,156 @@ func TestLoadStateValidatesBundleMeta(t *testing.T) {
 				t.Fatalf("LoadState accepted %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestVerifyAndInstallRollsBackBundleOnSaveStateError(t *testing.T) {
+	mgr, w, pub, _, _ := enrolledTwoAuthorities(t)
+	st := mgr.Store
+	s, err := st.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadKey(st.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRaw, err := st.LoadActiveBundleRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace state.json with a directory so SaveState fails at Rename.
+	if err := os.Remove(st.StatePath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(st.StatePath(), dirPerm); err != nil {
+		t.Fatal(err)
+	}
+	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
+	if _, err := st.VerifyAndInstall(b2, s, key, nil, 0); err == nil {
+		t.Fatal("expected VerifyAndInstall error when SaveState fails")
+	}
+	gotRaw, err := st.LoadActiveBundleRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotRaw, origRaw) {
+		t.Fatal("bundle.cbor was not rolled back after SaveState failed")
+	}
+}
+
+func TestVerifyAndInstallRemovesNewBundleOnSaveStateError(t *testing.T) {
+	w := newTestWorld(t)
+	dir := t.TempDir()
+	pub, err := GenerateKey(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewStore(dir).WithClock(func() time.Time { return w.baseTime.Add(time.Minute) })
+	s := &State{
+		Version:   stateFileVersion,
+		NetworkID: hex.EncodeToString(w.netID[:]),
+		DeviceID:  hex.EncodeToString(w.deviceID),
+	}
+	if err := os.Mkdir(st.StatePath(), dirPerm); err != nil {
+		t.Fatal(err)
+	}
+	b1 := w.makeBundle(t, bundleOpts{seq: 1, devicePub: pub, entryIPByte: 11})
+	if _, err := st.VerifyAndInstall(b1, s, key, nil, 0); err == nil {
+		t.Fatal("expected VerifyAndInstall error when SaveState fails")
+	}
+	if _, err := os.Stat(st.BundlePath()); !os.IsNotExist(err) {
+		t.Fatalf("bundle.cbor left behind after initial SaveState failed: %v", err)
+	}
+}
+
+func TestLoadActiveVerifiedRejectsRollbackAndHashMismatch(t *testing.T) {
+	mgr, w, pub, _, _ := enrolledTwoAuthorities(t)
+	st := mgr.Store
+	s1, err := st.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw1, err := st.LoadActiveBundleRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadKey(st.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
+	if _, err := st.VerifyAndInstall(b2, s1, key, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace bundle.cbor with older signed seq 1 while state.json is at seq 2.
+	if err := writeFileAtomic(st.BundlePath(), raw1, filePerm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LoadActiveVerified(); err == nil {
+		t.Fatal("LoadActiveVerified accepted rolled-back bundle seq 1 when state is seq 2")
+	}
+
+	// Restore seq 2 bundle.cbor, then corrupt state.json's BundleHash at seq 2.
+	if err := writeFileAtomic(st.BundlePath(), b2, filePerm); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := st.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.Bundle.BundleHash = strings.Repeat("ff", 32)
+	if err := st.SaveState(s2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LoadActiveVerified(); err == nil {
+		t.Fatal("LoadActiveVerified accepted bundle with mismatched bundle_hash at same seq")
+	}
+}
+
+func TestInstallLockedRejectsCorruptState(t *testing.T) {
+	mgr, w, pub, _, _ := enrolledTwoAuthorities(t)
+	stale, err := mgr.Store.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := LoadKey(mgr.Store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mgr.Store.StatePath(), []byte("{corrupt"), filePerm); err != nil {
+		t.Fatal(err)
+	}
+	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
+	if _, err := mgr.installLocked(b2, stale, key, nil, false); err == nil {
+		t.Fatal("installLocked ignored corrupt state.json and fell back to stale state")
+	}
+}
+
+func TestImportFileWithPinPreservesExistingState(t *testing.T) {
+	mgr, w, pub, _, _ := enrolledTwoAuthorities(t)
+	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
+	p := t.TempDir() + "/b2.cbor"
+	if err := os.WriteFile(p, b2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := mgr.Store.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ImportFileWithPin(p, s.NetworkID, s.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mgr.Store.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Authorities) != len(s.Authorities) {
+		t.Fatalf("authorities lost: got %d, want %d", len(got.Authorities), len(s.Authorities))
 	}
 }

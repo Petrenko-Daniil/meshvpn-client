@@ -416,12 +416,31 @@ func (st *Store) VerifyAndInstall(raw []byte, s *State, key *DeviceKey, opsDiges
 		}
 	}
 
+	prevRaw, prevErr := st.LoadActiveBundleRaw()
+	hadPrev := prevErr == nil
+	if prevErr != nil && !errors.Is(prevErr, ErrNoActiveBundle) {
+		return nil, prevErr
+	}
+
 	// Atomically write the verified bundle first, then state.json so state
-	// never points at a missing bundle.
+	// never points at a missing bundle. Roll back bundle.cbor if saving
+	// state.json fails so the two files never disagree.
 	if err := writeFileAtomic(st.BundlePath(), raw, filePerm); err != nil {
 		return nil, fmt.Errorf("enroll: write active bundle: %w", err)
 	}
 	if err := st.SaveState(next); err != nil {
+		var rbErr error
+		if hadPrev {
+			rbErr = writeFileAtomic(st.BundlePath(), prevRaw, filePerm)
+		} else if rmErr := os.Remove(st.BundlePath()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			rbErr = rmErr
+		}
+		if rbErr != nil {
+			return nil, errors.Join(
+				fmt.Errorf("enroll: save state: %w", err),
+				fmt.Errorf("enroll: rollback active bundle: %w", rbErr),
+			)
+		}
 		return nil, fmt.Errorf("enroll: save state: %w", err)
 	}
 	return res, nil
@@ -531,6 +550,21 @@ func (st *Store) LoadActiveVerified() (*ActiveBundle, error) {
 	verified, err := bundle.Verify(raw, recip, nil, verifyNow)
 	if err != nil {
 		return nil, fmt.Errorf("enroll: verify active bundle: %w", err)
+	}
+	// Guard against bundle.cbor rollback or same-seq substitution against
+	// state.json while still allowing a newer valid bundle left by a crash
+	// between writing bundle.cbor and state.json.
+	if s.Bundle != nil {
+		local, err := s.Local()
+		if err != nil {
+			return nil, err
+		}
+		if verified.Bundle.Seq < local.Seq {
+			return nil, fmt.Errorf("enroll: active bundle seq %d is behind state seq %d", verified.Bundle.Seq, local.Seq)
+		}
+		if verified.Bundle.Seq == local.Seq && verified.BundleHash != local.BundleHash {
+			return nil, fmt.Errorf("enroll: active bundle hash mismatch for seq %d", verified.Bundle.Seq)
+		}
 	}
 	softExpired := nowHLC > decoded.NotAfter
 	if !softExpired && verified.View != nil && verified.View.Tactics.SoftExpiryMs > 0 {

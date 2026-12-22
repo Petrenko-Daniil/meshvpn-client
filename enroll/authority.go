@@ -802,14 +802,18 @@ func (m *Manager) installLocked(raw []byte, s *State, key *DeviceKey, opsDigest 
 	defer unlock()
 	cur := s
 	if !isEnroll || s.Bundle != nil {
-		if fresh, err := m.Store.LoadState(); err == nil &&
-			strings.EqualFold(fresh.NetworkID, s.NetworkID) && strings.EqualFold(fresh.DeviceID, s.DeviceID) {
-			if isEnroll {
-				cur = s.Clone()
-				cur.Bundle = fresh.Bundle
-			} else {
-				cur = fresh
-			}
+		fresh, loadErr := m.Store.LoadState()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !strings.EqualFold(fresh.NetworkID, s.NetworkID) || !strings.EqualFold(fresh.DeviceID, s.DeviceID) {
+			return nil, fmt.Errorf("enroll: state identity changed during update (expected network=%s device=%s)", s.NetworkID, s.DeviceID)
+		}
+		if isEnroll {
+			cur = s.Clone()
+			cur.Bundle = fresh.Bundle
+		} else {
+			cur = fresh
 		}
 	}
 	return m.Store.VerifyAndInstall(raw, cur, key, opsDigest, 0)
@@ -821,7 +825,21 @@ func (m *Manager) saveStateLocked(s *State) error {
 		return err
 	}
 	defer unlock()
-	return m.Store.SaveState(s)
+	toSave := s
+	if s.Bundle != nil {
+		fresh, loadErr := m.Store.LoadState()
+		if loadErr != nil {
+			return loadErr
+		}
+		if !strings.EqualFold(fresh.NetworkID, s.NetworkID) || !strings.EqualFold(fresh.DeviceID, s.DeviceID) {
+			return fmt.Errorf("enroll: state identity changed during enroll (expected network=%s device=%s)", s.NetworkID, s.DeviceID)
+		}
+		if fresh.Bundle != nil && fresh.Bundle.Seq > s.Bundle.Seq {
+			toSave = s.Clone()
+			toSave.Bundle = fresh.Bundle
+		}
+	}
+	return m.Store.SaveState(toSave)
 }
 
 // ImportFile reads a NetworkBundle delivered by file, runs full core/bundle
@@ -855,25 +873,35 @@ func (m *Manager) ImportFile(bundlePath string) (*InstallResult, error) {
 // file before contacting any authority (ADR-0027). If state.json already
 // exists, its pinned network_id and device_id take precedence and must match.
 func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string) (*InstallResult, error) {
-	if m.Store.HasState() {
-		s, err := m.Store.LoadState()
-		if err != nil {
-			return nil, err
-		}
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := m.Store.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	s, err := m.Store.LoadState()
+	if err == nil {
 		if networkIDHex != "" && !strings.EqualFold(s.NetworkID, networkIDHex) {
 			return nil, fmt.Errorf("enroll: --network-id does not match enrolled network %s", s.NetworkID)
 		}
 		if deviceIDHex != "" && !strings.EqualFold(s.DeviceID, deviceIDHex) {
 			return nil, fmt.Errorf("enroll: --device-id does not match enrolled device %s", s.DeviceID)
 		}
-		return m.ImportFile(bundlePath)
+		raw, err := readBundleFile(bundlePath)
+		if err != nil {
+			return nil, err
+		}
+		return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
+	}
+	if !errors.Is(err, ErrNotEnrolled) {
+		return nil, err
 	}
 	if networkIDHex == "" || deviceIDHex == "" {
 		return nil, fmt.Errorf("%w in %s (run 'meshvpn enroll <invite>' or pass --network-id and --device-id)", ErrNotEnrolled, m.Store.Dir())
-	}
-	key, err := LoadKey(m.Store.Dir())
-	if err != nil {
-		return nil, err
 	}
 	netBytes, err := hex.DecodeString(networkIDHex)
 	if err != nil || len(netBytes) != 32 {
@@ -883,7 +911,7 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 	if err != nil || len(devBytes) < 1 || len(devBytes) > 64 {
 		return nil, errors.New("enroll: --device-id must be hex encoding 1..64 bytes")
 	}
-	s := &State{
+	s = &State{
 		Version:   stateFileVersion,
 		NetworkID: strings.ToLower(networkIDHex),
 		DeviceID:  strings.ToLower(deviceIDHex),
@@ -892,11 +920,6 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := m.Store.Lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 	return m.Store.VerifyAndInstall(raw, s, key, nil, 0)
 }
 
