@@ -1,0 +1,250 @@
+//go:build linux && !android
+
+package session
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"meshvpn.local/client/platform/linux/killswitch"
+	"meshvpn.local/client/platform/linux/routes"
+	"meshvpn.local/client/platform/linux/sysexec"
+)
+
+const (
+	envSessionNetns  = "MESHVPN_SESSION_NETNS"
+	envSessionHelper = "MESHVPN_SESSION_HELPER"
+	sessionReadyTok  = "SESSION-NETNS-READY"
+	sessionWAN       = "mvwan0"
+	sessionTUN       = "mvtun0"
+	sessionMark      = 0x4d56
+	sessionDirect    = 0x4d57
+)
+
+func netnsSessionConfig() Config {
+	return Config{
+		TUN:     sessionTUN,
+		TUNAddr: netip.MustParsePrefix("198.18.0.1/29"),
+		DNSAddr: netip.MustParseAddr("198.18.0.3"),
+		Mark:    sessionMark,
+		Endpoints: []killswitch.Endpoint{
+			{Addr: netip.MustParseAddr("192.0.2.10"), Port: 443, Proto: killswitch.TCP},
+		},
+		LAN:            []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		InboundReplies: true,
+		IPv6:           killswitch.IPv6Block,
+		DirectMark:     sessionDirect,
+		DirectDNS:      netip.MustParseAddr("198.51.100.53"),
+	}.WithDefaults()
+}
+
+// TestNetnsSessionSIGKILLRecovery runs Lock + Attach in a helper process inside
+// an unprivileged user+net namespace, SIGKILLs the helper, verifies that
+// fail-closed state persists, and then verifies that Down leaves zero leftover
+// nftables tables, policy-routing rules, routing table entries, or stale TUNs.
+func TestNetnsSessionSIGKILLRecovery(t *testing.T) {
+	if os.Getenv(envSessionNetns) == "" {
+		runSessionInNetns(t, "^TestNetnsSessionSIGKILLRecovery$")
+		return
+	}
+	ctx := context.Background()
+	r := sysexec.Exec{}
+	t.Log(sessionReadyTok)
+
+	for _, args := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"link", "add", sessionWAN, "type", "dummy"},
+		{"addr", "add", "192.0.2.1/24", "dev", sessionWAN},
+		{"link", "set", sessionWAN, "up"},
+		{"route", "add", "default", "dev", sessionWAN},
+		{"link", "add", sessionTUN, "type", "dummy"},
+		{"addr", "add", "198.18.0.1/29", "dev", sessionTUN},
+		{"link", "set", sessionTUN, "up"},
+	} {
+		if _, err := r.Run(ctx, "", "ip", args...); err != nil {
+			t.Fatalf("ip %v: %v", args, err)
+		}
+	}
+
+	pid := startSessionHelperAndSIGKILL(t)
+	t.Logf("SIGKILLed helper pid %d", pid)
+
+	// Kill switch table, policy rules, and route table must survive SIGKILL.
+	k := killswitch.KillSwitch{Runner: r}
+	ok, err := k.Installed(ctx, killswitch.DefaultTable)
+	if err != nil || !ok {
+		t.Fatalf("kill switch missing after SIGKILL: ok=%v err=%v", ok, err)
+	}
+	assertRulesPresent(ctx, t, r, routes.DefaultPriority, routes.DefaultPriority-1, routes.DefaultPriority-2)
+
+	// Scenario 1: persistent stale TUN still exists when Down runs.
+	if err := Down(ctx, r, Config{TUN: sessionTUN, Mark: sessionMark}); err != nil {
+		t.Fatalf("Down (with stale TUN): %v", err)
+	}
+	assertCleanState(ctx, t, r, k)
+
+	// Scenario 2: TUN vanished with the killed process (no link left).
+	if _, err := r.Run(ctx, "", "ip", "link", "add", sessionTUN, "type", "dummy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(ctx, "", "ip", "link", "set", sessionTUN, "up"); err != nil {
+		t.Fatal(err)
+	}
+	startSessionHelperAndSIGKILL(t)
+	if _, err := r.Run(ctx, "", "ip", "link", "del", "dev", sessionTUN); err != nil {
+		t.Fatal(err)
+	}
+	if err := Down(ctx, r, Config{TUN: sessionTUN, Mark: sessionMark}); err != nil {
+		t.Fatalf("Down (TUN already vanished): %v", err)
+	}
+	assertCleanState(ctx, t, r, k)
+
+	// Idempotency: a second Down with nothing left still succeeds cleanly.
+	if err := Down(ctx, r, Config{TUN: sessionTUN, Mark: sessionMark}); err != nil {
+		t.Fatalf("second Down: %v", err)
+	}
+	assertCleanState(ctx, t, r, k)
+}
+
+func TestNetnsSessionHelper(t *testing.T) {
+	if os.Getenv(envSessionHelper) == "" {
+		t.Skip("helper process only")
+	}
+	ctx := context.Background()
+	s := &Session{Runner: sysexec.Exec{}, Config: netnsSessionConfig()}
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = os.Stdout.WriteString("APPLIED\n")
+	time.Sleep(60 * time.Second)
+	t.Fatal("helper was not killed")
+}
+
+func startSessionHelperAndSIGKILL(t *testing.T) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNetnsSessionHelper$", "-test.count=1") //nolint:gosec // re-exec of test binary
+	cmd.Env = append(os.Environ(), envSessionHelper+"=1")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(out)
+	applied := false
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), "APPLIED") {
+			applied = true
+			break
+		}
+	}
+	if !applied {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("helper did not apply session")
+	}
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("helper did not die from SIGKILL: %v", err)
+	}
+	return cmd.Process.Pid
+}
+
+func assertRulesPresent(ctx context.Context, t *testing.T, r sysexec.Runner, prios ...int) {
+	t.Helper()
+	out, err := r.Run(ctx, "", "ip", "-4", "rule", "show")
+	if err != nil {
+		t.Fatalf("ip -4 rule show: %v", err)
+	}
+	for _, p := range prios {
+		prefix := strconv.Itoa(p) + ":"
+		found := false
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected priority %d in rules:\n%s", p, out)
+		}
+	}
+	rt, err := r.Run(ctx, "", "ip", "-4", "route", "show", "table", strconv.Itoa(routes.DefaultTable))
+	if err != nil || !strings.Contains(rt, sessionTUN) {
+		t.Fatalf("expected route to %s in table %d, got %q err=%v", sessionTUN, routes.DefaultTable, rt, err)
+	}
+}
+
+func assertCleanState(ctx context.Context, t *testing.T, r sysexec.Runner, k killswitch.KillSwitch) {
+	t.Helper()
+	ok, err := k.Installed(ctx, killswitch.DefaultTable)
+	if err != nil || ok {
+		t.Fatalf("kill switch table still present after Down: ok=%v err=%v", ok, err)
+	}
+	if _, err := r.Run(ctx, "", "ip", "link", "show", "dev", sessionTUN); err == nil {
+		t.Fatalf("stale TUN %s still exists after Down", sessionTUN)
+	}
+	for _, fam := range []string{"-4", "-6"} {
+		out, err := r.Run(ctx, "", "ip", fam, "rule", "show")
+		if err != nil {
+			t.Fatalf("ip %s rule show: %v", fam, err)
+		}
+		for _, p := range []int{routes.DefaultPriority, routes.DefaultPriority - 1, routes.DefaultPriority - 2, routes.DefaultPriority - 3} {
+			prefix := strconv.Itoa(p) + ":"
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+					t.Fatalf("leftover %s rule at priority %d after Down:\n%s", fam, p, out)
+				}
+			}
+		}
+		rt, err := r.Run(ctx, "", "ip", fam, "route", "show", "table", strconv.Itoa(routes.DefaultTable))
+		if err == nil && strings.TrimSpace(rt) != "" {
+			t.Fatalf("leftover %s routes in table %d after Down:\n%s", fam, routes.DefaultTable, rt)
+		}
+	}
+}
+
+func runSessionInNetns(t *testing.T, pattern string) {
+	t.Helper()
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("unshare not available")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft not available")
+	}
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("ip not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, unshare, "-rn", os.Args[0], "-test.run="+pattern, "-test.v", "-test.count=1") //nolint:gosec // re-exec of test binary
+	cmd.Env = append(os.Environ(), envSessionNetns+"=1")
+	out, err := cmd.CombinedOutput()
+	if !strings.Contains(string(out), sessionReadyTok) {
+		t.Skipf("rootless user+net namespace unavailable: %v: %s", err, out)
+	}
+	t.Logf("namespace run:\n%s", out)
+	if err != nil {
+		t.Fatalf("namespace run failed: %v", err)
+	}
+}

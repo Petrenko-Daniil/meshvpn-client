@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +13,10 @@ import (
 	"time"
 
 	"meshvpn.local/client/agent"
+	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/path"
 )
 
@@ -351,5 +356,145 @@ func TestDeriveStatus(t *testing.T) {
 				t.Fatalf("got (%q, %q), want (%q, %q)", st, gotPath, tc.wantSt, tc.wantPath)
 			}
 		})
+	}
+}
+
+func TestStatusSoftExpiryLifecycleAndClear(t *testing.T) {
+	dir := t.TempDir()
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	t0 := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Second)
+	sw := newStatusWriter(dir, "tun", nil, 5, log)
+	sw.now = func() time.Time { return t0 }
+	sw.rep.StartedAt = t0
+	sw.setBundleMeta(5, t0.Add(10*time.Minute))
+
+	// Before soft expiry: no warning, omitted from JSON.
+	rep, err := readStatus(dir, t0.Add(5*time.Minute), func(int) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.BundleSoftExpired || rep.Warning != "" {
+		t.Fatalf("unexpected early warning: %+v", rep)
+	}
+
+	// Passing soft expiry while running: warns once on transition.
+	now := t0.Add(11 * time.Minute)
+	sw.now = func() time.Time { return now }
+	sw.setState(statusConnected)
+	sw.setState(statusConnected)
+	if got := strings.Count(logBuf.String(), softExpiryWarning); got != 1 {
+		t.Fatalf("warning log count = %d, want 1:\n%s", got, logBuf.String())
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := dispatch([]string{"status", "--json", "--state-dir", dir}, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json exit %d: %s", code, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.BundleSoftExpired || rep.Warning != softExpiryWarning {
+		t.Fatalf("expected soft-expiry warning in JSON: %+v", rep)
+	}
+
+	out.Reset()
+	if code := dispatch([]string{"status", "--state-dir", dir}, &out, &errBuf); code != 0 {
+		t.Fatalf("status exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "warning: "+softExpiryWarning) {
+		t.Fatalf("human output missing warning:\n%s", out.String())
+	}
+
+	// Stopped readStatus still flags expired bundle_soft_expiry_at.
+	sw.finish(nil)
+	stopped, err := readStatus(dir, t0.Add(20*time.Minute), func(int) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Running || !stopped.BundleSoftExpired || stopped.Warning != softExpiryWarning {
+		t.Fatalf("stopped expired status: %+v", stopped)
+	}
+
+	// Installing a newer bundle clears the warning.
+	sw.setBundleMeta(6, now.Add(24*time.Hour))
+	fresh, err := readStatus(dir, now, func(int) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.BundleSeq != 6 || fresh.BundleSoftExpired || fresh.Warning != "" {
+		t.Fatalf("expected cleared warning after fresh bundle: %+v", fresh)
+	}
+}
+
+func TestStatusStateFallbackSoftExpiry(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	past := hlc.New(now.Add(-2*time.Hour).UnixMilli(), 0).Uint64()
+	st := &enroll.State{
+		Version:   1,
+		NetworkID: strings.Repeat("a", 64),
+		DeviceID:  hex.EncodeToString([]byte("dev1")),
+		Bundle: &enroll.BundleMeta{
+			Seq:        9,
+			BundleHash: strings.Repeat("b", 64),
+			ChainHead:  strings.Repeat("c", 64),
+			ChainPath:  []string{strings.Repeat("c", 64)},
+			Created:    hlc.New(now.Add(-26*time.Hour).UnixMilli(), 0).Uint64(),
+			NotAfter:   past,
+			UpdatedAt:  now.Add(-26 * time.Hour).Format(time.RFC3339),
+		},
+	}
+	if err := enroll.NewStore(dir).SaveState(st); err != nil {
+		t.Fatal(err)
+	}
+	rep := statusReport{State: statusStopped}
+	applyStateSoftExpiry(dir, &rep, now)
+	if !rep.BundleSoftExpired || rep.Warning != softExpiryWarning || rep.BundleSeq != 9 {
+		t.Fatalf("expected state fallback soft-expiry warning, got %+v", rep)
+	}
+}
+
+func TestSoftExpiryAtPrefersEarlierBound(t *testing.T) {
+	created := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	notAfter := created.Add(24 * time.Hour)
+	v := &bundle.Verified{
+		Bundle: &bundle.NetworkBundle{
+			Created:  hlc.New(created.UnixMilli(), 0).Uint64(),
+			NotAfter: hlc.New(notAfter.UnixMilli(), 0).Uint64(),
+		},
+		View: &bundle.ClientView{
+			Tactics: bundle.Tactics{SoftExpiryMs: 6 * 3600 * 1000},
+		},
+	}
+	if got, want := enroll.SoftExpiryAt(v), created.Add(6*time.Hour); !got.Equal(want) {
+		t.Fatalf("SoftExpiryAt = %v, want %v", got, want)
+	}
+	v.View.Tactics.SoftExpiryMs = 48 * 3600 * 1000
+	if got := enroll.SoftExpiryAt(v); !got.Equal(notAfter) {
+		t.Fatalf("SoftExpiryAt = %v, want NotAfter %v", got, notAfter)
+	}
+}
+
+func TestStatusClearErrorPrefix(t *testing.T) {
+	dir := t.TempDir()
+	sw := newStatusWriter(dir, "tun", nil, 0, quietLog())
+	sw.setError("path p1 failed: dial")
+	sw.clearErrorPrefix("geo-split reload: ")
+	rep, err := readStatus(dir, time.Now().UTC(), func(int) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.LastError != "path p1 failed: dial" {
+		t.Fatalf("unrelated error was cleared: %q", rep.LastError)
+	}
+	sw.setError("geo-split reload: bad cidr")
+	sw.clearErrorPrefix("geo-split reload: ")
+	rep, err = readStatus(dir, time.Now().UTC(), func(int) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.LastError != "" {
+		t.Fatalf("matching prefix error was not cleared: %q", rep.LastError)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
@@ -37,17 +38,22 @@ func addConfigFlags(fs *flag.FlagSet) *configFlags {
 
 // load resolves the configuration after fs.Parse.
 func (c *configFlags) load(log *slog.Logger) (*pathconf.File, error) {
+	cfg, _, _, err := c.loadMeta(log)
+	return cfg, err
+}
+
+func (c *configFlags) loadMeta(log *slog.Logger) (*pathconf.File, uint64, time.Time, error) {
 	stateDir := resolveStateDir(*c.stateDir)
 	st := enroll.NewStore(stateDir)
 	if *c.paths == "" && *c.bundle == "" && !st.HasActiveBundle() {
 		if st.HasState() {
 			if _, err := st.LoadState(); err != nil {
-				return nil, err
+				return nil, 0, time.Time{}, err
 			}
 		}
-		return nil, fmt.Errorf("need --paths FILE or --bundle FILE (no enrolled bundle in %s)", stateDir)
+		return nil, 0, time.Time{}, fmt.Errorf("need --paths FILE or --bundle FILE (no enrolled bundle in %s)", stateDir)
 	}
-	return loadUpConfig(upConfigOptions{
+	return loadUpConfigMeta(upConfigOptions{
 		BundleFile:    *c.bundle,
 		PathsFile:     *c.paths,
 		PathsExplicit: *c.paths != "",

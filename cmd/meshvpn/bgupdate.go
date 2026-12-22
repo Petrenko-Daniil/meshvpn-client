@@ -92,6 +92,7 @@ func (b *bundleApplier) apply(ctx context.Context, active *enroll.ActiveBundle) 
 		return err
 	}
 	b.status.setConfig(next, active.Verified.Bundle.Seq)
+	b.status.setBundleMeta(active.Verified.Bundle.Seq, active.SoftExpiryAt())
 	return nil
 }
 

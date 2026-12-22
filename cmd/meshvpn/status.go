@@ -14,13 +14,16 @@ import (
 	"time"
 
 	"meshvpn.local/client/agent"
+	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/path"
 )
 
 const (
-	statusFileName = "status.json"
-	maxStatusErr   = 512
+	statusFileName    = "status.json"
+	maxStatusErr      = 512
+	softExpiryWarning = "active bundle is past soft expiry; run 'meshvpn bundle update' when online"
 
 	statusStarting   = "starting"
 	statusConnecting = "connecting"
@@ -39,20 +42,23 @@ const (
 // sanitized error messages are included; addresses, credentials, keys, SNIs,
 // outbound definitions, and raw dial details are never stored.
 type statusReport struct {
-	State         string    `json:"state"`
-	Mode          string    `json:"mode,omitempty"`
-	PID           int       `json:"pid,omitempty"`
-	Running       bool      `json:"running"`
-	StartedAt     time.Time `json:"started_at,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at,omitempty"`
-	UptimeSeconds int64     `json:"uptime_seconds"`
-	PathID        string    `json:"path_id,omitempty"`
-	Server        string    `json:"server"`
-	Exit          string    `json:"exit,omitempty"`
-	Transport     string    `json:"transport"`
-	PathState     string    `json:"path_state,omitempty"`
-	LastError     string    `json:"last_error"`
-	BundleSeq     uint64    `json:"bundle_seq,omitempty"`
+	State              string    `json:"state"`
+	Mode               string    `json:"mode,omitempty"`
+	PID                int       `json:"pid,omitempty"`
+	Running            bool      `json:"running"`
+	StartedAt          time.Time `json:"started_at,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+	UptimeSeconds      int64     `json:"uptime_seconds"`
+	PathID             string    `json:"path_id,omitempty"`
+	Server             string    `json:"server"`
+	Exit               string    `json:"exit,omitempty"`
+	Transport          string    `json:"transport"`
+	PathState          string    `json:"path_state,omitempty"`
+	LastError          string    `json:"last_error"`
+	BundleSeq          uint64    `json:"bundle_seq,omitempty"`
+	BundleSoftExpired  bool      `json:"bundle_soft_expired,omitempty"`
+	BundleSoftExpiryAt time.Time `json:"bundle_soft_expiry_at,omitempty"`
+	Warning            string    `json:"warning,omitempty"`
 }
 
 // statusPathMeta holds only the non-secret fields of a pathconf.Entry.
@@ -77,10 +83,13 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("no positional arguments")
 	}
-	rep, err := readStatus(resolveStateDir(*stateDir), time.Now().UTC(), processAlive)
+	stateDirPath := resolveStateDir(*stateDir)
+	now := time.Now().UTC()
+	rep, err := readStatus(stateDirPath, now, processAlive)
 	if err != nil {
 		return err
 	}
+	applyStateSoftExpiry(stateDirPath, &rep, now)
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -110,8 +119,45 @@ func formatStatus(w io.Writer, r statusReport) {
 	if r.BundleSeq > 0 {
 		_, _ = fmt.Fprintf(w, "bundle_seq: %d\n", r.BundleSeq)
 	}
+	if r.Warning != "" {
+		_, _ = fmt.Fprintf(w, "warning: %s\n", r.Warning)
+	}
 	if r.LastError != "" {
 		_, _ = fmt.Fprintf(w, "last_error: %s\n", r.LastError)
+	}
+}
+
+func applyStateSoftExpiry(stateDir string, rep *statusReport, now time.Time) {
+	if rep == nil || !rep.BundleSoftExpiryAt.IsZero() {
+		return
+	}
+	st, err := enroll.NewStore(stateDir).LoadState()
+	if err != nil || st.Bundle == nil || st.Bundle.NotAfter == 0 {
+		return
+	}
+	notAfter := time.UnixMilli(hlc.FromUint64(st.Bundle.NotAfter).Physical()).UTC()
+	rep.BundleSoftExpiryAt = notAfter
+	if rep.BundleSeq == 0 {
+		rep.BundleSeq = st.Bundle.Seq
+	}
+	if now.After(notAfter) {
+		rep.BundleSoftExpired = true
+		rep.Warning = softExpiryWarning
+	}
+}
+
+func applySoftExpiry(rep *statusReport, now time.Time) {
+	if rep == nil || rep.BundleSoftExpiryAt.IsZero() {
+		return
+	}
+	if now.After(rep.BundleSoftExpiryAt) {
+		rep.BundleSoftExpired = true
+		rep.Warning = softExpiryWarning
+	} else {
+		rep.BundleSoftExpired = false
+		if rep.Warning == softExpiryWarning {
+			rep.Warning = ""
+		}
 	}
 }
 
@@ -134,6 +180,7 @@ func readStatus(stateDir string, now time.Time, alive func(int) bool) (statusRep
 		rep.Running = false
 		rep.State = statusStopped
 		rep.UptimeSeconds = 0
+		applySoftExpiry(&rep, now)
 		return rep, nil
 	}
 	if rep.Running && !rep.StartedAt.IsZero() {
@@ -145,6 +192,7 @@ func readStatus(stateDir string, now time.Time, alive func(int) bool) (statusRep
 	} else if !rep.Running {
 		rep.UptimeSeconds = 0
 	}
+	applySoftExpiry(&rep, now)
 	return rep, nil
 }
 
@@ -154,11 +202,12 @@ type statusWriter struct {
 	log  *slog.Logger
 	now  func() time.Time
 
-	mu         sync.Mutex
-	rep        statusReport
-	prevPathID string
-	paths      map[path.PathID]statusPathMeta
-	agent      *agent.Agent
+	mu               sync.Mutex
+	rep              statusReport
+	prevPathID       string
+	paths            map[path.PathID]statusPathMeta
+	agent            *agent.Agent
+	softExpiryWarned bool
 }
 
 func newStatusWriter(stateDir, mode string, cfg *pathconf.File, bundleSeq uint64, log *slog.Logger) *statusWriter {
@@ -226,6 +275,26 @@ func (sw *statusWriter) setConfig(cfg *pathconf.File, bundleSeq uint64) {
 	}
 }
 
+func (sw *statusWriter) setBundleMeta(seq uint64, softExpiryAt time.Time) {
+	if sw == nil {
+		return
+	}
+	sw.mu.Lock()
+	if seq > 0 {
+		sw.rep.BundleSeq = seq
+	}
+	if !softExpiryAt.Equal(sw.rep.BundleSoftExpiryAt) {
+		sw.rep.BundleSoftExpiryAt = softExpiryAt.UTC()
+		sw.softExpiryWarned = false
+	}
+	now := sw.now()
+	sw.rep.UpdatedAt = now
+	warnSeq, warnAt := sw.checkSoftExpiryLocked(now)
+	sw.writeLocked()
+	sw.mu.Unlock()
+	sw.emitSoftExpiryWarn(warnSeq, warnAt)
+}
+
 func (sw *statusWriter) setState(state string) {
 	if sw == nil {
 		return
@@ -233,9 +302,10 @@ func (sw *statusWriter) setState(state string) {
 	sw.mu.Lock()
 	sw.rep.State = state
 	sw.rep.UpdatedAt = sw.now()
-	sw.updateUptimeLocked(sw.rep.UpdatedAt)
+	warnSeq, warnAt := sw.updateUptimeLocked(sw.rep.UpdatedAt)
 	sw.writeLocked()
 	sw.mu.Unlock()
+	sw.emitSoftExpiryWarn(warnSeq, warnAt)
 }
 
 func (sw *statusWriter) setError(msg string) {
@@ -245,9 +315,27 @@ func (sw *statusWriter) setError(msg string) {
 	sw.mu.Lock()
 	sw.rep.LastError = sanitizeStatusError(msg)
 	sw.rep.UpdatedAt = sw.now()
-	sw.updateUptimeLocked(sw.rep.UpdatedAt)
+	warnSeq, warnAt := sw.updateUptimeLocked(sw.rep.UpdatedAt)
 	sw.writeLocked()
 	sw.mu.Unlock()
+	sw.emitSoftExpiryWarn(warnSeq, warnAt)
+}
+
+func (sw *statusWriter) clearErrorPrefix(prefix string) {
+	if sw == nil || prefix == "" {
+		return
+	}
+	sw.mu.Lock()
+	if !strings.HasPrefix(sw.rep.LastError, prefix) {
+		sw.mu.Unlock()
+		return
+	}
+	sw.rep.LastError = ""
+	sw.rep.UpdatedAt = sw.now()
+	warnSeq, warnAt := sw.updateUptimeLocked(sw.rep.UpdatedAt)
+	sw.writeLocked()
+	sw.mu.Unlock()
+	sw.emitSoftExpiryWarn(warnSeq, warnAt)
 }
 
 func (sw *statusWriter) noteTransition(t path.Transition) {
@@ -268,8 +356,11 @@ func (sw *statusWriter) noteTransition(t path.Transition) {
 		}
 		sw.rep.LastError = sanitizeStatusError(msg)
 		sw.rep.UpdatedAt = sw.now()
-		sw.updateUptimeLocked(sw.rep.UpdatedAt)
+		warnSeq, warnAt := sw.updateUptimeLocked(sw.rep.UpdatedAt)
 		sw.writeLocked()
+		sw.mu.Unlock()
+		sw.emitSoftExpiryWarn(warnSeq, warnAt)
+		return
 	}
 	sw.mu.Unlock()
 }
@@ -297,10 +388,9 @@ func (sw *statusWriter) updateFromAgent(a *agent.Agent) {
 	}
 
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
 	now := sw.now()
 	sw.rep.UpdatedAt = now
-	sw.updateUptimeLocked(now)
+	warnSeq, warnAt := sw.updateUptimeLocked(now)
 
 	state, selected := deriveStatus(snap.Paths, primary)
 	sw.rep.State = state
@@ -331,6 +421,8 @@ func (sw *statusWriter) updateFromAgent(a *agent.Agent) {
 		}
 	}
 	sw.writeLocked()
+	sw.mu.Unlock()
+	sw.emitSoftExpiryWarn(warnSeq, warnAt)
 }
 
 // deriveStatus maps kernel path info and primary selection to a coarse
@@ -395,16 +487,33 @@ func (sw *statusWriter) finish(err error) {
 	sw.mu.Unlock()
 }
 
-func (sw *statusWriter) updateUptimeLocked(now time.Time) {
+func (sw *statusWriter) updateUptimeLocked(now time.Time) (uint64, time.Time) {
 	if !sw.rep.Running || sw.rep.StartedAt.IsZero() {
 		sw.rep.UptimeSeconds = 0
+	} else {
+		sec := int64(now.Sub(sw.rep.StartedAt).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		sw.rep.UptimeSeconds = sec
+	}
+	return sw.checkSoftExpiryLocked(now)
+}
+
+func (sw *statusWriter) checkSoftExpiryLocked(now time.Time) (uint64, time.Time) {
+	applySoftExpiry(&sw.rep, now)
+	if sw.rep.BundleSoftExpired && !sw.softExpiryWarned {
+		sw.softExpiryWarned = true
+		return sw.rep.BundleSeq, sw.rep.BundleSoftExpiryAt
+	}
+	return 0, time.Time{}
+}
+
+func (sw *statusWriter) emitSoftExpiryWarn(seq uint64, softExpiryAt time.Time) {
+	if softExpiryAt.IsZero() || sw.log == nil {
 		return
 	}
-	sec := int64(now.Sub(sw.rep.StartedAt).Seconds())
-	if sec < 0 {
-		sec = 0
-	}
-	sw.rep.UptimeSeconds = sec
+	sw.log.Warn(softExpiryWarning, "seq", seq, "soft_expiry_at", softExpiryAt.UTC().Format(time.RFC3339))
 }
 
 func (sw *statusWriter) writeLocked() {

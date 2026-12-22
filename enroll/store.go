@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -203,6 +204,40 @@ type ActiveBundle struct {
 	Raw         []byte
 	SoftExpired bool
 	NowHLC      uint64
+}
+
+// SoftExpiryAt returns the UTC time after which b is past soft expiry (the
+// earlier of NotAfter and Created + Tactics.SoftExpiryMs when set), or the
+// zero Time when unavailable.
+func (b *ActiveBundle) SoftExpiryAt() time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	return SoftExpiryAt(b.Verified)
+}
+
+// SoftExpiryAt returns the UTC time after which v is past soft expiry (the
+// earlier of NotAfter and Created + Tactics.SoftExpiryMs when set), or the
+// zero Time when unavailable.
+func SoftExpiryAt(v *bundle.Verified) time.Time {
+	if v == nil || v.Bundle == nil {
+		return time.Time{}
+	}
+	var at time.Time
+	if v.Bundle.NotAfter > 0 {
+		at = time.UnixMilli(hlc.FromUint64(v.Bundle.NotAfter).Physical()).UTC()
+	}
+	if v.View != nil && v.View.Tactics.SoftExpiryMs > 0 && v.Bundle.Created > 0 {
+		softMs := v.View.Tactics.SoftExpiryMs
+		if softMs <= uint64(math.MaxInt64/int64(time.Millisecond)) {
+			createdMs := hlc.FromUint64(v.Bundle.Created).Physical()
+			softAt := time.UnixMilli(createdMs).Add(time.Duration(softMs) * time.Millisecond).UTC() //nolint:gosec // G115: bounded above
+			if at.IsZero() || softAt.Before(at) {
+				at = softAt
+			}
+		}
+	}
+	return at
 }
 
 // Store manages the client state directory (keys, enrollment state, active

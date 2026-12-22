@@ -265,12 +265,18 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 	stateDir := resolveStateDir(*cf.stateDir)
 	fromBundle := *cf.paths == "" && (*cf.bundle != "" || enroll.NewStore(stateDir).HasActiveBundle())
 	startSeq := activeSeq(stateDir)
-	cfg, err := cf.load(log)
+	cfg, cfgSeq, softExpiryAt, err := cf.loadMeta(log)
 	if err != nil {
 		newStatusWriter(stateDir, "proxy", nil, startSeq, log).finish(err)
 		return err
 	}
+	if cfgSeq > 0 {
+		startSeq = cfgSeq
+	}
 	sw := newStatusWriter(stateDir, "proxy", cfg, startSeq, log)
+	if !softExpiryAt.IsZero() {
+		sw.setBundleMeta(startSeq, softExpiryAt)
+	}
 	defer func() { sw.finish(retErr) }()
 	var telCfg *agent.TelemetryConfig
 	if rec := openTelemetry(log, *kf.telemetryDir); rec != nil {
@@ -311,8 +317,10 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 		stateDir: stateDir, enabled: fromBundle, seq: startSeq, tunnel: at,
 		applier: &bundleApplier{live: live, agent: a, status: sw, log: log}, log: log,
 	})
+	sigs := watchSignals()
+	defer sigs.stop()
 	log.Info("started", "listen", eng.ProxyAddr(), "paths", len(cfg.Paths))
-	sig := waitForSignal(log, a, *kf.explainLog, sw, nil)
+	sig := waitForSignalSet(sigs, log, a, *kf.explainLog, sw, nil)
 	sw.setState(statusStopping)
 	log.Info("stopping", "signal", signalDetail(sig))
 	stopUpdates()
@@ -324,26 +332,44 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 	return err
 }
 
-// waitForSignal blocks until SIGINT or SIGTERM, writing the explain log
-// and refreshing runtime status every 5 s, and returns the received signal.
-func waitForSignal(log *slog.Logger, a *agent.Agent, explainLog string, sw *statusWriter, reload func()) os.Signal {
+// signalSet holds pre-registered OS signal channels so callers can start
+// catching SIGINT/SIGTERM/SIGHUP before advertising readiness.
+type signalSet struct {
+	stopCh chan os.Signal
+	hupCh  chan os.Signal
+}
+
+func watchSignals() *signalSet {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 	// SIGHUP calls reload (the geo-split lists of `up`); with no reload it
 	// is ignored instead of terminating the client.
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
-	defer signal.Stop(hupCh)
+	return &signalSet{stopCh: sigCh, hupCh: hupCh}
+}
+
+func (s *signalSet) stop() {
+	if s == nil {
+		return
+	}
+	signal.Stop(s.stopCh)
+	signal.Stop(s.hupCh)
+}
+
+// waitForSignalSet blocks until SIGINT, SIGTERM, or serviceStop, writing the
+// explain log and refreshing runtime status every 5 s, and returns the
+// received signal.
+func waitForSignalSet(sigs *signalSet, log *slog.Logger, a *agent.Agent, explainLog string, sw *statusWriter, reload func()) os.Signal {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
 		select {
-		case sig := <-sigCh:
+		case sig := <-sigs.stopCh:
 			return sig
 		case sig := <-serviceStop:
 			return sig
-		case <-hupCh:
+		case <-sigs.hupCh:
 			if reload != nil {
 				log.Info("reload", "signal", "SIGHUP")
 				reload()

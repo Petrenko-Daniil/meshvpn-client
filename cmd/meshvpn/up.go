@@ -88,7 +88,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	stateDirPath := resolveStateDir(*stateDir)
 	fromBundle := !pathsExplicit && (*bundleFile != "" || enroll.NewStore(stateDirPath).HasActiveBundle())
 	startSeq := activeSeq(stateDirPath)
-	cfg, err := loadUpConfig(upConfigOptions{
+	cfg, cfgSeq, softExpiryAt, err := loadUpConfigMeta(upConfigOptions{
 		BundleFile:    *bundleFile,
 		PathsFile:     *pathsFile,
 		PathsExplicit: pathsExplicit,
@@ -99,6 +99,9 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	if err != nil {
 		newStatusWriter(stateDirPath, "tun", nil, startSeq, log).finish(err)
 		return err
+	}
+	if cfgSeq > 0 {
+		startSeq = cfgSeq
 	}
 	if !systemSupported() {
 		return fmt.Errorf("up is not supported on %s yet", runtime.GOOS)
@@ -124,6 +127,9 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	}
 
 	sw := newStatusWriter(stateDirPath, "tun", cfg, startSeq, log)
+	if !softExpiryAt.IsZero() {
+		sw.setBundleMeta(startSeq, softExpiryAt)
+	}
 	defer func() { sw.finish(retErr) }()
 
 	ctx, cancel := sys()
@@ -202,6 +208,11 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		stateDir: stateDirPath, enabled: fromBundle, seq: startSeq,
 		tunnel: at, applier: applier, log: log,
 	})
+	// Register signal handlers before notifying systemd READY=1 so a
+	// reload/stop sent immediately after startup cannot hit the default
+	// SIGHUP disposition and kill the daemon while the kill switch is armed.
+	sigs := watchSignals()
+	defer sigs.stop()
 	log.Info("up", "tun", s.tun, "address", s.tunAddr.String(), "dns", s.dnsMode(), "paths", len(cfg.Paths))
 	notify(log, "READY=1\nSTATUS=up")
 
@@ -211,10 +222,12 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 			if err := geo.reload(log); err != nil {
 				sw.setError("geo-split reload: " + err.Error())
 				log.Warn("geo-split reload failed; the previous lists stay", "err", err.Error())
+				return
 			}
+			sw.clearErrorPrefix("geo-split reload: ")
 		}
 	}
-	sig := waitForSignal(log, a, *kf.explainLog, sw, reload)
+	sig := waitForSignalSet(sigs, log, a, *kf.explainLog, sw, reload)
 
 	sw.setState(statusStopping)
 	notify(log, "STOPPING=1")
@@ -289,8 +302,13 @@ type upConfigOptions struct {
 //     --bundle nor explicit --paths was given.
 //   - --paths FILE (legacy v0 paths.json).
 func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error) {
+	cfg, _, _, err := loadUpConfigMeta(opts, log)
+	return cfg, err
+}
+
+func loadUpConfigMeta(opts upConfigOptions, log *slog.Logger) (*pathconf.File, uint64, time.Time, error) {
 	if opts.BundleFile != "" && opts.PathsExplicit {
-		return nil, errors.New("--bundle and --paths are mutually exclusive")
+		return nil, 0, time.Time{}, errors.New("--bundle and --paths are mutually exclusive")
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -301,34 +319,46 @@ func loadUpConfig(opts upConfigOptions, log *slog.Logger) (*pathconf.File, error
 		mgr.Store.WithClock(nowFn)
 		res, err := mgr.ImportFileWithPin(opts.BundleFile, opts.NetworkID, opts.DeviceID)
 		if err != nil {
-			return nil, err
+			return nil, 0, time.Time{}, err
 		}
-		nowHLC := hlc.New(nowFn().UnixMilli(), 0).Uint64()
+		now := nowFn().UTC()
+		nowHLC := hlc.New(now.UnixMilli(), 0).Uint64()
+		softAt := enroll.SoftExpiryAt(res.Verified)
 		if log != nil {
 			log.Info("bundle verified", "seq", res.Seq, "result", res.Result)
+			if !softAt.IsZero() && now.After(softAt) {
+				log.Warn(softExpiryWarning, "seq", res.Seq, "soft_expiry_at", softAt.Format(time.RFC3339))
+			}
 		}
-		return pathconf.FromBundle(res.Verified.View, res.Verified.Creds, nowHLC)
+		cfg, err := pathconf.FromBundle(res.Verified.View, res.Verified.Creds, nowHLC)
+		return cfg, res.Seq, softAt, err
 	}
 	if !opts.PathsExplicit {
 		st := enroll.NewStore(opts.StateDir).WithClock(nowFn)
 		if st.HasActiveBundle() {
 			active, err := st.LoadActiveVerified()
 			if err != nil {
-				return nil, err
+				return nil, 0, time.Time{}, err
 			}
+			softAt := active.SoftExpiryAt()
 			if active.SoftExpired && log != nil {
-				log.Warn("active bundle is past soft expiry; run 'meshvpn bundle update' when online",
-					"seq", active.Verified.Bundle.Seq)
+				attrs := []any{"seq", active.Verified.Bundle.Seq}
+				if !softAt.IsZero() {
+					attrs = append(attrs, "soft_expiry_at", softAt.Format(time.RFC3339))
+				}
+				log.Warn(softExpiryWarning, attrs...)
 			}
-			return pathconf.FromBundle(active.Verified.View, active.Verified.Creds, active.NowHLC)
+			cfg, err := pathconf.FromBundle(active.Verified.View, active.Verified.Creds, active.NowHLC)
+			return cfg, active.Verified.Bundle.Seq, softAt, err
 		}
 		if st.HasState() {
 			if _, err := st.LoadState(); err != nil {
-				return nil, err
+				return nil, 0, time.Time{}, err
 			}
 		}
 	}
-	return pathconf.Load(opts.PathsFile)
+	cfg, err := pathconf.Load(opts.PathsFile)
+	return cfg, 0, time.Time{}, err
 }
 
 // parseLAN turns the --lan flag into prefixes.
