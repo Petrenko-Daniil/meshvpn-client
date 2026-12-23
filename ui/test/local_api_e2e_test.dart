@@ -33,13 +33,12 @@ class _RefusalSpec {
 class _ProtocolAgentTransport implements LocalApiTransport {
   _ProtocolAgentTransport({
     required this.now,
-    this.latency = _frameLatency,
     this.connectRefusal,
     this.connectAccepted = true,
   });
 
   final DateTime Function() now;
-  final Duration latency;
+  final Duration latency = _frameLatency;
 
   /// When non-null, `connect` fails with this ADR-0039 error envelope.
   _RefusalSpec? connectRefusal;
