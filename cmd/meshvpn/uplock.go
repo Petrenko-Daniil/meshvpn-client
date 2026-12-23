@@ -54,9 +54,9 @@ func acquireUpLock(stateDir string) (*upLock, error) {
 
 func upRunningForDownError(stateDir string) error {
 	if pid := liveStatusPID(stateDir); pid > 0 {
-		return fmt.Errorf("meshvpn up is still running (pid %d); stop it first (systemctl stop meshvpn / meshvpn service stop / SIGTERM), or pass --force to tear down anyway", pid)
+		return fmt.Errorf("meshvpn up is still running (pid %d); stop it first (systemctl stop meshvpn / meshvpn service stop / SIGTERM), or pass --force to stop it and tear down", pid)
 	}
-	return errors.New("meshvpn up is still running; stop it first (systemctl stop meshvpn / meshvpn service stop / SIGTERM), or pass --force to tear down anyway")
+	return errors.New("meshvpn up is still running; stop it first (systemctl stop meshvpn / meshvpn service stop / SIGTERM), or pass --force to stop it and tear down")
 }
 
 func upRunningForUpError(stateDir string) error {

@@ -165,6 +165,17 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		return context.WithTimeout(context.Background(), sysTimeout)
 	}
 
+	// Taken first and so released last: whoever gets it next finds this
+	// process done with the kill switch.
+	hostLk, err := takeHostLock(hostRoleUp, nil, hostLockWait)
+	if err != nil {
+		if errors.Is(err, errUpRunning) {
+			return upRunningForUpError(stateDirPath)
+		}
+		return preLockFail(err)
+	}
+	defer hostLk.release()
+
 	upLk, err := acquireUpLock(stateDirPath)
 	if err != nil {
 		if errors.Is(err, errUpRunning) {
@@ -413,8 +424,9 @@ func teardownSession(
 
 // cmdDown removes whatever `meshvpn up` left: after a clean stop it finds
 // nothing; after kill -9 or a failure it removes the kill switch, the
-// routing and a stale TUN. Refuses to run while a live `meshvpn up` holds
-// up.lock unless --force is given.
+// routing and a stale TUN. Refuses to run while a `meshvpn up` is live. With
+// --force it first stops that process: a teardown under a live `up` would be
+// undone by it (it re-installs the kill switch).
 func cmdDown(args []string, stderr io.Writer) error {
 	return runDown(args, stderr, func(ctx context.Context, sf *sysFlags) error {
 		return sf.down(ctx)
@@ -427,7 +439,7 @@ func runDown(args []string, stderr io.Writer, downFn func(context.Context, *sysF
 	sf := addSysFlags(fs)
 	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
 	telemetryDir := fs.String("telemetry-dir", "", "local flight-recorder ring directory (default: client state dir)")
-	force := fs.Bool("force", false, "tear down even if a live meshvpn up process is holding the lock")
+	force := fs.Bool("force", false, "stop a running meshvpn up first (Linux), and tear down even if the state directory lock is unusable")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -438,20 +450,37 @@ func runDown(args []string, stderr io.Writer, downFn func(context.Context, *sysF
 		return err
 	}
 	stateDirPath := resolveStateDir(*stateDir)
-	// Held until the teardown ends, so that no `up` can start meanwhile.
+	// Both locks are held until the teardown ends, so that no `up` can start
+	// meanwhile.
+	var stop func(string, int) error
+	if *force {
+		stop = func(path string, pid int) error {
+			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: forcing teardown: stopping the running meshvpn up (pid %d)\n", pid)
+			return stopUp(path, pid)
+		}
+	}
+	hostLk, err := takeHostLock(hostRoleDown, stop, hostLockWait)
+	if err != nil {
+		if errors.Is(err, errUpRunning) {
+			return upRunningForDownError(stateDirPath)
+		}
+		return fmt.Errorf("%w (nothing was changed)", err)
+	}
+	defer hostLk.release()
 	lock, err := acquireUpLock(stateDirPath)
 	if err != nil {
-		if !*force {
-			if errors.Is(err, errUpRunning) {
+		if errors.Is(err, errUpRunning) {
+			if !*force {
 				return upRunningForDownError(stateDirPath)
 			}
+			// We hold the host lock, so this `up` does not: it cannot be
+			// identified, and it would undo the teardown.
+			return fmt.Errorf("a meshvpn up that --force cannot stop holds %s and would re-install the kill switch; stop it (systemctl stop meshvpn / meshvpn service stop / SIGTERM), then run `meshvpn down` again (nothing was changed)", upLockPath(stateDirPath))
+		}
+		if !*force {
 			return fmt.Errorf("%w (nothing was changed; pass --force to tear down without the lock)", err)
 		}
-		if errors.Is(err, errUpRunning) {
-			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: forcing teardown while meshvpn up is still running\n")
-		} else {
-			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: ignoring up lock check error due to --force: %v\n", err)
-		}
+		_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: ignoring up lock check error due to --force: %v\n", err)
 	}
 	defer lock.release()
 	ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)

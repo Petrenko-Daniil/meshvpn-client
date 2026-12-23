@@ -207,7 +207,12 @@ func keepKillSwitchArg(args []string) (bool, error) {
 // before running downFn, so uninstalling a stopped service does not strip the
 // kill switch out from under a live console `meshvpn up`.
 func cleanupAfterUninstall(stateDir string, downFn func(context.Context) error) error {
-	lock, err := acquireUpLock(stateDir)
+	hostLk, err := takeHostLock(hostRoleDown, nil, hostLockWait)
+	defer hostLk.release()
+	var lock *upLock
+	if err == nil {
+		lock, err = acquireUpLock(stateDir)
+	}
 	if err != nil {
 		if errors.Is(err, errUpRunning) {
 			if pid := liveStatusPID(stateDir); pid > 0 {

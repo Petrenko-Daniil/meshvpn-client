@@ -150,7 +150,9 @@ func TestDownRefusesWhileUpRunning(t *testing.T) {
 	})
 }
 
-func TestDownForceBypassesLiveLock(t *testing.T) {
+// An `up` that holds only up.lock (an older build) cannot be stopped, and a
+// teardown under it would be undone.
+func TestDownForceRefusesUnstoppableUp(t *testing.T) {
 	dir := t.TempDir()
 	ks := filepath.Join(dir, "killswitch.nft")
 	if err := os.WriteFile(ks, []byte("table inet meshvpn_client {}\n"), 0o600); err != nil {
@@ -162,25 +164,13 @@ func TestDownForceBypassesLiveLock(t *testing.T) {
 	}
 	defer lk.release()
 
-	called := false
 	var stderr bytes.Buffer
-	err = runDown([]string{"--state-dir", dir, "--force"}, &stderr, func(context.Context, *sysFlags) error {
-		called = true
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("runDown --force failed: %v", err)
+	err = runDown([]string{"--state-dir", dir, "--force"}, &stderr, noTeardown(t))
+	if err == nil || !strings.Contains(err.Error(), "stop it") {
+		t.Fatalf("err = %v, want a refusal that says to stop it", err)
 	}
-	if !called {
-		t.Fatal("downFn was not called with --force")
-	}
-	if !strings.Contains(stderr.String(), "warning") || !strings.Contains(stderr.String(), "forcing teardown") {
-		t.Fatalf("expected force warning on stderr, got: %q", stderr.String())
-	}
-	if hasBootKillSwitchFile() {
-		if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
-			t.Fatalf("expected killswitch.nft removed by --force, err=%v", statErr)
-		}
+	if _, statErr := os.Stat(ks); statErr != nil {
+		t.Fatalf("killswitch.nft must remain: %v", statErr)
 	}
 }
 
