@@ -4,17 +4,21 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"meshvpn.local/client/engine/geosplit"
+	"meshvpn.local/client/pathconf"
 	"meshvpn.local/client/platform/linux/session"
+	"meshvpn.local/client/platform/linux/sysexec"
 )
 
 func parseSysFlags(t *testing.T, args ...string) *sysFlags {
@@ -200,4 +204,22 @@ func TestWrapPreLockError(t *testing.T) {
 			t.Fatalf("boot kill switch file must not be removed on pre-lock failure: %v", serr)
 		}
 	})
+}
+
+// The bundle updater must go through the session, which re-applies the table
+// from its own endpoint list.
+func TestAllowEndpointsUpdatesSession(t *testing.T) {
+	s, err := parseSysFlags(t, "--geo-split=false").newSystem(nil, lanSpec{}, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := s.Session.(*session.Session)
+	sess.Runner = &sysexec.Fake{}
+	ep := pathconf.Endpoint{Addr: netip.MustParseAddr("203.0.113.5"), Port: 443, Proto: "tcp"}
+	if err := s.allowEndpoints(context.Background(), []pathconf.Endpoint{ep}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sess.Config.Endpoints; len(got) != 1 || got[0].Addr != ep.Addr {
+		t.Fatalf("session endpoints: %v", got)
+	}
 }

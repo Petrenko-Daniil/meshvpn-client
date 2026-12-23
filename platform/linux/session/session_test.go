@@ -643,3 +643,47 @@ func TestAutoLANUpdatesOnRecover(t *testing.T) {
 		t.Fatalf("routes were not restored despite LAN refresh error: %v", f.Lines())
 	}
 }
+
+// A bundle update followed by an external flush must restore the new entries,
+// not the ones `up` started with.
+func TestUpdateEndpointsSurvivesReapply(t *testing.T) {
+	ctx := context.Background()
+	f := fakeHost(true, true, true)
+	s := &Session{Runner: f, Config: testConfig()}
+	if err := s.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Unlock(ctx) }()
+	// reapplied is the script the watcher's re-apply sends to nft.
+	reapplied := func() string {
+		t.Helper()
+		if err := s.reapplyKillSwitch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return f.Calls[len(f.Calls)-1].Stdin
+	}
+	ep := func(a string) killswitch.Endpoint {
+		return killswitch.Endpoint{Addr: netip.MustParseAddr(a), Port: 443, Proto: killswitch.TCP}
+	}
+	const oldElem, addedElem = "192.0.2.10 . tcp . 443", "203.0.113.5 . tcp . 443"
+
+	if err := s.UpdateEndpoints(ctx, []killswitch.Endpoint{ep("192.0.2.10"), ep("203.0.113.5")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reapplied(); !strings.Contains(got, oldElem) || !strings.Contains(got, addedElem) {
+		t.Fatalf("addition lost:\n%s", got)
+	}
+	if err := s.UpdateEndpoints(ctx, []killswitch.Endpoint{ep("203.0.113.5")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reapplied(); strings.Contains(got, oldElem) || !strings.Contains(got, addedElem) {
+		t.Fatalf("removal undone:\n%s", got)
+	}
+	// An invalid list is not recorded: it would break every later re-apply.
+	if err := s.UpdateEndpoints(ctx, []killswitch.Endpoint{{}}); err == nil {
+		t.Fatal("invalid endpoint accepted")
+	}
+	if got := reapplied(); !strings.Contains(got, addedElem) {
+		t.Fatalf("invalid update changed the list:\n%s", got)
+	}
+}

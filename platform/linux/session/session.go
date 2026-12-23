@@ -157,7 +157,7 @@ type Session struct {
 	// (excluding tun) for AutoLAN recalculation. Nil uses net.Interfaces.
 	InterfacePrefixes func(tun string) ([]netip.Prefix, error)
 
-	mu        sync.Mutex // serializes Attach, Recover, UpdateLAN, RefreshLAN, and Detach
+	mu        sync.Mutex // serializes changes of the kill switch, routes and DNS, and guards Config.Endpoints
 	lastLAN   []netip.Prefix
 	hasLAN    bool
 	stopWatch func()
@@ -262,6 +262,21 @@ func (s *Session) UpdateLAN(ctx context.Context, lan []netip.Prefix) error {
 	return s.updateLANLocked(ctx, lan)
 }
 
+// UpdateEndpoints replaces the entry endpoints of the session and of the
+// installed kill switch (a bundle update). The new list is recorded even if
+// applying it fails, so that a later re-apply of the table converges to it; an
+// invalid list changes nothing. It never creates the table.
+func (s *Session) UpdateEndpoints(ctx context.Context, eps []killswitch.Endpoint) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	table := s.Config.KillSwitch().Table
+	if _, err := killswitch.RenderUpdate(table, eps); err != nil {
+		return err
+	}
+	s.Config.Endpoints = slices.Clone(eps)
+	return (killswitch.KillSwitch{Runner: s.Runner}).Update(ctx, table, eps)
+}
+
 func (s *Session) refreshLANLocked(ctx context.Context) error {
 	addrs, err := s.interfacePrefixes()
 	if err != nil {
@@ -352,11 +367,12 @@ func (s *Session) Unlock(ctx context.Context) error {
 	s.mu.Lock()
 	stop := s.stopWatch
 	s.stopWatch = nil
+	table := s.Config.KillSwitch().Table
 	s.mu.Unlock()
 	if stop != nil {
 		stop() // outside s.mu: a running re-apply takes it
 	}
-	return killswitch.KillSwitch{Runner: s.Runner}.Remove(ctx, s.Config.KillSwitch().Table)
+	return killswitch.KillSwitch{Runner: s.Runner}.Remove(ctx, table)
 }
 
 // Down removes everything a session may have left: resolver settings, a

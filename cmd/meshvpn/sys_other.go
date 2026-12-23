@@ -190,7 +190,7 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan lanSpec, inbound bool,
 		allowEndpoints: func(ctx context.Context, eps []pathconf.Endpoint) error {
 			ctx, cancel := context.WithTimeout(ctx, sysTimeout)
 			defer cancel()
-			return killswitch.KillSwitch{Runner: s.Runner}.Update(ctx, scfg.KillSwitch().Table, killswitchEndpoints(eps))
+			return s.UpdateEndpoints(ctx, killswitchEndpoints(eps))
 		},
 		recover:     s.Recover,
 		pollGateway: s.CurrentGateway,
