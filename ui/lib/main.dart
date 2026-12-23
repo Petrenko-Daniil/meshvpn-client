@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:meshvpn_ui/app_settings.dart';
 import 'package:meshvpn_ui/app_shell.dart';
@@ -6,6 +8,7 @@ import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/diagnostics_screen.dart';
 import 'package:meshvpn_ui/enroll_client.dart';
 import 'package:meshvpn_ui/local_api_client.dart';
+import 'package:meshvpn_ui/local_api_import.dart';
 import 'package:meshvpn_ui/rules_client.dart';
 import 'package:meshvpn_ui/rules_screen.dart';
 import 'package:meshvpn_ui/explain_client.dart';
@@ -77,6 +80,8 @@ class MeshVpnApp extends StatefulWidget {
     this.client,
     this.explainClient,
     this.enrollClient,
+    this.localApiClient,
+    this.bundleFileReader,
     this.useFake = _defaultUseFake,
     this.binaryPath = _defaultBinaryPath,
     this.explainLogPath = _defaultExplainLogPath,
@@ -93,6 +98,8 @@ class MeshVpnApp extends StatefulWidget {
   final VpnClient? client;
   final ExplainClient? explainClient;
   final EnrollClient? enrollClient;
+  final LocalApiClient? localApiClient;
+  final BundleFileReader? bundleFileReader;
   final bool useFake;
   final String binaryPath;
   final String explainLogPath;
@@ -184,6 +191,17 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
   EnrollClient get _enrollClient =>
       widget.enrollClient ?? (_ownedEnrollClient ??= _createEnrollClient());
 
+  LocalApiClient? get _localApiClient {
+    if (widget.localApiClient != null) {
+      return widget.localApiClient;
+    }
+    final activeClient = _client;
+    if (activeClient is LocalApiVpnClient) {
+      return activeClient.apiClient;
+    }
+    return null;
+  }
+
   VpnClient _createClient() {
     return switch (_settings.dataSource) {
       DataSource.fake => FakeVpnClient(),
@@ -256,6 +274,14 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
         ),
       AppPage.importBundle => ImportBundleScreen(
           enrollClient: _enrollClient,
+          localApiClient: _localApiClient,
+          readBundleFile: widget.bundleFileReader,
+          onImportSuccess: () {
+            final activeClient = _client;
+            if (activeClient is LocalApiVpnClient) {
+              unawaited(activeClient.refresh());
+            }
+          },
         ),
       AppPage.rules => RulesScreen(
           client: RulesClient(binaryPath: _settings.binaryPath),

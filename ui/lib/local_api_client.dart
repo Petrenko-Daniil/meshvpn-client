@@ -5,6 +5,93 @@ import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/local_api_transport.dart';
 import 'package:meshvpn_ui/vpn_client.dart';
 
+/// Maximum base64 length for an `8 MiB` decoded bundle payload.
+const int _maxBundleBase64Bytes = ((localApiMaxBundleDecodedBytes + 2) ~/ 3) * 4;
+
+/// Import payload kinds defined by ADR-0039 §7.6.
+abstract final class LocalApiImportKind {
+  static const String invite = 'invite';
+  static const String bundle = 'bundle';
+}
+
+/// Import outcome values defined by ADR-0039 §7.6.
+abstract final class LocalApiImportOutcome {
+  static const String enrolled = 'enrolled';
+  static const String updated = 'updated';
+  static const String notModified = 'not_modified';
+}
+
+/// Parsed result payload for `import` (ADR-0039 §7.6).
+class LocalApiImportResult {
+  const LocalApiImportResult({
+    required this.kind,
+    required this.result,
+    required this.bundleSeq,
+    this.bundleSoftExpiryAt,
+  });
+
+  /// Strictly parses the `result` object of a successful `import` response,
+  /// ignoring unknown optional fields (ADR-0039 §5).
+  factory LocalApiImportResult.fromJson(Map<String, Object?> json) {
+    final kind = json['kind'];
+    final result = json['result'];
+    final bundleSeq = json['bundle_seq'];
+    final rawExpiry = json['bundle_soft_expiry_at'];
+    if (kind is! String ||
+        (kind != LocalApiImportKind.invite &&
+            kind != LocalApiImportKind.bundle)) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.protocolError,
+        message: 'localapi: invalid import result kind',
+      );
+    }
+    if (result is! String ||
+        (result != LocalApiImportOutcome.enrolled &&
+            result != LocalApiImportOutcome.updated &&
+            result != LocalApiImportOutcome.notModified)) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.protocolError,
+        message: 'localapi: invalid import result status',
+      );
+    }
+    if (bundleSeq is! int || bundleSeq < 0) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.protocolError,
+        message: 'localapi: invalid import result bundle_seq',
+      );
+    }
+    String? expiry;
+    if (rawExpiry != null) {
+      if (rawExpiry is! String) {
+        throw const LocalApiException(
+          code: LocalApiErrorCode.protocolError,
+          message: 'localapi: invalid import result bundle_soft_expiry_at',
+        );
+      }
+      final cleanExpiry = sanitizeLocalApiMessage(rawExpiry);
+      if (cleanExpiry.isNotEmpty) {
+        expiry = cleanExpiry;
+      }
+    }
+    return LocalApiImportResult(
+      kind: kind,
+      result: result,
+      bundleSeq: bundleSeq,
+      bundleSoftExpiryAt: expiry,
+    );
+  }
+
+  final String kind;
+  final String result;
+  final int bundleSeq;
+  final String? bundleSoftExpiryAt;
+
+  @override
+  String toString() =>
+      'LocalApiImportResult(kind: $kind, result: $result, '
+      'bundleSeq: $bundleSeq)';
+}
+
 /// Parsed result payload for `connect` and `disconnect` (ADR-0039 §7.3, §7.4).
 class LocalApiControlResult {
   const LocalApiControlResult({
@@ -21,10 +108,12 @@ class LocalApiClient {
   LocalApiClient({
     required this.transport,
     this.frameTimeout = localApiDefaultFrameTimeout,
+    this.importTimeout = localApiImportTimeout,
   });
 
   final LocalApiTransport transport;
   final Duration frameTimeout;
+  final Duration importTimeout;
   int _nextId = 1;
 
   String _allocateId() => 'req-${_nextId++}';
@@ -50,6 +139,155 @@ class LocalApiClient {
     return _parseControlResult('disconnect', result);
   }
 
+  /// Calls the `import` command with `kind: "invite"` (ADR-0039 §7.6).
+  ///
+  /// Sends the invite URI or JSON inline over the authenticated local IPC
+  /// endpoint (never as a file path) and scrubs any echoed secret from errors.
+  /// Per ADR-0039 §12 (D3), `replace: true` is refused by the agent with
+  /// `unauthorized`.
+  Future<LocalApiImportResult> importInvite(
+    String invitePayload, {
+    bool replace = false,
+  }) async {
+    final trimmed = invitePayload.trim();
+    if (trimmed.isEmpty) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: invite payload is empty',
+      );
+    }
+    final payloadBytes = _utf8ByteLength(trimmed);
+    if (payloadBytes > localApiMaxInvitePayloadBytes) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.payloadTooLarge,
+        message: 'localapi: invite payload exceeds 64 KiB limit',
+        details: <String, Object?>{'max_bytes': localApiMaxInvitePayloadBytes},
+      );
+    }
+    final params = <String, Object?>{
+      'kind': LocalApiImportKind.invite,
+      'payload': trimmed,
+      if (replace) 'replace': true,
+    };
+    try {
+      final result = await _call(
+        'import',
+        params: params,
+        timeout: importTimeout,
+        maxRequestBytes: localApiDefaultMaxRequestBytes,
+      );
+      return LocalApiImportResult.fromJson(result);
+    } on LocalApiException catch (err) {
+      throw _scrubImportException(err, trimmed, isInvite: true);
+    }
+  }
+
+  /// Calls the `import` command with `kind: "bundle"` from raw bundle bytes
+  /// (ADR-0039 §7.6).
+  ///
+  /// Encodes [bundleBytes] as strict standard base64 and enforces the `8 MiB`
+  /// decoded and `12 MiB` request-frame limits. The caller's list is never
+  /// modified.
+  Future<LocalApiImportResult> importBundleBytes(List<int> bundleBytes) async {
+    if (bundleBytes.isEmpty) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is empty',
+      );
+    }
+    if (bundleBytes.length > localApiMaxBundleDecodedBytes) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.payloadTooLarge,
+        message: 'localapi: bundle payload exceeds 8 MiB limit',
+        details: <String, Object?>{'max_bytes': localApiMaxBundleDecodedBytes},
+      );
+    }
+    final encoded = base64Encode(bundleBytes);
+    return _sendBundlePayload(encoded);
+  }
+
+  /// Calls the `import` command with `kind: "bundle"` from a strict standard
+  /// base64 string (ADR-0039 §7.6).
+  ///
+  /// Rejects embedded whitespace, invalid padding, non-zero trailing pad bits,
+  /// decoded sizes above `8 MiB`, and frames above `12 MiB`.
+  Future<LocalApiImportResult> importBundleBase64(String base64Payload) async {
+    final trimmed = base64Payload.trim();
+    if (trimmed.isEmpty) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is empty',
+      );
+    }
+    if (_containsWhitespace(trimmed)) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message:
+            'localapi: bundle payload must be unformatted standard base64',
+      );
+    }
+    if (trimmed.length > _maxBundleBase64Bytes) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.payloadTooLarge,
+        message: 'localapi: bundle payload exceeds 8 MiB decoded limit',
+        details: <String, Object?>{'max_bytes': localApiMaxBundleDecodedBytes},
+      );
+    }
+    if (trimmed.length % 4 != 0) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is not valid strict standard base64',
+      );
+    }
+    if (!_hasCanonicalBase64PaddingBits(trimmed)) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is not valid strict standard base64',
+      );
+    }
+    final List<int> decoded;
+    try {
+      decoded = base64Decode(trimmed);
+    } on FormatException {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is not valid strict standard base64',
+      );
+    }
+    if (decoded.isEmpty) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.invalidInput,
+        message: 'localapi: bundle payload is empty',
+      );
+    }
+    if (decoded.length > localApiMaxBundleDecodedBytes) {
+      throw const LocalApiException(
+        code: LocalApiErrorCode.payloadTooLarge,
+        message: 'localapi: bundle payload exceeds 8 MiB decoded limit',
+        details: <String, Object?>{'max_bytes': localApiMaxBundleDecodedBytes},
+      );
+    }
+    return _sendBundlePayload(trimmed);
+  }
+
+  Future<LocalApiImportResult> _sendBundlePayload(String encodedBase64) async {
+    final params = <String, Object?>{
+      'kind': LocalApiImportKind.bundle,
+      'payload': encodedBase64,
+    };
+    try {
+      final result = await _call(
+        'import',
+        params: params,
+        timeout: importTimeout,
+        maxRequestBytes: localApiMaxBundleRequestBytes,
+      );
+      return LocalApiImportResult.fromJson(result);
+    } on LocalApiException catch (err) {
+      throw _scrubImportException(err, encodedBase64, isInvite: false);
+    }
+  }
+
   LocalApiControlResult _parseControlResult(
     String command,
     Map<String, Object?> result,
@@ -68,18 +306,36 @@ class LocalApiClient {
     );
   }
 
-  Future<Map<String, Object?>> _call(String command) async {
+  Future<Map<String, Object?>> _call(
+    String command, {
+    Map<String, Object?> params = const <String, Object?>{},
+    Duration? timeout,
+    int maxRequestBytes = localApiDefaultMaxRequestBytes,
+  }) async {
     final id = _allocateId();
     final requestJson = jsonEncode(<String, Object?>{
       'v': localApiProtocolVersion,
       'id': id,
       'cmd': command,
-      'params': const <String, Object?>{},
+      'params': params,
     });
+
+    final effectiveCap = maxRequestBytes > localApiMaxBundleRequestBytes
+        ? localApiMaxBundleRequestBytes
+        : maxRequestBytes;
+    final requestBytes = _utf8ByteLength(requestJson);
+    if (requestBytes > effectiveCap) {
+      throw LocalApiException(
+        code: LocalApiErrorCode.payloadTooLarge,
+        message: 'localapi: request exceeds size limit ($effectiveCap bytes)',
+        details: <String, Object?>{'max_bytes': effectiveCap},
+      );
+    }
 
     final rawResponse = await transport.sendRequest(
       requestJson,
-      timeout: frameTimeout,
+      timeout: timeout ?? frameTimeout,
+      maxRequestBytes: effectiveCap,
     );
 
     final Object? decoded;
@@ -235,6 +491,9 @@ class LocalApiVpnClient implements VpnClient {
 
   /// Current active mode of this client.
   LocalApiSourceMode get mode => _mode;
+
+  /// Underlying typed IPC client (for `import`, `status`, and control calls).
+  LocalApiClient get apiClient => _api;
 
   @override
   VpnStatus get currentStatus => _status;
@@ -495,4 +754,155 @@ class LocalApiVpnClient implements VpnClient {
     _fallbackCli = null;
     unawaited(_controller.close());
   }
+}
+
+int _utf8ByteLength(String s) {
+  var count = 0;
+  final len = s.length;
+  for (var i = 0; i < len; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu < 0x80) {
+      count += 1;
+    } else if (cu < 0x800) {
+      count += 2;
+    } else if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < len) {
+      final next = s.codeUnitAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        count += 4;
+        i++;
+      } else {
+        count += 3;
+      }
+    } else {
+      count += 3;
+    }
+  }
+  return count;
+}
+
+bool _containsWhitespace(String s) {
+  for (var i = 0; i < s.length; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const String _base64Alphabet =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+bool _hasCanonicalBase64PaddingBits(String encoded) {
+  final len = encoded.length;
+  if (len < 4) {
+    return false;
+  }
+  if (encoded.codeUnitAt(len - 1) == 0x3D) {
+    if (encoded.codeUnitAt(len - 2) == 0x3D) {
+      final idx = _base64Alphabet.indexOf(encoded[len - 3]);
+      return idx >= 0 && (idx & 0x0F) == 0;
+    }
+    final idx = _base64Alphabet.indexOf(encoded[len - 2]);
+    return idx >= 0 && (idx & 0x03) == 0;
+  }
+  return true;
+}
+
+LocalApiException _scrubImportException(
+  LocalApiException err,
+  String secret, {
+  required bool isInvite,
+}) {
+  var msg = err.message;
+  if (isInvite) {
+    final secrets = _collectInviteSecrets(secret);
+    for (final s in secrets) {
+      if (s.length >= 4 && msg.contains(s)) {
+        msg = msg.replaceAll(s, '[redacted]');
+      }
+    }
+    msg = msg.replaceAll(
+      RegExp(r'meshvpn-invite:\S+', caseSensitive: false),
+      'meshvpn-invite:[redacted]',
+    );
+    msg = msg.replaceAll(
+      RegExp(r'"bundle_token"\s*:\s*"[^"]*"', caseSensitive: false),
+      '"bundle_token":"[redacted]"',
+    );
+    msg = msg.replaceAll(
+      RegExp(r'"box_private_key"\s*:\s*"[^"]*"', caseSensitive: false),
+      '"box_private_key":"[redacted]"',
+    );
+    if (secret.startsWith('meshvpn-invite:')) {
+      final body = secret.substring('meshvpn-invite:'.length).trim();
+      if (body.length >= 16 && msg.contains(body.substring(0, 16))) {
+        msg = 'localapi: ${err.code} ([redacted])';
+      }
+    }
+  } else {
+    if (secret.length >= 4 && msg.contains(secret)) {
+      msg = msg.replaceAll(secret, '[redacted]');
+    }
+    if (secret.length >= 16 && msg.contains(secret.substring(0, 16))) {
+      msg = 'localapi: ${err.code} ([redacted])';
+    }
+  }
+  final clean = sanitizeLocalApiMessage(msg);
+  Map<String, Object?>? safeDetails;
+  final rawDetails = err.details;
+  if (rawDetails != null) {
+    final kept = <String, Object?>{};
+    for (final key in const <String>['max_bytes', 'min_v', 'max_v']) {
+      final value = rawDetails[key];
+      if (value is int) {
+        kept[key] = value;
+      }
+    }
+    if (kept.isNotEmpty) {
+      safeDetails = kept;
+    }
+  }
+  return LocalApiException(
+    code: err.code,
+    message: clean.isEmpty ? 'localapi: ${err.code}' : clean,
+    retryable: err.retryable,
+    details: safeDetails,
+  );
+}
+
+List<String> _collectInviteSecrets(String trimmed) {
+  final secrets = <String>[];
+  if (trimmed.isNotEmpty) {
+    secrets.add(trimmed);
+  }
+  String? jsonText;
+  if (trimmed.startsWith('meshvpn-invite:')) {
+    final payload = trimmed.substring('meshvpn-invite:'.length).trim();
+    if (payload.isNotEmpty) {
+      secrets.add(payload);
+      try {
+        final padded = base64Url.normalize(payload);
+        jsonText = utf8.decode(base64Url.decode(padded));
+      } on FormatException {
+        // Raw URI and payload are still added above.
+      }
+    }
+  } else if (trimmed.startsWith('{')) {
+    jsonText = trimmed;
+  }
+  if (jsonText != null) {
+    try {
+      final decoded = jsonDecode(jsonText);
+      if (decoded is Map<String, Object?>) {
+        final token = decoded['bundle_token'];
+        if (token is String && token.isNotEmpty) {
+          secrets.add(token);
+        }
+      }
+    } on FormatException {
+      // Ignore malformed JSON; full trimmed input is already scrubbed.
+    }
+  }
+  return secrets;
 }

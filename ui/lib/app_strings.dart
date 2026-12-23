@@ -495,6 +495,148 @@ class AppStrings {
   String get importFieldChainHead =>
       isRussian ? 'Голова цепочки' : 'Chain head';
 
+  // Local IPC agent `import` strings (ADR-0039 §7.6, §8).
+  String get ipcImportCardTitle =>
+      isRussian ? 'Импорт через локальный агент' : 'Import via local agent';
+  String get ipcImportCardSubtitle => isRussian
+      ? 'Отправляет содержимое приглашения или бандла в агент по IPC (без путей к файлам).'
+      : 'Sends invite or bundle contents to the agent over local IPC (never file paths).';
+  String get ipcImportBadgeReady => isRussian ? 'IPC' : 'IPC';
+  String get ipcImportBadgeBusy => isRussian ? 'Отправка' : 'Sending';
+  String get ipcImportBadgeSuccess => isRussian ? 'Импортировано' : 'Imported';
+  String get ipcImportBadgeRefused => isRussian ? 'Отклонено' : 'Refused';
+  String get ipcImportSecurityNotice => isRussian
+      ? 'Передаётся только содержимое (до 64 КиБ для приглашения, до 8 МиБ / 12 МиБ кадра для бандла). Поля ввода очищаются сразу при отправке; секреты не логируются. Нативный диалог выбора файла требует отдельной зависимости, поэтому используется вставка или перетаскивание пути.'
+      : 'Only inline content is sent (max 64 KiB invite, max 8 MiB decoded / 12 MiB frame bundle). Inputs are cleared immediately on send; secrets are never logged. A native OS file picker would need a new dependency, so paste or drag a file path or base64 content.';
+  String get ipcImportModeInvite =>
+      isRussian ? 'Приглашение' : 'Paste invite';
+  String get ipcImportModeBundleFile =>
+      isRussian ? 'Файл бандла' : 'Bundle file';
+  String get ipcImportModeBundleBase64 =>
+      isRussian ? 'Base64 бандла' : 'Paste base64';
+  String get ipcImportInviteLabel => isRussian
+      ? 'URI или JSON приглашения'
+      : 'Invite URI or JSON';
+  String get ipcImportInvitePlaceholder => 'meshvpn-invite:...';
+  String get ipcImportInviteHint => isRussian
+      ? 'Вставьте приглашение целиком (макс. 64 КиБ). Очищается сразу при отправке.'
+      : 'Paste the full invite URI or JSON (max 64 KiB). Cleared immediately when sent.';
+  String get ipcImportBundleFileLabel => isRussian
+      ? 'Локальный файл бандла (читается приложением)'
+      : 'Local bundle file (read by app)';
+  String get ipcImportBundleFilePlaceholder =>
+      isRussian ? '/path/to/network.bundle или file://...' : '/path/to/network.bundle or file://...';
+  String get ipcImportBundleFileHint => isRussian
+      ? 'Вставьте или перетащите путь / file:// URI. Приложение само прочитает байты (до 8 МиБ), закодирует в base64 (кадр до 12 МиБ) и никогда не передаст путь агенту.'
+      : 'Paste or drag a path or file:// URI. The app reads the bytes locally (max 8 MiB), encodes to base64 (max 12 MiB frame), and never sends the path to the agent.';
+  String get ipcImportBundleBase64Label => isRussian
+      ? 'Бандл в стандартном base64'
+      : 'Bundle in strict standard base64';
+  String get ipcImportBundleBase64Placeholder =>
+      isRussian ? 'Вставьте base64 без переносов строк' : 'Paste unformatted standard base64';
+  String get ipcImportBundleBase64Hint => isRussian
+      ? 'Макс. 8 МиБ после декодирования (кадр запроса до 12 МиБ). Очищается сразу при отправке.'
+      : 'Max 8 MiB decoded (12 MiB request frame cap). Cleared immediately when sent.';
+  String get ipcImportSubmitAction =>
+      isRussian ? 'Импортировать через агент' : 'Import via agent';
+  String get ipcImportSubmitBusy =>
+      isRussian ? 'Отправка в агент...' : 'Sending to agent...';
+  String get ipcImportClearAction => isRussian ? 'Очистить' : 'Clear';
+  String get ipcImportSuccessTitle =>
+      isRussian ? 'Импорт выполнен' : 'Import succeeded';
+  String get ipcImportFieldKind => isRussian ? 'Тип' : 'Kind';
+  String get ipcImportFieldOutcome => isRussian ? 'Результат' : 'Result';
+  String get ipcImportFieldExpiry =>
+      isRussian ? 'Мягкое истечение' : 'Soft expiry';
+  String get ipcImportKindInvite => isRussian ? 'приглашение' : 'invite';
+  String get ipcImportKindBundle => isRussian ? 'бандл' : 'bundle';
+  String ipcImportOutcomeLabel(String outcome) => switch (outcome) {
+        'enrolled' => isRussian ? 'Устройство зарегистрировано (enrolled)' : 'Enrolled (enrolled)',
+        'updated' => isRussian ? 'Бандл обновлён (updated)' : 'Bundle updated (updated)',
+        'not_modified' => isRussian ? 'Без изменений (not_modified)' : 'Already up to date (not_modified)',
+        _ => outcome,
+      };
+  String get ipcImportRetryableBadge =>
+      isRussian ? 'Можно повторить' : 'Retryable';
+  String get ipcImportErrAlreadyEnrolledTitle =>
+      isRussian ? 'Устройство уже зарегистрировано' : 'Already enrolled';
+  String get ipcImportErrAlreadyEnrolledBody => isRussian
+      ? 'Агент уже зарегистрирован и никогда не заменяет регистрацию через IPC. Для замены используйте команду `meshvpn enroll --force` с повышенными правами.'
+      : 'The agent is already enrolled and never replaces an existing enrollment over IPC. To replace it, run elevated `meshvpn enroll --force`.';
+  String get ipcImportErrNotEnrolledTitle =>
+      isRussian ? 'Устройство не зарегистрировано' : 'Device is not enrolled';
+  String get ipcImportErrNotEnrolledBody => isRussian
+      ? 'Сначала выполните импорт приглашения, чтобы зарегистрировать устройство, прежде чем обновлять бандл или подключаться.'
+      : 'Import an invite first to enroll this device before applying a bundle update or connecting.';
+  String get ipcImportErrStaleBundleTitle =>
+      isRussian ? 'Бандл устарел' : 'Bundle is older than installed';
+  String get ipcImportErrStaleBundleBody => isRussian
+      ? 'Агент отклонил бандл из-за защиты от отката: уже установлена более новая версия бандла или цепочки.'
+      : 'The agent rejected this bundle under anti-rollback checks because a newer bundle or chain head is already installed.';
+  String get ipcImportErrInvalidInputTitle =>
+      isRussian ? 'Некорректное приглашение или бандл' : 'Invalid invite or bundle';
+  String get ipcImportErrInvalidInputBody => isRussian
+      ? 'Входные данные не прошли проверку формата, размера, подписи, цепочки или авторизации. Секреты не сохраняются и не выводятся.'
+      : 'The input failed format, file, signature, chain, or authorization checks. Secrets are never kept or echoed.';
+  String get ipcImportErrBusyTitle =>
+      isRussian ? 'Агент занят' : 'Agent is busy';
+  String get ipcImportErrBusyBody => isRussian
+      ? 'Выполняется другое переключение состояния или импорт. Подождите немного и повторите попытку.'
+      : 'Another state transition or import is currently running. Wait a moment and try again.';
+  String get ipcImportErrTimeoutTitle =>
+      isRussian ? 'Истекло время ожидания' : 'Request timed out';
+  String get ipcImportErrTimeoutBody => isRussian
+      ? 'Истёк срок выполнения импорта или ответа агента. Проверьте состояние агента/сети и повторите попытку.'
+      : 'The import or agent response deadline expired. Check agent/network status and try again.';
+  String get ipcImportErrUnauthorizedTitle =>
+      isRussian ? 'Операция не разрешена политикой' : 'Import unauthorized';
+  String get ipcImportErrUnauthorizedBody => isRussian
+      ? 'Агент отклонил команду политикой авторизации (например, `replace: true` запрещён по IPC; замена возможна только через `meshvpn enroll --force`).'
+      : 'The agent policy rejected this command (for example, `replace: true` is forbidden over IPC; replacement requires elevated `meshvpn enroll --force`).';
+  String get ipcImportErrPermissionDeniedTitle =>
+      isRussian ? 'Нет доступа к локальному агенту' : 'Local agent access denied';
+  String get ipcImportErrPermissionDeniedBody => isRussian
+      ? 'В Linux добавьте пользователя в группу meshvpn (`sudo usermod -aG meshvpn <user>`) и перезайдите. В Windows запустите приложение от имени пользователя, установившего службу, или администратора.'
+      : 'On Linux, add your user to the meshvpn group (`sudo usermod -aG meshvpn <user>`) and sign in again. On Windows, run as the user who installed the service or as Administrator.';
+  String get ipcImportErrNotRunningTitle =>
+      isRussian ? 'Агент MeshVPN не запущен' : 'MeshVPN agent is not running';
+  String get ipcImportErrNotRunningBody => isRussian
+      ? 'Запустите службу MeshVPN (`sudo systemctl start meshvpn` в Linux или службу MeshVPN в Windows), затем повторите импорт.'
+      : 'Start the MeshVPN service (`sudo systemctl start meshvpn` on Linux, or the MeshVPN service on Windows), then retry the import.';
+  String get ipcImportErrPayloadTooLargeTitle =>
+      isRussian ? 'Превышен лимит размера' : 'Payload too large';
+  String ipcImportErrPayloadTooLargeBody(int? maxBytes) {
+    final limitText = maxBytes != null ? ' (${formatBytes(maxBytes)})' : '';
+    return isRussian
+        ? 'Данные превышают допустимый размер$limitText. Ограничения: приглашение — 64 КиБ, бандл — 8 МиБ (кадр запроса — 12 МиБ).'
+        : 'The payload exceeds the maximum allowed size$limitText. Limits: 64 KiB invite, 8 MiB decoded bundle, 12 MiB request frame.';
+  }
+  String get ipcImportErrRateLimitedTitle =>
+      isRussian ? 'Слишком много запросов' : 'Rate limited';
+  String get ipcImportErrRateLimitedBody => isRussian
+      ? 'Агент временно ограничивает частоту запросов. Подождите и повторите попытку.'
+      : 'The agent is throttling requests temporarily. Wait briefly and try again.';
+  String get ipcImportErrUnsupportedTitle =>
+      isRussian ? 'Импорт по IPC не поддерживается' : 'Import not supported';
+  String get ipcImportErrUnsupportedBody => isRussian
+      ? 'Агент не поддерживает этот запрос (например, не создан ключ устройства или версия протокола не совпадает).'
+      : 'The agent does not support this import request (for example, no device key exists yet or protocol versions do not match).';
+  String get ipcImportErrProtocolTitle =>
+      isRussian ? 'Ошибка протокола IPC' : 'IPC protocol error';
+  String get ipcImportErrProtocolBody => isRussian
+      ? 'Не удалось корректно сформировать запрос или разобрать ответ агента.'
+      : 'The request was malformed or the agent response could not be parsed.';
+  String get ipcImportErrUnavailableTitle =>
+      isRussian ? 'Локальный IPC недоступен' : 'Local IPC unavailable';
+  String get ipcImportErrUnavailableBody => isRussian
+      ? 'Транспорт локального агента недоступен на этой платформе или путь сокета/канала не прошёл проверку безопасности.'
+      : 'The local agent IPC transport is unavailable on this platform or the socket/pipe failed safety checks.';
+  String get ipcImportErrGenericTitle =>
+      isRussian ? 'Агент отклонил импорт' : 'Import refused';
+  String get ipcImportErrGenericBody => isRussian
+      ? 'Не удалось выполнить импорт. Проверьте сообщение ниже и повторите попытку.'
+      : 'The import could not be completed. Review the message below and try again.';
+
   String visualTitle(VisualStatusKind kind) {
     return switch (kind) {
       VisualStatusKind.connected => isRussian ? 'Подключено' : 'Connected',

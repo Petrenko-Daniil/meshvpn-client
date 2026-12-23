@@ -27,6 +27,7 @@ class _FakeLocalApiTransport implements LocalApiTransport {
   Future<String> sendRequest(
     String requestJson, {
     Duration timeout = localApiDefaultFrameTimeout,
+    int? maxRequestBytes,
   }) async {
     final decoded = jsonDecode(requestJson) as Map<String, Object?>;
     requests.add(decoded);

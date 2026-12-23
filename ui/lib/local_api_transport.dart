@@ -21,11 +21,26 @@ const int localApiFrameHeaderBytes = 4;
 /// Default maximum request frame body size (`128 KiB`, ADR-0039 §3.2).
 const int localApiDefaultMaxRequestBytes = 128 << 10;
 
+/// Elevated maximum request frame body size for `import` with `kind: "bundle"`
+/// (`12 MiB`, ADR-0039 §3.2).
+const int localApiMaxBundleRequestBytes = 12 << 20;
+
+/// Maximum UTF-8 length of `import.payload` for `kind: "invite"`
+/// (`64 KiB`, ADR-0039 §7.6).
+const int localApiMaxInvitePayloadBytes = 64 << 10;
+
+/// Maximum decoded byte length of `import.payload` for `kind: "bundle"`
+/// (`8 MiB`, ADR-0039 §7.6).
+const int localApiMaxBundleDecodedBytes = 8 << 20;
+
 /// Maximum agent response/event frame body size (`64 KiB`, ADR-0039 §3.2).
 const int localApiMaxAgentFrameBytes = 64 << 10;
 
 /// Default per-frame read/write deadline (ADR-0039 §3.2).
 const Duration localApiDefaultFrameTimeout = Duration(seconds: 10);
+
+/// Default overall deadline for `import` requests (`CLIENT.md` §12.5).
+const Duration localApiImportTimeout = Duration(seconds: 60);
 
 /// Maximum UTF-8 byte length of sanitized error messages (ADR-0039 §8).
 const int localApiMaxMessageBytes = 512;
@@ -227,9 +242,13 @@ class LocalApiFrameReader {
 abstract class LocalApiTransport {
   /// Sends one UTF-8 JSON request object and returns the UTF-8 JSON response
   /// object.
+  ///
+  /// When [maxRequestBytes] is omitted, the transport uses its default limit
+  /// (`128 KiB`). Bundle imports pass [localApiMaxBundleRequestBytes] (`12 MiB`).
   Future<String> sendRequest(
     String requestJson, {
     Duration timeout = localApiDefaultFrameTimeout,
+    int? maxRequestBytes,
   });
 }
 
@@ -256,6 +275,7 @@ class UnsupportedLocalApiTransport implements LocalApiTransport {
   Future<String> sendRequest(
     String requestJson, {
     Duration timeout = localApiDefaultFrameTimeout,
+    int? maxRequestBytes,
   }) {
     return Future<String>.error(
       const LocalApiException(
@@ -319,8 +339,16 @@ class UnixSocketLocalApiTransport implements LocalApiTransport {
   Future<String> sendRequest(
     String requestJson, {
     Duration timeout = localApiDefaultFrameTimeout,
+    int? maxRequestBytes,
   }) async {
-    final frame = encodeLocalApiFrame(requestJson, maxBytes: maxRequestBytes);
+    final rawLimit = maxRequestBytes ?? this.maxRequestBytes;
+    final effectiveMaxBytes = rawLimit > localApiMaxBundleRequestBytes
+        ? localApiMaxBundleRequestBytes
+        : rawLimit;
+    final frame = encodeLocalApiFrame(
+      requestJson,
+      maxBytes: effectiveMaxBytes,
+    );
     if (socketPath.isEmpty || !socketPath.startsWith('/')) {
       throw LocalApiException(
         code: LocalApiErrorCode.unavailable,
@@ -519,8 +547,16 @@ class WindowsPipeLocalApiTransport implements LocalApiTransport {
   Future<String> sendRequest(
     String requestJson, {
     Duration timeout = localApiDefaultFrameTimeout,
+    int? maxRequestBytes,
   }) async {
-    final frame = encodeLocalApiFrame(requestJson, maxBytes: maxRequestBytes);
+    final rawLimit = maxRequestBytes ?? this.maxRequestBytes;
+    final effectiveMaxBytes = rawLimit > localApiMaxBundleRequestBytes
+        ? localApiMaxBundleRequestBytes
+        : rawLimit;
+    final frame = encodeLocalApiFrame(
+      requestJson,
+      maxBytes: effectiveMaxBytes,
+    );
     final Uint8List? responseFrame;
     try {
       responseFrame = await _channel.invokeMethod<Uint8List>(
