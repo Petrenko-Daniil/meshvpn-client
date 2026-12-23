@@ -2,6 +2,7 @@
 
 #include <optional>
 
+#include "file_dialog_bridge.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "local_api_bridge.h"
 
@@ -31,6 +32,11 @@ bool FlutterWindow::OnCreate() {
                                      GetHandle())) {
     local_api_bridge_.reset();
   }
+  file_dialog_bridge_ = std::make_unique<FileDialogBridge>();
+  if (!file_dialog_bridge_->Initialize(
+          flutter_controller_->engine()->messenger(), GetHandle())) {
+    file_dialog_bridge_.reset();
+  }
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -46,6 +52,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (file_dialog_bridge_) {
+    file_dialog_bridge_->Shutdown();
+    file_dialog_bridge_ = nullptr;
+  }
   if (local_api_bridge_) {
     local_api_bridge_->Shutdown();
     local_api_bridge_ = nullptr;

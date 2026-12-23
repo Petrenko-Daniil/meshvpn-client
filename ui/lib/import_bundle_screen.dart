@@ -23,6 +23,7 @@ class ImportBundleScreen extends StatefulWidget {
     required this.enrollClient,
     this.localApiClient,
     this.readBundleFile,
+    this.pickBundleFile,
     this.onImportSuccess,
   });
 
@@ -33,6 +34,10 @@ class ImportBundleScreen extends StatefulWidget {
 
   /// Optional override for reading local bundle file bytes (for tests).
   final BundleFileReader? readBundleFile;
+
+  /// Optional override for choosing a local bundle file path via the native
+  /// file-open dialog (defaults to [pickLocalBundleFile]).
+  final BundleFilePicker? pickBundleFile;
 
   /// Optional callback invoked after a successful IPC `import` so the parent
   /// can refresh status immediately.
@@ -57,6 +62,7 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
   bool _ipcBundleFileFocused = false;
   bool _ipcBundleBase64Focused = false;
   bool _ipcRevealInvite = false;
+  bool _ipcPickingFile = false;
   bool _ipcBusy = false;
   LocalApiImportResult? _ipcResult;
   IpcImportErrorInfo? _ipcError;
@@ -144,7 +150,37 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
   bool get _canSubmitIpc =>
       widget.localApiClient != null &&
       !_ipcBusy &&
+      !_ipcPickingFile &&
       _activeIpcController.text.trim().isNotEmpty;
+
+  Future<void> _pickIpcBundleFile() async {
+    if (_ipcBusy || _ipcPickingFile) {
+      return;
+    }
+    setState(() => _ipcPickingFile = true);
+    try {
+      final BundleFilePicker picker =
+          widget.pickBundleFile ?? pickLocalBundleFile;
+      final String? selectedPath = await picker();
+      if (!mounted || selectedPath == null || selectedPath.trim().isEmpty) {
+        return;
+      }
+      setState(() {
+        _ipcBundleFileController.text = selectedPath;
+        _ipcBundleFileController.selection = TextSelection.collapsed(
+          offset: selectedPath.length,
+        );
+      });
+    } on MissingPluginException {
+      // Keep the pasted-path fallback untouched when no native dialog exists.
+    } on PlatformException {
+      // Keep the pasted-path fallback untouched if the native dialog fails.
+    } finally {
+      if (mounted) {
+        setState(() => _ipcPickingFile = false);
+      }
+    }
+  }
 
   void _clearIpcInputs() {
     _ipcInviteController.clear();
@@ -561,7 +597,7 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
                 key: const Key('ipc_import_mode_invite_button'),
                 label: s.ipcImportModeInvite,
                 selected: _ipcSource == IpcImportSourceKind.invite,
-                enabled: !_ipcBusy,
+                enabled: !_ipcBusy && !_ipcPickingFile,
                 onPressed: () {
                   if (_ipcSource != IpcImportSourceKind.invite) {
                     setState(() => _ipcSource = IpcImportSourceKind.invite);
@@ -575,7 +611,7 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
                 key: const Key('ipc_import_mode_bundle_file_button'),
                 label: s.ipcImportModeBundleFile,
                 selected: _ipcSource == IpcImportSourceKind.bundleFile,
-                enabled: !_ipcBusy,
+                enabled: !_ipcBusy && !_ipcPickingFile,
                 onPressed: () {
                   if (_ipcSource != IpcImportSourceKind.bundleFile) {
                     setState(
@@ -591,7 +627,7 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
                 key: const Key('ipc_import_mode_bundle_base64_button'),
                 label: s.ipcImportModeBundleBase64,
                 selected: _ipcSource == IpcImportSourceKind.bundleBase64,
-                enabled: !_ipcBusy,
+                enabled: !_ipcBusy && !_ipcPickingFile,
                 onPressed: () {
                   if (_ipcSource != IpcImportSourceKind.bundleBase64) {
                     setState(
@@ -633,6 +669,18 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
           ],
         ),
         const SizedBox(height: 6),
+        if (_ipcSource == IpcImportSourceKind.bundleFile) ...[
+          UiActionButton(
+            key: const Key('ipc_import_choose_file_button'),
+            label: s.ipcImportChooseFileAction,
+            primary: false,
+            enabled: !_ipcBusy && !_ipcPickingFile,
+            verticalPadding: 9,
+            fontSize: 12,
+            onPressed: () => unawaited(_pickIpcBundleFile()),
+          ),
+          const SizedBox(height: 8),
+        ],
         GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: activeFocus.requestFocus,
@@ -998,6 +1046,18 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
           ],
         ),
         const SizedBox(height: 6),
+        if (_ipcSource == IpcImportSourceKind.bundleFile) ...[
+          UiActionButton(
+            key: const Key('ipc_import_choose_file_button'),
+            label: s.ipcImportChooseFileAction,
+            primary: false,
+            enabled: !_ipcBusy && !_ipcPickingFile,
+            verticalPadding: 9,
+            fontSize: 12,
+            onPressed: () => unawaited(_pickIpcBundleFile()),
+          ),
+          const SizedBox(height: 8),
+        ],
         GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: activeFocus.requestFocus,

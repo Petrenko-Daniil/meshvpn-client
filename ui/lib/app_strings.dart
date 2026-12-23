@@ -506,8 +506,8 @@ class AppStrings {
   String get ipcImportBadgeSuccess => isRussian ? 'Импортировано' : 'Imported';
   String get ipcImportBadgeRefused => isRussian ? 'Отклонено' : 'Refused';
   String get ipcImportSecurityNotice => isRussian
-      ? 'Передаётся только содержимое (до 64 КиБ для приглашения, до 8 МиБ / 12 МиБ кадра для бандла). Поля ввода очищаются сразу при отправке; секреты не логируются. Нативный диалог выбора файла требует отдельной зависимости, поэтому используется вставка или перетаскивание пути.'
-      : 'Only inline content is sent (max 64 KiB invite, max 8 MiB decoded / 12 MiB frame bundle). Inputs are cleared immediately on send; secrets are never logged. A native OS file picker would need a new dependency, so paste or drag a file path or base64 content.';
+      ? 'Передаётся только содержимое (до 64 КиБ для приглашения, до 8 МиБ / 12 МиБ кадра для бандла). Поля ввода очищаются сразу при отправке; секреты не логируются.'
+      : 'Only inline content is sent (max 64 KiB invite, max 8 MiB decoded / 12 MiB frame bundle). Inputs are cleared immediately on send; secrets are never logged.';
   String get ipcImportModeInvite =>
       isRussian ? 'Приглашение' : 'Paste invite';
   String get ipcImportModeBundleFile =>
@@ -526,9 +526,11 @@ class AppStrings {
       : 'Local bundle file (read by app)';
   String get ipcImportBundleFilePlaceholder =>
       isRussian ? '/path/to/network.bundle или file://...' : '/path/to/network.bundle or file://...';
+  String get ipcImportChooseFileAction =>
+      isRussian ? 'Выбрать файл...' : 'Choose file...';
   String get ipcImportBundleFileHint => isRussian
-      ? 'Вставьте или перетащите путь / file:// URI. Приложение само прочитает байты (до 8 МиБ), закодирует в base64 (кадр до 12 МиБ) и никогда не передаст путь агенту.'
-      : 'Paste or drag a path or file:// URI. The app reads the bytes locally (max 8 MiB), encodes to base64 (max 12 MiB frame), and never sends the path to the agent.';
+      ? 'Выберите файл или вставьте путь / file:// URI. Приложение само прочитает байты (до 8 МиБ), закодирует в base64 (кадр до 12 МиБ) и никогда не передаст путь агенту.'
+      : 'Choose a file or paste a path or file:// URI. The app reads the bytes locally (max 8 MiB), encodes to base64 (max 12 MiB frame), and never sends the path to the agent.';
   String get ipcImportBundleBase64Label => isRussian
       ? 'Бандл в стандартном base64'
       : 'Bundle in strict standard base64';

@@ -8,6 +8,7 @@
 
 #include "win32_window.h"
 
+class FileDialogBridge;
 class LocalApiBridge;
 
 // A window that does nothing but host a Flutter view.
@@ -33,6 +34,9 @@ class FlutterWindow : public Win32Window {
 
   // Native named-pipe adapter for MethodChannel("meshvpn/localapi").
   std::unique_ptr<LocalApiBridge> local_api_bridge_;
+
+  // Native file-open dialog adapter for MethodChannel("meshvpn/file_dialog").
+  std::unique_ptr<FileDialogBridge> file_dialog_bridge_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

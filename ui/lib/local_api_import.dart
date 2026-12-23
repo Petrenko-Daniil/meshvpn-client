@@ -1,8 +1,34 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/local_api_transport.dart';
+
+/// Opens a native OS file-open dialog and returns the selected local file path,
+/// or `null` when the user cancels or no native dialog is available.
+typedef BundleFilePicker = Future<String?> Function();
+
+/// Method channel implemented by the Linux and Windows native runners for
+/// selecting a local bundle file path (never executing or sending the path over
+/// IPC).
+const MethodChannel fileDialogChannel = MethodChannel('meshvpn/file_dialog');
+
+/// Default [BundleFilePicker] backed by `MethodChannel('meshvpn/file_dialog')`.
+///
+/// Returns `null` on cancel, missing platform handler, or platform failure so
+/// the user can fall back to pasting a path or `file://` URI.
+Future<String?> pickLocalBundleFile({
+  MethodChannel channel = fileDialogChannel,
+}) async {
+  try {
+    return await channel.invokeMethod<String>('openFile');
+  } on MissingPluginException {
+    return null;
+  } on PlatformException {
+    return null;
+  }
+}
 
 /// Reads local bundle file bytes on the unprivileged UI side so only file
 /// contents (never paths) are sent to the privileged agent over IPC.

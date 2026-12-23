@@ -7,9 +7,111 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* file_dialog_channel;
+  gboolean file_dialog_open;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+// Handles MethodChannel("meshvpn/file_dialog") calls from Dart.
+static void file_dialog_method_call_cb(FlMethodChannel* /*channel*/,
+                                       FlMethodCall* method_call,
+                                       gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  g_autoptr(GError) respond_error = nullptr;
+
+  if (g_strcmp0(fl_method_call_get_name(method_call), "openFile") != 0) {
+    if (!fl_method_call_respond_not_implemented(method_call, &respond_error)) {
+      g_warning("Failed to send not-implemented response: %s",
+                respond_error->message);
+    }
+    return;
+  }
+
+  if (self->file_dialog_open) {
+    if (!fl_method_call_respond_error(method_call, "busy",
+                                      "A file dialog is already open", nullptr,
+                                      &respond_error)) {
+      g_warning("Failed to send busy response: %s", respond_error->message);
+    }
+    return;
+  }
+
+  GtkWindow* parent = gtk_application_get_active_window(GTK_APPLICATION(self));
+  if (parent == nullptr) {
+    GList* windows = gtk_application_get_windows(GTK_APPLICATION(self));
+    if (windows != nullptr) {
+      parent = GTK_WINDOW(windows->data);
+    }
+  }
+
+  GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
+      "Choose bundle file", parent, GTK_FILE_CHOOSER_ACTION_OPEN, "Open",
+      "Cancel");
+  if (dialog == nullptr) {
+    if (!fl_method_call_respond_error(
+            method_call, "unavailable", "Failed to create file chooser dialog",
+            nullptr, &respond_error)) {
+      g_warning("Failed to send error response: %s", respond_error->message);
+    }
+    return;
+  }
+
+  g_object_ref(self);
+  self->file_dialog_open = TRUE;
+  const gint response = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog));
+  self->file_dialog_open = FALSE;
+  g_object_unref(self);
+
+  g_autoptr(FlValue) result = nullptr;
+  const gchar* error_code = nullptr;
+  g_autofree gchar* error_message = nullptr;
+
+  if (response == GTK_RESPONSE_ACCEPT) {
+    g_autofree gchar* filename =
+        gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+    if (filename != nullptr) {
+      g_autoptr(GError) utf8_error = nullptr;
+      g_autofree gchar* utf8_path =
+          g_filename_to_utf8(filename, -1, nullptr, nullptr, &utf8_error);
+      if (utf8_path != nullptr) {
+        result = fl_value_new_string(utf8_path);
+      } else {
+        error_code = "invalid_encoding";
+        error_message = g_strdup(
+            utf8_error != nullptr
+                ? utf8_error->message
+                : "Failed to convert selected file path to UTF-8");
+      }
+    }
+  }
+
+  gtk_native_dialog_destroy(GTK_NATIVE_DIALOG(dialog));
+  g_object_unref(dialog);
+
+  if (error_code != nullptr) {
+    if (!fl_method_call_respond_error(method_call, error_code, error_message,
+                                      nullptr, &respond_error)) {
+      g_warning("Failed to send error response: %s", respond_error->message);
+    }
+    return;
+  }
+
+  if (result == nullptr) {
+    result = fl_value_new_null();
+  }
+  if (!fl_method_call_respond_success(method_call, result, &respond_error)) {
+    g_warning("Failed to send success response: %s", respond_error->message);
+  }
+}
+
+static void clear_file_dialog_channel(MyApplication* self) {
+  if (self->file_dialog_channel != nullptr) {
+    fl_method_channel_set_method_call_handler(self->file_dialog_channel,
+                                              nullptr, nullptr, nullptr);
+    g_clear_object(&self->file_dialog_channel);
+  }
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -56,6 +158,15 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  clear_file_dialog_channel(self);
+  FlBinaryMessenger* messenger =
+      fl_engine_get_binary_messenger(fl_view_get_engine(view));
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->file_dialog_channel = fl_method_channel_new(
+      messenger, "meshvpn/file_dialog", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->file_dialog_channel, file_dialog_method_call_cb, self, nullptr);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -101,6 +212,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  clear_file_dialog_channel(self);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

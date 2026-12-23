@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshvpn_ui/app_settings.dart';
@@ -122,6 +123,7 @@ Future<void> _setNarrowWindow(WidgetTester tester) async {
 Widget _wrapScreen({
   required LocalApiClient localApiClient,
   BundleFileReader? readBundleFile,
+  BundleFilePicker? pickBundleFile,
   VoidCallback? onImportSuccess,
   Locale locale = const Locale('en'),
 }) {
@@ -152,6 +154,7 @@ Widget _wrapScreen({
             ),
             localApiClient: localApiClient,
             readBundleFile: readBundleFile,
+            pickBundleFile: pickBundleFile,
             onImportSuccess: onImportSuccess,
           ),
         ),
@@ -507,6 +510,46 @@ void main() {
     });
   });
 
+  group('Native file dialog helper', () {
+    test('invokes openFile and handles path, cancel, missing, and error',
+        () async {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('meshvpn/file_dialog_test');
+      addTearDown(
+        () => binding.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+
+      String? seenMethod;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (MethodCall call) async {
+          seenMethod = call.method;
+          return '/tmp/chosen.bundle';
+        },
+      );
+      expect(await pickLocalBundleFile(channel: channel), '/tmp/chosen.bundle');
+      expect(seenMethod, 'openFile');
+
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (MethodCall call) async => null,
+      );
+      expect(await pickLocalBundleFile(channel: channel), isNull);
+
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (MethodCall call) async {
+          throw PlatformException(code: 'unavailable', message: 'no dialog');
+        },
+      );
+      expect(await pickLocalBundleFile(channel: channel), isNull);
+
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+      expect(await pickLocalBundleFile(channel: channel), isNull);
+    });
+  });
+
   group('ImportBundleScreen IPC widget tests', () {
     testWidgets('pastes invite, sends inline, clears secret immediately',
         (WidgetTester tester) async {
@@ -666,6 +709,96 @@ void main() {
         isEmpty,
       );
       expect(_text(tester, const Key('ipc_import_result_seq')), '19');
+    });
+
+    testWidgets(
+        'chooses bundle file path via injectable picker and preserves fallback on cancel',
+        (WidgetTester tester) async {
+      const pickedPath = '/home/user/selected.bundle';
+      const fallbackPath = '/home/user/manual.bundle';
+      final bundleBytes = Uint8List.fromList(<int>[0x01, 0x02, 0x03]);
+      final responses = <String?>[pickedPath, null];
+      var pickCalls = 0;
+      String? readPath;
+
+      final transport = _FakeImportTransport((req) async {
+        final id = req.json['id']! as String;
+        return _okImportResponse(
+          id,
+          kind: LocalApiImportKind.bundle,
+          result: LocalApiImportOutcome.updated,
+          bundleSeq: 21,
+        );
+      });
+      final api = LocalApiClient(transport: transport);
+
+      await tester.pumpWidget(
+        _wrapScreen(
+          localApiClient: api,
+          pickBundleFile: () async => responses[pickCalls++],
+          readBundleFile: (path) async {
+            readPath = path;
+            return bundleBytes;
+          },
+        ),
+      );
+
+      await tester.ensureVisible(
+        find.byKey(const Key('ipc_import_mode_bundle_file_button')),
+      );
+      await tester.tap(find.byKey(const Key('ipc_import_mode_bundle_file_button')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(AppStrings.en.ipcImportChooseFileAction),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('ipc_import_choose_file_button')),
+      );
+      await tester.tap(find.byKey(const Key('ipc_import_choose_file_button')));
+      await tester.pumpAndSettle();
+
+      expect(pickCalls, 1);
+      expect(
+        tester
+            .widget<EditableText>(
+              find.byKey(const Key('ipc_import_bundle_file_input')),
+            )
+            .controller
+            .text,
+        pickedPath,
+      );
+
+      // Cancelling leaves an existing pasted path intact.
+      await tester.enterText(
+        find.byKey(const Key('ipc_import_bundle_file_input')),
+        fallbackPath,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('ipc_import_choose_file_button')));
+      await tester.pumpAndSettle();
+
+      expect(pickCalls, 2);
+      expect(
+        tester
+            .widget<EditableText>(
+              find.byKey(const Key('ipc_import_bundle_file_input')),
+            )
+            .controller
+            .text,
+        fallbackPath,
+      );
+
+      await tester.ensureVisible(
+        find.byKey(const Key('ipc_import_submit_button')),
+      );
+      await tester.tap(find.byKey(const Key('ipc_import_submit_button')));
+      await tester.pumpAndSettle();
+
+      expect(readPath, fallbackPath);
+      expect(transport.requests.single.rawJson, isNot(contains(fallbackPath)));
+      expect(_text(tester, const Key('ipc_import_result_seq')), '21');
     });
 
     testWidgets('shows every refusal code clearly and clears secret on error',
