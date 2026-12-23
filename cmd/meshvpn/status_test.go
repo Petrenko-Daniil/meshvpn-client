@@ -499,3 +499,89 @@ func TestStatusClearErrorPrefix(t *testing.T) {
 		t.Fatalf("matching prefix error was not cleared: %q", rep.LastError)
 	}
 }
+
+func TestRetryStatusIO(t *testing.T) {
+	errTransient := errors.New("sharing violation")
+	errFatal := errors.New("not found")
+	isTransient := func(err error) bool { return errors.Is(err, errTransient) }
+
+	t.Run("succeeds immediately", func(t *testing.T) {
+		calls, sleeps := 0, 0
+		got, err := retryStatusIO(func() (string, error) {
+			calls++
+			return "ok", nil
+		}, isTransient, func(time.Duration) { sleeps++ })
+		if err != nil || got != "ok" || calls != 1 || sleeps != 0 {
+			t.Fatalf("got=(%q, %v) calls=%d sleeps=%d", got, err, calls, sleeps)
+		}
+	})
+
+	t.Run("retries transient error until success", func(t *testing.T) {
+		calls, sleeps := 0, 0
+		got, err := retryStatusIO(func() (string, error) {
+			calls++
+			if calls < 3 {
+				return "", errTransient
+			}
+			return "recovered", nil
+		}, isTransient, func(d time.Duration) {
+			if d <= 0 {
+				t.Errorf("sleep duration = %v, want > 0", d)
+			}
+			sleeps++
+		})
+		if err != nil || got != "recovered" || calls != 3 || sleeps != 2 {
+			t.Fatalf("got=(%q, %v) calls=%d sleeps=%d", got, err, calls, sleeps)
+		}
+	})
+
+	t.Run("stops immediately on non-retryable error", func(t *testing.T) {
+		calls, sleeps := 0, 0
+		_, err := retryStatusIO(func() (string, error) {
+			calls++
+			return "", errFatal
+		}, isTransient, func(time.Duration) { sleeps++ })
+		if !errors.Is(err, errFatal) || calls != 1 || sleeps != 0 {
+			t.Fatalf("err=%v calls=%d sleeps=%d", err, calls, sleeps)
+		}
+	})
+
+	t.Run("gives up after bounded retries", func(t *testing.T) {
+		calls, sleeps := 0, 0
+		_, err := retryStatusIO(func() (string, error) {
+			calls++
+			return "", errTransient
+		}, isTransient, func(time.Duration) { sleeps++ })
+		wantCalls := len(statusRetryDelays) + 1
+		if !errors.Is(err, errTransient) || calls != wantCalls || sleeps != len(statusRetryDelays) {
+			t.Fatalf("err=%v calls=%d (want %d) sleeps=%d (want %d)", err, calls, wantCalls, sleeps, len(statusRetryDelays))
+		}
+	})
+}
+
+func TestWriteStatusAtomicReplacesWithoutTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	path := statusFilePath(dir)
+	if err := writeStatusAtomic(path, []byte(`{"state":"starting"}`)); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := writeStatusAtomic(path, []byte(`{"state":"connected"}`)); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	got, err := readStatusFile(path)
+	if err != nil {
+		t.Fatalf("readStatusFile: %v", err)
+	}
+	if string(got) != `{"state":"connected"}` {
+		t.Fatalf("got %q, want connected", string(got))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".status-") {
+			t.Fatalf("unexpected temp file left behind: %s", e.Name())
+		}
+	}
+}

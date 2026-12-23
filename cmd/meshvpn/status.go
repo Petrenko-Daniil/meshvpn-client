@@ -166,7 +166,9 @@ func applySoftExpiry(rep *statusReport, now time.Time) {
 }
 
 func readStatus(stateDir string, now time.Time, alive func(int) bool) (statusReport, error) {
-	b, err := os.ReadFile(statusFilePath(stateDir)) //nolint:gosec // fixed name in state dir
+	b, err := retryStatusIO(func() ([]byte, error) {
+		return readStatusFile(statusFilePath(stateDir))
+	}, isStatusRetryable, time.Sleep)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return statusReport{State: statusStopped}, nil
@@ -713,6 +715,33 @@ func (sw *statusWriter) writeLocked() {
 	sw.publishLocked(sw.now())
 }
 
+// statusRetryDelays bounds how long status.json reads and atomic replaces
+// wait when Windows transiently reports a sharing or delete-pending error.
+var statusRetryDelays = []time.Duration{
+	5 * time.Millisecond,
+	10 * time.Millisecond,
+	20 * time.Millisecond,
+	25 * time.Millisecond,
+	25 * time.Millisecond,
+	25 * time.Millisecond,
+	25 * time.Millisecond,
+	25 * time.Millisecond,
+}
+
+func retryStatusIO[T any](op func() (T, error), retryable func(error) bool, sleep func(time.Duration)) (T, error) {
+	var zero T
+	for i := 0; ; i++ {
+		v, err := op()
+		if err == nil || !retryable(err) || i >= len(statusRetryDelays) {
+			if err != nil {
+				return zero, err
+			}
+			return v, nil
+		}
+		sleep(statusRetryDelays[i])
+	}
+}
+
 func writeStatusAtomic(name string, data []byte) error {
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -722,16 +751,24 @@ func writeStatusAtomic(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
+		_ = os.Remove(tmpName)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmp.Name())
+		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmp.Name(), name)
+	_, err = retryStatusIO(func() (struct{}, error) {
+		return struct{}{}, os.Rename(tmpName, name)
+	}, isStatusRetryable, time.Sleep)
+	if err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func sanitizeStatusError(s string) string {

@@ -8,10 +8,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+// hasBootKillSwitchFile reports whether this platform persists a killswitch.nft
+// file that runDown cleans up (see sys_other.go vs sys_windows.go/sys_android.go).
+func hasBootKillSwitchFile() bool {
+	return runtime.GOOS != "windows" && runtime.GOOS != "android"
+}
 
 func TestUpLockExclusion(t *testing.T) {
 	dir := t.TempDir()
@@ -170,8 +177,10 @@ func TestDownForceBypassesLiveLock(t *testing.T) {
 	if !strings.Contains(stderr.String(), "warning") || !strings.Contains(stderr.String(), "forcing teardown") {
 		t.Fatalf("expected force warning on stderr, got: %q", stderr.String())
 	}
-	if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
-		t.Fatalf("expected killswitch.nft removed by --force, err=%v", statErr)
+	if hasBootKillSwitchFile() {
+		if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
+			t.Fatalf("expected killswitch.nft removed by --force, err=%v", statErr)
+		}
 	}
 }
 
@@ -216,8 +225,10 @@ func TestDownCleansUpLeftovers(t *testing.T) {
 		if _, statErr := os.Stat(upLockPath(dir)); !os.IsNotExist(statErr) {
 			t.Fatalf("runDown should not create up.lock when absent, err=%v", statErr)
 		}
-		if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
-			t.Fatalf("expected killswitch.nft removed, err=%v", statErr)
+		if hasBootKillSwitchFile() {
+			if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
+				t.Fatalf("expected killswitch.nft removed, err=%v", statErr)
+			}
 		}
 	})
 
@@ -252,8 +263,10 @@ func TestDownCleansUpLeftovers(t *testing.T) {
 		if !called {
 			t.Fatal("downFn was not called")
 		}
-		if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
-			t.Fatalf("expected killswitch.nft removed, err=%v", statErr)
+		if hasBootKillSwitchFile() {
+			if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
+				t.Fatalf("expected killswitch.nft removed, err=%v", statErr)
+			}
 		}
 		// Lock must be released once down returns.
 		lk2, err := acquireUpLock(dir)
