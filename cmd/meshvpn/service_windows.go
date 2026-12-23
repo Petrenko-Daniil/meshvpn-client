@@ -179,9 +179,16 @@ func cmdService(args []string, stderr io.Writer) error {
 			return err
 		}
 		if keep {
-			return stopKeepingKillSwitch(func() error {
+			// Read the tunnel state before the stop: the stop itself
+			// takes the running `up` down.
+			up := tunnelUpAt(resolveStateDir(""), time.Now().UTC(), processAlive)
+			if err := stopKeepingKillSwitch(func() error {
 				return service.Stop(service.DefaultName, serviceTimeout)
-			})
+			}); err != nil {
+				return err
+			}
+			writeKeepKillSwitchStopNotice(stderr, up)
+			return nil
 		}
 		return service.Stop(service.DefaultName, serviceTimeout)
 	}

@@ -184,12 +184,7 @@ func (st *Store) authorityTiers(s *State) (current, fallback []Authority) {
 	if l == nil {
 		return s.Authorities, nil
 	}
-	var c *chain.Chain
-	if raw, err := st.LoadActiveBundleRaw(); err == nil {
-		if b, err := bundle.DecodeBundle(raw); err == nil {
-			c = buildChain(b.Chain)
-		}
-	}
+	c := st.activeChain()
 	previous := listAuthorities(l.Prev, c)
 	if len(previous) == 0 {
 		previous = s.Authorities
@@ -215,6 +210,71 @@ func (st *Store) authorityTiers(s *State) (current, fallback []Authority) {
 		return dup
 	})
 	return current, fallback
+}
+
+// activeChain returns the chain of the installed bundle, or nil if there is none.
+func (st *Store) activeChain() *chain.Chain {
+	raw, err := st.LoadActiveBundleRaw()
+	if err != nil {
+		return nil
+	}
+	b, err := bundle.DecodeBundle(raw)
+	if err != nil {
+		return nil
+	}
+	return buildChain(b.Chain)
+}
+
+// AuthorityListStatus describes the authority addresses a device uses, for
+// `meshvpn status` and `meshvpn doctor`. It never holds secret path parts in
+// its text; callers print URLs through authurl.Redact.
+type AuthorityListStatus struct {
+	// Source is "signed list" (the stored list), "previous list" (the list
+	// before it, used because the stored one is unusable) or "invite".
+	Source string
+	// Addresses are the primary addresses in use, in stored order.
+	Addresses []Authority
+	// Fallback is the number of addresses tried only after Addresses.
+	Fallback int
+	// Confirmed reports whether an entry of the stored list has answered.
+	Confirmed bool
+	// Unusable is set when the stored list has no usable entry on the
+	// installed chain; SignerRevoked when its signer is revoked in full mode.
+	Unusable      bool
+	SignerRevoked bool
+	// Rejected is set when the stored list cannot be relied on: Unusable or
+	// SignerRevoked. The bundle-time rejection reason is not persisted.
+	Rejected bool
+}
+
+// AuthorityListStatus reports the addresses in use for s and the state of its
+// stored authority list against the installed chain.
+func (st *Store) AuthorityListStatus(s *State) AuthorityListStatus {
+	out := AuthorityListStatus{Source: "invite"}
+	if s == nil {
+		return out
+	}
+	current, fallback := st.authorityTiers(s)
+	out.Addresses = current
+	out.Fallback = len(fallback)
+	l := s.AuthorityList
+	if l == nil {
+		return out
+	}
+	c := st.activeChain()
+	out.Confirmed = l.Confirmed
+	switch {
+	case len(listAuthorities(l.Op, c)) > 0:
+		out.Source = "signed list"
+	case len(listAuthorities(l.Prev, c)) > 0:
+		out.Source = "previous list"
+	}
+	if len(l.Op) > 0 {
+		out.Unusable = len(listAuthorities(l.Op, c)) == 0
+		out.SignerRevoked = signerRevoked(l.Op, c)
+		out.Rejected = out.Unusable || out.SignerRevoked
+	}
+	return out
 }
 
 // Authorities returns the authority addresses in use for s: those of the

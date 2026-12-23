@@ -17,6 +17,7 @@ import (
 	"meshvpn.local/client/agent"
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/path"
 	spec "meshvpn.local/spec/localapi"
@@ -96,13 +97,66 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	applyStateSoftExpiry(stateDirPath, &rep, now)
+	auth := authoritiesView(stateDirPath)
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+		return enc.Encode(statusOutput{statusReport: rep, Authorities: auth})
 	}
 	formatStatus(stdout, rep)
+	formatAuthorities(stdout, auth)
 	return nil
+}
+
+// statusOutput is the JSON form of `meshvpn status`: the runtime status plus
+// the authority addresses in use (redacted to scheme://host:port).
+type statusOutput struct {
+	statusReport
+	Authorities *authorityView `json:"authorities,omitempty"`
+}
+
+// authorityView is the non-secret summary of the authority addresses in use.
+type authorityView struct {
+	Source    string   `json:"source"`
+	Entries   int      `json:"entries"`
+	Fallback  int      `json:"fallback"`
+	Rejected  bool     `json:"rejected"`
+	Addresses []string `json:"addresses"`
+}
+
+// authoritiesView returns the authority addresses of the enrolled state in
+// stateDir, or nil when there is no readable state.
+func authoritiesView(stateDir string) *authorityView {
+	store := enroll.NewStore(stateDir)
+	st, err := store.LoadState()
+	if err != nil {
+		return nil
+	}
+	info := store.AuthorityListStatus(st)
+	v := &authorityView{
+		Source:    info.Source,
+		Entries:   len(info.Addresses),
+		Fallback:  info.Fallback,
+		Rejected:  info.Rejected,
+		Addresses: []string{},
+	}
+	for _, a := range info.Addresses {
+		v.Addresses = append(v.Addresses, authurl.Redact(a.URL))
+	}
+	return v
+}
+
+func formatAuthorities(w io.Writer, v *authorityView) {
+	if v == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "authorities: %s, entries=%d\n", v.Source, v.Entries)
+	for _, a := range v.Addresses {
+		_, _ = fmt.Fprintf(w, "  %s\n", a)
+	}
+	if v.Rejected {
+		_, _ = fmt.Fprintf(w, "authorities: the stored authority list was rejected; see 'meshvpn doctor'\n")
+	}
 }
 
 func formatStatus(w io.Writer, r statusReport) {

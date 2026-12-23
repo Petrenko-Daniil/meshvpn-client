@@ -21,6 +21,7 @@ import (
 
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/hlc"
 	csync "meshvpn.local/core/sync"
 )
@@ -184,6 +185,9 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	}
 
 	rep.Checks = append(rep.Checks, enrollCheck, bundleCheck)
+	if st != nil {
+		rep.Checks = append(rep.Checks, authorityListCheck(store, st))
+	}
 
 	// Detect whether `meshvpn up` is running so unreachable direct probes
 	// can warn that the kill switch may be intercepting traffic.
@@ -239,7 +243,11 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	}
 
 	for i := range rep.Checks {
-		rep.Checks[i].Detail = red.clean(rep.Checks[i].Detail)
+		// The authority_list detail is already reduced to scheme://host:port
+		// by authurl.Redact; the literal-host redaction would blank the host.
+		if rep.Checks[i].Name != authorityListCheckName {
+			rep.Checks[i].Detail = red.clean(rep.Checks[i].Detail)
+		}
 		rep.Checks[i].Hint = red.clean(rep.Checks[i].Hint)
 		switch rep.Checks[i].Status {
 		case doctorOK:
@@ -254,6 +262,39 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	}
 	rep.OK = rep.Summary.Fail == 0
 	return rep
+}
+
+const authorityListCheckName = "authority_list"
+
+// authorityListCheck reports the authority addresses in use and warns when
+// the stored signed list was rejected (no usable entry, or its signer revoked).
+func authorityListCheck(store *enroll.Store, st *enroll.State) doctorCheck {
+	c := doctorCheck{Name: authorityListCheckName, Status: doctorOK}
+	info := store.AuthorityListStatus(st)
+	if len(info.Addresses) == 0 {
+		c.Status = doctorSkip
+		c.Detail = "no authorities configured"
+		return c
+	}
+	addrs := make([]string, 0, len(info.Addresses))
+	for _, a := range info.Addresses {
+		addrs = append(addrs, authurl.Redact(a.URL))
+	}
+	c.Detail = fmt.Sprintf("source=%s, entries=%d: %s", info.Source, len(info.Addresses), strings.Join(addrs, ", "))
+	if info.Fallback > 0 {
+		c.Detail += fmt.Sprintf(" (+%d fallback)", info.Fallback)
+	}
+	switch {
+	case info.SignerRevoked:
+		c.Status = doctorWarn
+		c.Detail = "stored authority list is signed by a revoked key; " + c.Detail
+		c.Hint = "have the network admin publish a new authority list (meshctl authority publish)"
+	case info.Unusable:
+		c.Status = doctorWarn
+		c.Detail = "stored authority list was rejected (no usable entry on the installed chain); " + c.Detail
+		c.Hint = "run 'meshvpn bundle update' to fetch a bundle with a valid authority list"
+	}
+	return c
 }
 
 func isTUNRunning(stateDir string, now time.Time, alive func(int) bool) bool {

@@ -163,6 +163,12 @@ func TestDoctorHealthyAndNoSecrets(t *testing.T) {
 	var textBuf bytes.Buffer
 	formatDoctor(&textBuf, rep)
 	combined := string(jb) + "\n" + textBuf.String()
+	// The authority_list check shows scheme://host:port by design; the host
+	// may appear nowhere else.
+	if !strings.Contains(combined, "https://auth-secret.example.invalid:8443") {
+		t.Fatalf("doctor output lacks the redacted authority:\n%s", combined)
+	}
+	combined = strings.ReplaceAll(combined, "https://auth-secret.example.invalid:8443", "")
 	for _, forbidden := range []string{
 		tok,
 		hex.EncodeToString(key.Private[:]),
@@ -237,7 +243,7 @@ func TestDoctorRedactsSecretsInErrors(t *testing.T) {
 		"tok999",
 		"should-never-appear",
 	} {
-		if strings.Contains(out, forbidden) {
+		if strings.Contains(strings.ReplaceAll(out, "https://auth-secret.example.invalid:8443", ""), forbidden) {
 			t.Fatalf("redacted output still contains %q: %s", forbidden, out)
 		}
 	}
@@ -727,8 +733,7 @@ func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
 		auth.URL,
 		auth.PinKey,
 		auth.PinID,
-		closedAddr,
-		"127.0.0.1",
+		"/v1?token",
 		"198.51.100.42",
 		"www.example.com",
 		"should-never-appear",
@@ -747,6 +752,14 @@ func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
 				t.Fatalf("%s leaked forbidden value %q:\n%s", label, s, out)
 			}
 		}
+	}
+	// Authority addresses are shown as scheme://host:port only.
+	want := "https://" + closedAddr
+	if !strings.Contains(docOut.String(), want) {
+		t.Fatalf("doctor --json does not show the redacted authority %q:\n%s", want, docOut.String())
+	}
+	if !strings.Contains(statOut.String(), want) {
+		t.Fatalf("status --json does not show the redacted authority %q:\n%s", want, statOut.String())
 	}
 }
 
