@@ -168,6 +168,10 @@ func TestSystemdInstallDryRun(t *testing.T) {
 	if got := findUnitSectionDirective(mainText, "Service", "StartLimitIntervalSec"); got != "" {
 		t.Fatalf("meshvpn.service StartLimitIntervalSec must be in [Unit], not [Service] (got %q):\n%s", got, mainText)
 	}
+	// The default configuration source: `connect` is refused for --paths.
+	if got := findUnitSectionDirective(mainText, "Service", "ExecStart"); got != "/usr/bin/meshvpn up" {
+		t.Fatalf("meshvpn.service ExecStart = %q, want `up` without --paths", got)
+	}
 	if !strings.Contains(mainText, "is-system-running") || !strings.Contains(mainText, "stopping") {
 		t.Fatalf("meshvpn.service ExecStopPost must skip down during system shutdown:\n%s", mainText)
 	}

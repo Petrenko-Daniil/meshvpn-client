@@ -27,7 +27,9 @@ const (
 	maxStatusErr   = 512
 	// geoReloadErrorPrefix marks status errors of a failed geo-split reload.
 	geoReloadErrorPrefix = "geo-split reload: "
-	softExpiryWarning    = "active bundle is past soft expiry; run 'meshvpn bundle update' when online"
+	// connectErrorPrefix marks a `connect` that left the client disconnected.
+	connectErrorPrefix = "connect: "
+	softExpiryWarning  = "active bundle is past soft expiry; run 'meshvpn bundle update' when online"
 
 	statusStarting   = "starting"
 	statusConnecting = "connecting"
@@ -641,9 +643,50 @@ func localAPIError(msg string) string {
 		return "network recovery failed; see the agent log"
 	case strings.HasPrefix(msg, "bundle update: "):
 		return "bundle update failed; see the agent log"
+	case strings.HasPrefix(msg, connectErrorPrefix):
+		return "connect failed; see the agent log"
 	default:
 		return "agent error; see the agent log"
 	}
+}
+
+// disconnected records that the session is gone while the process stays. A
+// non-empty lastErr says why a `connect` did not bring a new one up.
+func (sw *statusWriter) disconnected(lastErr string) {
+	if sw == nil {
+		return
+	}
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	sw.agent = nil
+	sw.paths = extractStatusPaths(nil)
+	sw.prevPathID = ""
+	sw.rep.State = statusStopped
+	if lastErr != "" {
+		sw.rep.State = statusError
+	}
+	sw.rep.Running = false
+	sw.rep.StartedAt = time.Time{}
+	sw.rep.UptimeSeconds = 0
+	sw.rep.PathID, sw.rep.Server, sw.rep.Exit, sw.rep.Transport, sw.rep.PathState = "", "", "", "", ""
+	sw.rep.LastError = sanitizeStatusError(lastErr)
+	sw.rep.UpdatedAt = sw.now()
+	sw.writeLocked()
+}
+
+// connecting records that a new session is coming up.
+func (sw *statusWriter) connecting() {
+	if sw == nil {
+		return
+	}
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	sw.rep.State = statusStarting
+	sw.rep.Running = true
+	sw.rep.StartedAt = sw.now()
+	sw.rep.UpdatedAt = sw.rep.StartedAt
+	sw.rep.LastError = ""
+	sw.writeLocked()
 }
 
 func (sw *statusWriter) finish(err error) {

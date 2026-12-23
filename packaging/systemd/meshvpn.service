@@ -9,8 +9,13 @@
 # the kill switch while restarting; to restart without opening the network,
 # install.sh sends SIGKILL to the main process when active and unchanged.
 #
-# Paths: /etc/meshvpn/paths.json (path config v0, contains credentials:
-# mode 0600). Extra flags (e.g. --lan off) go into a drop-in that resets
+# A local API `disconnect` removes the tunnel and the kill switch but keeps
+# the service running, so that `connect` can bring them up again. This is not
+# persisted: every start of the service connects.
+#
+# Configuration: the enrolled bundle in /var/lib/meshvpn, else
+# /etc/meshvpn/paths.json (path config v0, contains credentials: mode 0600).
+# Do not add --paths here: it overrides the enrollment. Extra flags (e.g. --lan off) go into a drop-in that resets
 # ExecStart.
 #
 # Geo-split (on by default, --geo-split=false disables it): list overrides
@@ -29,7 +34,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/bin/meshvpn up --paths /etc/meshvpn/paths.json
+ExecStart=/usr/bin/meshvpn up
 ExecReload=/bin/kill -HUP $MAINPID
 # Clean stop only: make sure the network is open again (normally `up` has
 # already removed everything). Skip during system shutdown/reboot so the

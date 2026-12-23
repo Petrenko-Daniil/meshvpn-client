@@ -75,6 +75,77 @@ func TestSessionControllerDisconnect(t *testing.T) {
 	}
 }
 
+func TestSessionControllerAfterDisconnect(t *testing.T) {
+	// A --paths `up` may start the session it was configured with again.
+	for _, tc := range []struct {
+		enrolled, fromBundle bool
+		want                 error
+	}{
+		{true, true, nil},
+		{false, true, localapi.ErrNotEnrolled},
+		{false, false, nil},
+		{true, false, nil},
+	} {
+		c := testController(tc.enrolled, tc.fromBundle)
+		c.setReady()
+		c.setDisconnected()
+		if _, err := c.Connect(); !errors.Is(err, tc.want) {
+			t.Errorf("enrolled=%v fromBundle=%v: err %v, want %v", tc.enrolled, tc.fromBundle, err, tc.want)
+		}
+		if want := tc.want == nil; (len(c.connect) == 1) != want {
+			t.Errorf("enrolled=%v fromBundle=%v: connect requested %v", tc.enrolled, tc.fromBundle, !want)
+		}
+	}
+
+	c := testController(true, true)
+	c.setReady()
+	_, late, err := c.Disconnect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.setDisconnected()
+	for range 2 { // idempotent, and never blocks
+		if st, err := c.Connect(); err != nil || st.State != spec.StateStarting {
+			t.Fatalf("connect: %q %v", st.State, err)
+		}
+	}
+	// A session coming up always ends with the kill switch in place.
+	if _, _, err := c.Disconnect(); !errors.Is(err, localapi.ErrBusy) {
+		t.Fatalf("disconnect while connecting: %v", err)
+	}
+	c.setReady()
+	late()
+	if len(c.stop) != 0 {
+		t.Fatal("a late commit stopped the next session")
+	}
+}
+
+func TestWaitIdle(t *testing.T) {
+	prev := serviceStop
+	defer func() { serviceStop = prev }()
+	serviceStop = make(chan os.Signal, 1)
+	sigs := &signalSet{stopCh: make(chan os.Signal, 1), hupCh: make(chan os.Signal, 1)}
+	connect := make(chan struct{}, 1)
+
+	sigs.hupCh <- syscall.SIGHUP
+	connect <- struct{}{}
+	if sig, reconnect := waitIdle(sigs, connect); !reconnect || sig != nil {
+		t.Fatalf("got %v %v, want reconnect", sig, reconnect)
+	}
+	// A pending stop wins over a connect.
+	for range 50 {
+		connect <- struct{}{}
+		serviceStop <- sigShutdown
+		if sig, reconnect := waitIdle(sigs, connect); reconnect || sig != sigShutdown {
+			t.Fatalf("got %v %v, want shutdown", sig, reconnect)
+		}
+		select {
+		case <-connect:
+		default:
+		}
+	}
+}
+
 func TestWaitForSignalSetDisconnect(t *testing.T) {
 	wait := func(service os.Signal) os.Signal {
 		prev := serviceStop

@@ -34,16 +34,16 @@ func newIPCEnrollment(stateDir string) enrollment {
 	return mgr
 }
 
-// Import runs one `import` at a time, and none during startup or teardown.
-// The running session is not restarted here: the background updater or the
-// next `up` puts the installed bundle into service.
+// Import runs one `import` at a time, and none while a session is coming up or
+// going down. The running session is not restarted here: the background
+// updater or the next session puts the installed bundle into service.
 func (c *sessionController) Import(ctx context.Context, params *spec.ImportParams) (spec.ImportResult, error) {
 	var none spec.ImportResult
 	if c.imports == nil {
 		return none, localapi.ErrUnsupported
 	}
 	c.mu.Lock()
-	if !c.ready || c.stopping || c.importing {
+	if c.exiting || c.importing || (c.phase != phaseUp && c.phase != phaseDisconnected) {
 		c.mu.Unlock()
 		return none, localapi.ErrBusy
 	}

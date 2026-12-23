@@ -93,7 +93,7 @@ sudo systemctl status meshvpn
 sudo meshvpn status --json       # secret-free status
 sudo meshvpn bundle update       # fetch newer signed bundle
 sudo systemctl reload meshvpn    # reload /etc/meshvpn/geo/{ru-cidr,ru-domains}.txt
-sudo systemctl stop meshvpn      # clean stop: removes routes, DNS, kill switch
+sudo systemctl stop meshvpn      # ends the service; clean stop: removes routes, DNS, kill switch
 sudo meshvpn down                # manual fail-closed recovery
 ```
 
@@ -109,6 +109,10 @@ sudo usermod -aG meshvpn <user>   # takes effect at the user's next login
 ```
 
 Members of this group are trusted to control the tunnel.
+
+`disconnect` from the app removes the tunnel and the kill switch (the normal
+internet is open) and leaves the service running; `connect` brings them back.
+A reboot or a service restart connects again.
 
 ## Uninstall
 

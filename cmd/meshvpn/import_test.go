@@ -105,6 +105,11 @@ func TestImportRefusals(t *testing.T) {
 	if _, err := starting.Import(ctx, bundleParams(nil)); !errors.Is(err, localapi.ErrBusy) {
 		t.Errorf("during startup: %v", err)
 	}
+	disconnected := importController(&fakeEnrollment{})
+	disconnected.setDisconnected()
+	if _, err := disconnected.Import(ctx, bundleParams(nil)); err != nil {
+		t.Fatalf("import while disconnected: %v", err)
+	}
 	stopping := importController(f)
 	stopping.setStopping()
 	if _, err := stopping.Import(ctx, bundleParams(nil)); !errors.Is(err, localapi.ErrBusy) {

@@ -439,7 +439,7 @@ boot_unit_content="${boot_unit_content//multi-user.target.wants\/meshvpn.service
 write_file_atomic "$TARGET_BOOT_UNIT" 0644 "${boot_unit_content}"$'\n'
 
 # Write a deterministic drop-in that overrides ExecStart/ExecStopPost with the
-# chosen flags (and removes any hard-coded --paths so enrolled bundles work by
+# chosen flags (--paths only when asked for, so enrolled bundles work by
 # default). Always regenerated so re-running install.sh updates flags cleanly.
 run_cmd install -d -m 0755 "$TARGET_DROPIN_DIR"
 exec_start_cmd="${UP_ARGS[*]}"

@@ -38,7 +38,7 @@ func (t *authorityTunnel) engineConfig() *engine.ControlConfig {
 
 // publish advertises the running engine's control proxy in the state
 // directory. Failure only disables the tunnel fallback.
-func (t *authorityTunnel) publish(eng *engine.Engine, log *slog.Logger) {
+func (t *authorityTunnel) publish(eng interface{ ControlAddr() string }, log *slog.Logger) {
 	if t == nil || eng.ControlAddr() == "" {
 		return
 	}

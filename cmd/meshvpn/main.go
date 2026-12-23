@@ -390,6 +390,31 @@ func (s *signalSet) stop() {
 	signal.Stop(s.hupCh)
 }
 
+// waitIdle blocks while the client is disconnected, until a `connect` asks
+// for a new session (reconnect is true) or the OS asks the process to stop.
+// SIGHUP is ignored: there is nothing to reload.
+func waitIdle(sigs *signalSet, connect <-chan struct{}) (sig os.Signal, reconnect bool) {
+	for {
+		select {
+		case sig := <-sigs.stopCh:
+			return sig, false
+		case sig := <-serviceStop:
+			return sig, false
+		case <-sigs.hupCh:
+		case <-connect:
+			// A stop that arrived together with the connect decides.
+			select {
+			case sig := <-sigs.stopCh:
+				return sig, false
+			case sig := <-serviceStop:
+				return sig, false
+			default:
+				return nil, true
+			}
+		}
+	}
+}
+
 // waitForSignalSet blocks until SIGINT, SIGTERM, serviceStop, or a local API
 // disconnect, writing the explain log and refreshing runtime status every 5 s,
 // and returns the received signal.
