@@ -4,7 +4,7 @@
 //	meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
 //	meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
 //	meshvpn up [--bundle FILE | --paths /etc/meshvpn/paths.json] [--state-dir DIR] [--lan auto|off|CIDR,...] [--rules FILE] [--explain-log FILE]
-//	meshvpn down
+//	meshvpn down [--state-dir DIR] [--force]
 //	meshvpn status [--state-dir DIR] [--json]
 //	meshvpn doctor [--state-dir DIR] [--rules FILE] [--timeout 5s] [--json]
 //	meshvpn service install|uninstall|start|stop   (Windows)
@@ -74,7 +74,7 @@ usage:
   meshvpn enroll (<invite> | - | --stdin) [--state-dir DIR] [--force] [--timeout 30s] [--json]
   meshvpn bundle update [--state-dir DIR] [--timeout 30s] [--json]
   meshvpn up [--bundle FILE | --paths FILE] [--state-dir DIR] [--lan auto|off|CIDR,...] [--dns HOST[:PORT]] [--rules FILE] [--explain-log FILE]
-  meshvpn down
+  meshvpn down [--state-dir DIR] [--force]
   meshvpn status [--state-dir DIR] [--json]
   meshvpn doctor [--state-dir DIR] [--rules FILE] [--timeout 5s] [--json]
   meshvpn service install [UP FLAGS] | uninstall | start | stop   (Windows)

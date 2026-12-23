@@ -164,6 +164,15 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		return context.WithTimeout(context.Background(), sysTimeout)
 	}
 
+	upLk, err := acquireUpLock(stateDirPath)
+	if err != nil {
+		if errors.Is(err, errUpRunning) {
+			return upRunningForUpError(stateDirPath)
+		}
+		return preLockFail(err)
+	}
+	defer upLk.release()
+
 	sw := newStatusWriter(stateDirPath, "tun", cfg, startSeq, log)
 	if !softExpiryAt.IsZero() {
 		sw.setBundleMeta(startSeq, softExpiryAt)
@@ -387,13 +396,21 @@ func teardownSession(
 
 // cmdDown removes whatever `meshvpn up` left: after a clean stop it finds
 // nothing; after kill -9 or a failure it removes the kill switch, the
-// routing and a stale TUN. Stop a running `meshvpn up` first.
+// routing and a stale TUN. Refuses to run while a live `meshvpn up` holds
+// up.lock unless --force is given.
 func cmdDown(args []string, stderr io.Writer) error {
+	return runDown(args, stderr, func(ctx context.Context, sf *sysFlags) error {
+		return sf.down(ctx)
+	})
+}
+
+func runDown(args []string, stderr io.Writer, downFn func(context.Context, *sysFlags) error) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sf := addSysFlags(fs)
 	stateDir := fs.String("state-dir", "", "client state directory (default: platform state dir)")
 	telemetryDir := fs.String("telemetry-dir", "", "local flight-recorder ring directory (default: client state dir)")
+	force := fs.Bool("force", false, "tear down even if a live meshvpn up process is holding the lock")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -403,10 +420,26 @@ func cmdDown(args []string, stderr io.Writer) error {
 	if err := sf.validate(); err != nil {
 		return err
 	}
+	stateDirPath := resolveStateDir(*stateDir)
+	lock, err := acquireDownLock(stateDirPath)
+	if err != nil {
+		if !*force {
+			if errors.Is(err, errUpRunning) {
+				return upRunningForDownError(stateDirPath)
+			}
+			return err
+		}
+		if errors.Is(err, errUpRunning) {
+			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: forcing teardown while meshvpn up is still running\n")
+		} else {
+			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: ignoring up lock check error due to --force: %v\n", err)
+		}
+	}
+	defer lock.release()
 	ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)
 	defer cancel()
-	downErr := sf.down(ctx)
-	bootErr := cleanupBootState(resolveStateDir(*stateDir))
+	downErr := downFn(ctx, sf)
+	bootErr := cleanupBootState(stateDirPath)
 	if err := errors.Join(downErr, bootErr); err != nil {
 		return err
 	}
