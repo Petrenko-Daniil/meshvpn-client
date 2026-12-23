@@ -14,6 +14,8 @@ import (
 // serveLocalAPI serves the ADR-0039 API on ln, backed by sw, and returns the
 // function that stops it. Failures are logged and never break the VPN.
 func serveLocalAPI(sw *statusWriter, ctl localapi.Controller, log *slog.Logger, ln net.Listener, peer localapi.PeerFunc, auth localapi.AuthPolicy, endpoint string) func() {
+	// A controller that cannot import leaves `import` unsupported.
+	imp, _ := ctl.(localapi.Importer)
 	srv, err := localapi.NewServer(ln, localapi.Config{
 		Peer: peer,
 		Auth: auth,
@@ -21,6 +23,7 @@ func serveLocalAPI(sw *statusWriter, ctl localapi.Controller, log *slog.Logger, 
 			return sw.snapshot().toLocalAPI()
 		},
 		Control: ctl,
+		Import:  imp,
 		Logger:  log,
 	})
 	if err != nil {

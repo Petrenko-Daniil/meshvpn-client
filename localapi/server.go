@@ -3,6 +3,7 @@ package localapi
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,9 @@ const (
 	closeGrace = 2 * time.Second
 
 	maxAcceptBackoff = time.Second
+
+	// DefaultImportTimeout bounds one `import`, network requests included.
+	DefaultImportTimeout = time.Minute
 )
 
 // Config configures a local API Server.
@@ -47,6 +51,11 @@ type Config struct {
 	Status StatusFunc
 	// Control performs `connect` and `disconnect`; nil answers `unsupported`.
 	Control Controller
+	// Import performs `import`; nil answers `unsupported`. When set, callers
+	// authorized for it may send frames up to spec.MaxBundleRequestBytes.
+	Import Importer
+	// ImportTimeout bounds one import (default: DefaultImportTimeout).
+	ImportTimeout time.Duration
 	// MaxConnections bounds concurrent accepted connections (default: spec.DefaultMaxConnections).
 	MaxConnections int
 	// MaxConnectionsPerUID bounds concurrent connections of one non-root UID,
@@ -56,8 +65,8 @@ type Config struct {
 	// FrameTimeout bounds frame reads and writes (default: spec.DefaultFrameTimeout).
 	FrameTimeout time.Duration
 	// MaxRequestBytes caps incoming request frame length before allocation.
-	// Defaults to spec.DefaultMaxRequestBytes (128 KiB), which is the stricter
-	// cap while `import` (bundle) is not implemented.
+	// Defaults to spec.DefaultMaxRequestBytes (128 KiB). Larger frames are
+	// read only for `import` (see Import), one at a time.
 	MaxRequestBytes uint32
 	// MaxEventStreams bounds concurrent events subscriptions (default: spec.DefaultMaxEventStream).
 	MaxEventStreams int
@@ -72,16 +81,21 @@ type Config struct {
 
 // Server serves the v1 local agent IPC API over a supplied net.Listener.
 //
-// `status` and `events` are implemented, and `connect` and `disconnect` when a
-// Controller is configured; the rest return well-formed `unsupported` error
+// `status` and `events` are implemented, `connect` and `disconnect` when a
+// Controller is configured, and `import` when an Importer is; otherwise they
+// return well-formed `unsupported` error
 // responses (or `unauthorized` when forbidden by AuthPolicy or ADR-0039 §12 D3). Every outgoing message, including each event
 // frame, is checked by spec.AuditAgentMessage before transmission.
 type Server struct {
-	ln              net.Listener
-	peerFn          PeerFunc
-	auth            AuthPolicy
-	statusFn        StatusFunc
-	control         Controller
+	ln            net.Listener
+	peerFn        PeerFunc
+	auth          AuthPolicy
+	statusFn      StatusFunc
+	control       Controller
+	importer      Importer
+	importTimeout time.Duration
+	// largeFrame admits one oversized request frame at a time.
+	largeFrame      chan struct{}
 	frameTimeout    time.Duration
 	maxRequestBytes uint32
 	log             *slog.Logger
@@ -145,6 +159,10 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 	if heartbeat <= 0 {
 		heartbeat = spec.DefaultHeartbeatEvery
 	}
+	importTimeout := cfg.ImportTimeout
+	if importTimeout <= 0 {
+		importTimeout = DefaultImportTimeout
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -156,6 +174,9 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 		auth:            cfg.Auth,
 		statusFn:        cfg.Status,
 		control:         cfg.Control,
+		importer:        cfg.Import,
+		importTimeout:   importTimeout,
+		largeFrame:      make(chan struct{}, 1),
 		frameTimeout:    frameTimeout,
 		maxRequestBytes: maxReqBytes,
 		log:             log,
@@ -327,19 +348,15 @@ func (s *Server) handleConn(conn net.Conn, peer Peer) {
 		if s.ctx.Err() != nil {
 			return
 		}
-		if err := conn.SetReadDeadline(time.Now().Add(s.frameTimeout)); err != nil {
-			return
-		}
-		body, err := spec.ReadFrame(conn, s.maxRequestBytes)
-		if err != nil {
+		body, req, frameErr, err := s.readRequest(conn, peer)
+		if frameErr != nil {
 			// Protocol/framing error, timeout, or clean EOF: close without replying.
-			if !strings.Contains(err.Error(), "read frame header: EOF") {
+			if !errors.Is(frameErr, io.EOF) {
 				s.log.Debug("localapi: closing connection on frame error", "uid", peer.UID, "pid", peer.PID)
 			}
 			return
 		}
 
-		req, err := spec.DecodeRequest(body)
 		if err != nil {
 			var ce *spec.CodeError
 			if errors.As(err, &ce) {
@@ -382,6 +399,49 @@ func (s *Server) handleConn(conn net.Conn, peer Peer) {
 	}
 }
 
+// readRequest reads and decodes one request frame. frameErr ends the
+// connection without a reply; err is a decoding error of a complete frame.
+func (s *Server) readRequest(conn net.Conn, peer Peer) (body []byte, req spec.Request, frameErr, err error) {
+	if frameErr = conn.SetReadDeadline(time.Now().Add(s.frameTimeout)); frameErr != nil {
+		return nil, req, frameErr, nil
+	}
+	var hdr [spec.FrameHeaderBytes]byte
+	if _, frameErr = io.ReadFull(conn, hdr[:]); frameErr != nil {
+		return nil, req, frameErr, nil
+	}
+	limit := s.maxRequestBytes
+	if n := binary.BigEndian.Uint32(hdr[:]); n > limit && n <= spec.MaxBundleRequestBytes && s.mayImport(peer) {
+		// Only one large body is held for reading and decoding at a time.
+		wait := time.NewTimer(s.frameTimeout)
+		defer wait.Stop()
+		select {
+		case s.largeFrame <- struct{}{}:
+			defer func() { <-s.largeFrame }()
+		case <-wait.C:
+			return nil, req, errors.New("localapi: another large request is being read"), nil
+		case <-s.ctx.Done():
+			return nil, req, s.ctx.Err(), nil
+		}
+		limit = spec.MaxBundleRequestBytes
+		if frameErr = conn.SetReadDeadline(time.Now().Add(s.frameTimeout)); frameErr != nil {
+			return nil, req, frameErr, nil
+		}
+	}
+	body, frameErr = spec.ReadFrame(io.MultiReader(bytes.NewReader(hdr[:]), conn), limit)
+	if frameErr != nil {
+		return nil, req, frameErr, nil
+	}
+	req, err = spec.DecodeRequest(body)
+	return body, req, nil, err
+}
+
+// mayImport reports whether peer, already allowed to connect, may send the
+// large frames of `import`.
+func (s *Server) mayImport(peer Peer) bool {
+	return s.importer != nil &&
+		(!s.auth.RestrictControlToElevated || s.auth.AuthorizeCommand(peer, spec.CmdImport))
+}
+
 // dispatch answers one request. The returned commit, if not nil, is to be
 // called after the response has been delivered.
 func (s *Server) dispatch(peer Peer, req spec.Request) (spec.Response, func()) {
@@ -394,6 +454,9 @@ func (s *Server) dispatch(peer Peer, req spec.Request) (spec.Response, func()) {
 
 	if s.control != nil && (req.Cmd == spec.CmdConnect || req.Cmd == spec.CmdDisconnect) {
 		return s.dispatchControl(req)
+	}
+	if s.importer != nil && req.Cmd == spec.CmdImport {
+		return s.dispatchImport(req), nil
 	}
 	return s.answer(req), nil
 }

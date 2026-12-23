@@ -2,6 +2,7 @@ package enroll
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"os"
 	"strings"
@@ -254,7 +255,7 @@ func TestInstallLockedRejectsCorruptState(t *testing.T) {
 		t.Fatal(err)
 	}
 	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
-	if _, err := mgr.installLocked(b2, stale, key, nil, false); err == nil {
+	if _, err := mgr.installLocked(context.Background(), b2, stale, key, nil, false); err == nil {
 		t.Fatal("installLocked ignored corrupt state.json and fell back to stale state")
 	}
 }

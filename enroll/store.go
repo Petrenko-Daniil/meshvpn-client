@@ -2,6 +2,7 @@ package enroll
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -319,6 +320,64 @@ func (st *Store) Lock() (func(), error) {
 		_ = unlockFile(f)
 		_ = f.Close()
 	}, nil
+}
+
+// lockRetry is how often lockContext retries a held lock.
+const lockRetry = 50 * time.Millisecond
+
+// lockContext is Lock that gives up when ctx ends, also when the lock is
+// only obtained after that: nothing may be installed for an expired caller.
+func (st *Store) lockContext(ctx context.Context) (func(), error) {
+	if err := ensureStateDir(st.dir); err != nil {
+		return nil, fmt.Errorf("enroll: create state dir: %w", err)
+	}
+	f, err := openPrivateLockFile(filepath.Join(st.dir, LockFileName))
+	if err != nil {
+		return nil, fmt.Errorf("enroll: open state lock: %w", err)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("enroll: lock state dir: %w", err)
+		}
+		ok, err := tryLockFile(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("enroll: lock state dir: %w", err)
+		}
+		if ok {
+			if err := ctx.Err(); err != nil {
+				_ = unlockFile(f)
+				_ = f.Close()
+				return nil, fmt.Errorf("enroll: lock state dir: %w", err)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(lockRetry):
+		}
+	}
+	return func() {
+		_ = unlockFile(f)
+		_ = f.Close()
+	}, nil
+}
+
+// requireNotEnrolled fails unless the state directory holds neither
+// state.json nor bundle.cbor. Anything it cannot determine counts as
+// enrolled. A bundle without a state is kept too: replacing it would skip
+// anti-rollback.
+func (st *Store) requireNotEnrolled() error {
+	for _, p := range []string{st.StatePath(), st.BundlePath()} {
+		switch _, err := os.Lstat(p); {
+		case err == nil:
+			return ErrAlreadyEnrolled
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("enroll: check enrollment: %w", err)
+		}
+	}
+	return nil
 }
 
 // HasState reports whether state.json exists.

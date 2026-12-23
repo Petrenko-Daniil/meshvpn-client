@@ -23,10 +23,15 @@ type sessionController struct {
 	fromBundle bool
 	// stop receives sigDisconnect once.
 	stop chan os.Signal
+	// imports performs `import`; nil answers unsupported.
+	imports enrollment
 
 	mu       sync.Mutex
 	ready    bool
 	stopping bool
+	// importing is true while an `import` runs: it excludes another import
+	// and the other mutating commands (ADR-0039 §7.3, §8).
+	importing bool
 }
 
 var _ localapi.Controller = (*sessionController)(nil)
@@ -54,15 +59,12 @@ func (c *sessionController) setStopping() {
 	c.stopping = true
 }
 
-func (c *sessionController) isStopping() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stopping
-}
-
 // Connect changes nothing: a running `up` already maintains its session.
 func (c *sessionController) Connect() (spec.StatusReport, error) {
-	if c.isStopping() {
+	c.mu.Lock()
+	busy := c.stopping || c.importing
+	c.mu.Unlock()
+	if busy {
 		return spec.StatusReport{}, localapi.ErrBusy
 	}
 	if !c.enrolled() {
@@ -80,7 +82,7 @@ func (c *sessionController) Connect() (spec.StatusReport, error) {
 func (c *sessionController) Disconnect() (spec.StatusReport, func(), error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.ready && !c.stopping {
+	if c.importing || (!c.ready && !c.stopping) {
 		return spec.StatusReport{}, nil, localapi.ErrBusy
 	}
 	rep := c.status()

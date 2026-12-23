@@ -572,6 +572,10 @@ type Manager struct {
 	// Log, if set, receives one record per channel that is given up and
 	// the channel that succeeded.
 	Log *slog.Logger
+
+	// newOnly makes an enrollment fail instead of touching an existing one
+	// (set by EnrollNew).
+	newOnly bool
 }
 
 // NewManager creates a Manager using stateDir and default ADR-0031 settings.
@@ -622,6 +626,43 @@ func (m *Manager) Enroll(ctx context.Context, inv *Invite, force bool) (*UpdateR
 	}
 
 	return m.fetchAndInstall(ctx, s, key, true, nil)
+}
+
+// EnrollNew is Enroll for a caller that may only create an enrollment: it
+// returns ErrAlreadyEnrolled, and writes nothing, when the state directory
+// holds any enrollment or bundle, the same device's included. That is
+// checked again under the state lock before writing, so an enrollment made
+// by another process meanwhile is kept. Nothing is written once ctx ended.
+func (m *Manager) EnrollNew(ctx context.Context, inv *Invite) (*UpdateResult, error) {
+	if err := m.Store.requireNotEnrolled(); err != nil {
+		return nil, err
+	}
+	only := *m
+	only.newOnly = true
+	return only.Enroll(ctx, inv, false)
+}
+
+// ImportBytes is ImportFile for a bundle the caller already holds in memory:
+// the same verification and anti-rollback against the enrolled state. It
+// gives up, installing nothing, if ctx ends before the state lock is taken.
+func (m *Manager) ImportBytes(ctx context.Context, raw []byte) (*InstallResult, error) {
+	if len(raw) > maxBundleFileBytes {
+		return nil, fmt.Errorf("enroll: bundle exceeds %d-byte limit", maxBundleFileBytes)
+	}
+	key, err := LoadKey(m.Store.Dir())
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := m.Store.lockContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	s, err := m.Store.LoadState()
+	if err != nil {
+		return nil, err
+	}
+	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
 }
 
 // Update fetches a newer bundle from the stored authorities with failover,
@@ -757,8 +798,12 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				ChainHead:    local.Chain[len(local.Chain)-1],
 			}, nil, nil
 		case csync.BundleOK:
-			inst, vErr := m.installLocked(resp.Bundle, s, key, resp.OpsDigest, isEnroll)
+			inst, vErr := m.installLocked(ctx, resp.Bundle, s, key, resp.OpsDigest, isEnroll)
 			if vErr != nil {
+				// No other authority can make an enrolled directory new.
+				if m.newOnly && errors.Is(vErr, ErrAlreadyEnrolled) {
+					return nil, nil, ErrAlreadyEnrolled
+				}
 				errs = append(errs, wrapRedacted(fmt.Sprintf("authority %s: bundle rejected", safeURL), vErr, s.BundleToken))
 				continue
 			}
@@ -794,12 +839,23 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 // another process installed meanwhile takes part in anti-rollback. An
 // enrollment that keeps the anti-rollback state (s.Bundle set) refreshes
 // it the same way.
-func (m *Manager) installLocked(raw []byte, s *State, key *DeviceKey, opsDigest []byte, isEnroll bool) (*InstallResult, error) {
-	unlock, err := m.Store.Lock()
+func (m *Manager) installLocked(ctx context.Context, raw []byte, s *State, key *DeviceKey, opsDigest []byte, isEnroll bool) (*InstallResult, error) {
+	var unlock func()
+	var err error
+	if m.newOnly {
+		unlock, err = m.Store.lockContext(ctx)
+	} else {
+		unlock, err = m.Store.Lock()
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	if m.newOnly {
+		if err := m.Store.requireNotEnrolled(); err != nil {
+			return nil, err
+		}
+	}
 	cur := s
 	if !isEnroll || s.Bundle != nil {
 		fresh, loadErr := m.Store.LoadState()
@@ -820,6 +876,11 @@ func (m *Manager) installLocked(raw []byte, s *State, key *DeviceKey, opsDigest 
 }
 
 func (m *Manager) saveStateLocked(s *State) error {
+	// A new enrollment is written only together with its first bundle, so
+	// getting here means another process enrolled this directory meanwhile.
+	if m.newOnly {
+		return ErrAlreadyEnrolled
+	}
 	unlock, err := m.Store.Lock()
 	if err != nil {
 		return err

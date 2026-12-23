@@ -1,6 +1,7 @@
 package localapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -14,6 +15,14 @@ var (
 	ErrBusy = errors.New("localapi: another state transition is in progress")
 	// ErrNotEnrolled means no enrollment or bundle is installed.
 	ErrNotEnrolled = errors.New("localapi: device is not enrolled")
+	// ErrAlreadyEnrolled means an invite would replace an enrollment.
+	ErrAlreadyEnrolled = errors.New("localapi: device is already enrolled")
+	// ErrInvalidInput means the invite or bundle failed verification.
+	ErrInvalidInput = errors.New("localapi: input failed verification")
+	// ErrStaleBundle means the bundle is older than the installed one.
+	ErrStaleBundle = errors.New("localapi: bundle is older than the installed one")
+	// ErrTimeout means the deadline of the request expired.
+	ErrTimeout = errors.New("localapi: deadline expired")
 	// ErrUnsupported means this mode of the agent cannot do what was asked.
 	ErrUnsupported = errors.New("localapi: not supported in this mode")
 )
@@ -53,6 +62,62 @@ func (s *Server) dispatchControl(req spec.Request) (spec.Response, func()) {
 		return errorResponse(req.ID, spec.ErrInternalError, "internal error", nil), nil
 	}
 	return spec.Response{V: spec.ProtocolVersion, ID: req.ID, OK: true, Result: res}, commit
+}
+
+// Importer performs `import` (ADR-0039 §7.6). The server calls it only for an
+// authorized caller and never with replace set. ctx bounds the whole import;
+// nothing may be installed after it ended. Implementations allow one import
+// at a time and answer ErrBusy otherwise. Returned errors are mapped to wire
+// codes by identity only: their text is neither sent nor logged.
+type Importer interface {
+	Import(ctx context.Context, params *spec.ImportParams) (spec.ImportResult, error)
+}
+
+// dispatchImport runs import for an authorized caller.
+func (s *Server) dispatchImport(req spec.Request) spec.Response {
+	params, ok := req.Decoded.(*spec.ImportParams)
+	if !ok {
+		return errorResponse(req.ID, spec.ErrInternalError, "internal error", nil)
+	}
+	// ADR-0039 §12 D3: replace: true is never honored over IPC.
+	if params.Replace {
+		return errorResponse(req.ID, spec.ErrUnauthorized, "replacing an enrollment is not permitted over IPC", nil)
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, s.importTimeout)
+	defer cancel()
+	result, err := s.importer.Import(ctx, params)
+	if err != nil {
+		return s.importError(req.ID, err)
+	}
+	res, err := json.Marshal(result)
+	if err != nil {
+		return errorResponse(req.ID, spec.ErrInternalError, "internal error", nil)
+	}
+	return spec.Response{V: spec.ProtocolVersion, ID: req.ID, OK: true, Result: res}
+}
+
+// importError never uses err's text: it may quote the invite or the bundle.
+func (s *Server) importError(id string, err error) spec.Response {
+	code, msg := spec.ErrInternalError, "internal error"
+	for _, m := range []struct {
+		err       error
+		code, msg string
+	}{
+		{ErrBusy, spec.ErrBusy, "another state transition is in progress"},
+		{ErrNotEnrolled, spec.ErrNotEnrolled, "device is not enrolled"},
+		{ErrAlreadyEnrolled, spec.ErrAlreadyEnrolled, "device is already enrolled"},
+		{ErrInvalidInput, spec.ErrInvalidInput, "input failed verification"},
+		{ErrStaleBundle, spec.ErrStaleBundle, "bundle is older than the installed one"},
+		{ErrTimeout, spec.ErrTimeout, "import deadline expired"},
+		{ErrUnsupported, spec.ErrUnsupported, "import is not possible on this device (is the device key generated?)"},
+	} {
+		if errors.Is(err, m.err) {
+			code, msg = m.code, m.msg
+			break
+		}
+	}
+	s.log.Warn("localapi: import failed", "code", code)
+	return errorResponse(id, code, msg, nil)
 }
 
 func (s *Server) controlError(id string, err error) spec.Response {

@@ -194,6 +194,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
 	// Started only now so that nothing in the local API can delay the lock.
 	ctl := newSessionController(sw.snapshot, enroll.NewStore(stateDirPath).HasActiveBundle, fromBundle)
+	ctl.imports = newIPCEnrollment(stateDirPath)
 	stopLocalAPI := startLocalAPI(sw, ctl, log)
 	defer stopLocalAPI()
 	// From here on: with `up` started before DHCP the LAN is still empty,
