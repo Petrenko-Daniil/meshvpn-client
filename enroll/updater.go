@@ -92,8 +92,13 @@ func (u *Updater) Run(ctx context.Context) {
 	}
 }
 
+const channelDisk = "disk"
+
 // Once runs one update round: fetch (direct, then fallbacks), then apply
-// the active bundle if it is not the running one.
+// the active bundle if it is newer than the running one. A newer verified
+// bundle already on disk (for example imported offline via CLI or local API)
+// is applied even when every authority fails; the fetch error is still
+// returned so Run keeps retrying the authorities.
 func (u *Updater) Once(ctx context.Context) error {
 	u.defaults()
 	rctx, cancel := context.WithTimeout(ctx, u.Round)
@@ -111,27 +116,39 @@ func (u *Updater) Once(ctx context.Context) error {
 			attrs = append(attrs, "hint", "device revoked or bundle token rejected")
 		}
 		u.Log.Warn("bundle update failed", attrs...)
+		_ = u.applyActive(ctx, channelDisk)
 		return err
 	}
 	u.Log.Info("bundle update", "status", string(res.Status), "seq", res.Seq,
 		"channel", res.Channel, "authority", res.AuthorityURL)
-	if res.Seq == u.Applied {
+	if u.Applied > 0 && res.Seq == u.Applied {
 		return nil
 	}
+	return u.applyActive(ctx, res.Channel)
+}
+
+// applyActive loads and verifies the active bundle on disk and hands it to
+// Apply if it is newer than u.Applied (or any active bundle when u.Applied
+// is 0). Bundles older than or equal to u.Applied are never applied.
+func (u *Updater) applyActive(ctx context.Context, channel string) error {
 	active, err := u.Manager.Store.LoadActiveVerified()
 	if err != nil {
 		u.Log.Error("active bundle unreadable; the running configuration stays", "err", err.Error())
 		return err
 	}
 	seq := active.Verified.Bundle.Seq
-	if seq == u.Applied {
+	if u.Applied > 0 && seq <= u.Applied {
+		if seq < u.Applied {
+			u.Log.Warn("active bundle is older than the running bundle; keeping running configuration",
+				"seq", seq, "applied_seq", u.Applied)
+		}
 		return nil
 	}
 	if err := u.Apply(ctx, active); err != nil {
 		u.Log.Error("bundle not applied; the running configuration stays", "seq", seq, "err", err.Error())
 		return err
 	}
-	u.Log.Info("bundle applied", "seq", seq, "previous_seq", u.Applied, "channel", res.Channel)
+	u.Log.Info("bundle applied", "seq", seq, "previous_seq", u.Applied, "channel", channel)
 	u.Applied = seq
 	return nil
 }
