@@ -152,6 +152,9 @@ func cmdService(args []string, stderr io.Writer) error {
 			return err
 		}
 		if keep {
+			// Read the tunnel state before the removal: stopping the
+			// service takes the running `up` down.
+			up := tunnelUpAt(resolveStateDir(""), time.Now().UTC(), processAlive)
 			// The service is stopped with the kill switch armed and
 			// nothing is removed: the new service takes the kill switch over
 			// when it starts (or `meshvpn down` opens the network).
@@ -160,7 +163,7 @@ func cmdService(args []string, stderr io.Writer) error {
 			}); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintln(stderr, "service removed; the kill switch stays armed until the new service starts or `meshvpn down` runs")
+			writeKeepKillSwitchUninstallNotice(stderr, up)
 			return nil
 		}
 		if err := service.Uninstall(service.DefaultName, serviceTimeout); err != nil {

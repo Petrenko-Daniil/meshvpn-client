@@ -156,6 +156,22 @@ func TestKeepKillSwitchStopNotice(t *testing.T) {
 	}
 }
 
+func TestKeepKillSwitchUninstallNotice(t *testing.T) {
+	up := keepKillSwitchUninstallNotice(true)
+	if !strings.Contains(up, "service removed") || !strings.Contains(up, "stays armed") || strings.Contains(up, "no kill switch") {
+		t.Fatalf("connected notice = %q", up)
+	}
+	down := keepKillSwitchUninstallNotice(false)
+	if strings.Contains(down, "stays armed") || !strings.Contains(down, "service removed") || !strings.Contains(down, "no kill switch is armed") {
+		t.Fatalf("disconnected notice = %q", down)
+	}
+	var out bytes.Buffer
+	writeKeepKillSwitchUninstallNotice(&out, true)
+	if out.String() != up+"\n" {
+		t.Fatalf("written = %q", out.String())
+	}
+}
+
 func TestTunnelUpAtReadsStatusFile(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
