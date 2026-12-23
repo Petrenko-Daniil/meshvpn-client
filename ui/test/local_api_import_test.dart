@@ -107,7 +107,9 @@ String _makeTestInviteUri(String token) {
 }
 
 String _text(WidgetTester tester, Key key) {
-  return tester.widget<Text>(find.byKey(key)).data ?? '';
+  final widget = tester.widget(find.byKey(key));
+  if (widget is UiPill) return widget.label;
+  return (widget as Text).data ?? '';
 }
 
 Future<void> _setNarrowWindow(WidgetTester tester) async {
