@@ -12,7 +12,7 @@ import (
 
 // startLocalAPI starts the ADR-0039 Unix socket listener backed by sw.
 // A failure to open the socket is logged as a warning and never breaks the VPN.
-func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
+func startLocalAPI(sw *statusWriter, ctl localapi.Controller, log *slog.Logger) func() {
 	ln, err := linuxlocalapi.Listen(linuxlocalapi.DefaultConfig())
 	if err != nil {
 		if log != nil {
@@ -35,5 +35,5 @@ func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
 		}
 		return localapi.Peer{PID: cred.PID, UID: cred.UID, GID: cred.GID}, nil
 	}
-	return serveLocalAPI(sw, log, ln, peer, auth, ln.Path())
+	return serveLocalAPI(sw, ctl, log, ln, peer, auth, ln.Path())
 }

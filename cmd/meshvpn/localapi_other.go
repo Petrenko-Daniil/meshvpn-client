@@ -2,8 +2,12 @@
 
 package main
 
-import "log/slog"
+import (
+	"log/slog"
 
-func startLocalAPI(*statusWriter, *slog.Logger) func() {
+	"meshvpn.local/client/localapi"
+)
+
+func startLocalAPI(*statusWriter, localapi.Controller, *slog.Logger) func() {
 	return func() {}
 }

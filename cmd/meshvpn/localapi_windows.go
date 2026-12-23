@@ -8,13 +8,14 @@ import (
 	"log/slog"
 	"path/filepath"
 
+	"meshvpn.local/client/localapi"
 	winlocalapi "meshvpn.local/client/platform/windows/localapi"
 )
 
 // startLocalAPI starts the ADR-0039 named-pipe listener backed by sw, for both
 // console `up` and the service. A failure to open the pipe is logged as a
 // warning and never breaks the VPN.
-func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
+func startLocalAPI(sw *statusWriter, ctl localapi.Controller, log *slog.Logger) func() {
 	operator, err := winlocalapi.ReadOperatorSID(filepath.Join(dataDir(), winlocalapi.OperatorSIDFile))
 	if err != nil && log != nil {
 		log.Warn("local api operator record ignored; only administrators may connect", "err", err.Error())
@@ -28,7 +29,7 @@ func startLocalAPI(sw *statusWriter, log *slog.Logger) func() {
 		}
 		return func() {}
 	}
-	return serveLocalAPI(sw, log, ln, winlocalapi.PeerOf, winlocalapi.AuthPolicy(), ln.Path())
+	return serveLocalAPI(sw, ctl, log, ln, winlocalapi.PeerOf, winlocalapi.AuthPolicy(), ln.Path())
 }
 
 // recordIPCOperator records the installing user as the one non-administrator

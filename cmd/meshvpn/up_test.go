@@ -82,7 +82,7 @@ func TestTeardownSession(t *testing.T) {
 		}, func() error {
 			bootRemoved = true
 			return nil
-		}, false, log)
+		}, false, true, log)
 		if err != nil {
 			t.Fatalf("teardownSession: %v", err)
 		}
@@ -101,7 +101,7 @@ func TestTeardownSession(t *testing.T) {
 		err := teardownSession(ctxFn, fs, func() error { return nil }, func() error {
 			bootRemoved = true
 			return nil
-		}, false, log)
+		}, false, true, log)
 		if err != nil {
 			t.Fatalf("expected nil so SCM/systemd does not auto-restart VPN after user stop, got: %v", err)
 		}
@@ -123,7 +123,7 @@ func TestTeardownSession(t *testing.T) {
 		err := teardownSession(ctxFn, fs, func() error { return nil }, func() error {
 			bootRemoved = true
 			return nil
-		}, false, log)
+		}, false, true, log)
 		if err == nil || !strings.Contains(err.Error(), "meshvpn down") {
 			t.Fatalf("expected fail-closed error mentioning meshvpn down, got: %v", err)
 		}
@@ -143,7 +143,7 @@ func TestTeardownSession(t *testing.T) {
 		}, func() error {
 			bootRemoved = true
 			return nil
-		}, true, log)
+		}, true, true, log)
 		if err != nil {
 			t.Fatalf("teardownSession on shutdown: %v", err)
 		}

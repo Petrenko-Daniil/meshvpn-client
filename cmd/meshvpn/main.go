@@ -368,6 +368,8 @@ func cmdRun(args []string, stderr io.Writer) (retErr error) {
 type signalSet struct {
 	stopCh chan os.Signal
 	hupCh  chan os.Signal
+	// apiStop delivers a local API disconnect; nil where there is none.
+	apiStop chan os.Signal
 }
 
 func watchSignals() *signalSet {
@@ -388,9 +390,9 @@ func (s *signalSet) stop() {
 	signal.Stop(s.hupCh)
 }
 
-// waitForSignalSet blocks until SIGINT, SIGTERM, or serviceStop, writing the
-// explain log and refreshing runtime status every 5 s, and returns the
-// received signal.
+// waitForSignalSet blocks until SIGINT, SIGTERM, serviceStop, or a local API
+// disconnect, writing the explain log and refreshing runtime status every 5 s,
+// and returns the received signal.
 func waitForSignalSet(sigs *signalSet, log *slog.Logger, a *agent.Agent, explainLog string, sw *statusWriter, reload func()) os.Signal {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -400,6 +402,17 @@ func waitForSignalSet(sigs *signalSet, log *slog.Logger, a *agent.Agent, explain
 			return sig
 		case sig := <-serviceStop:
 			return sig
+		case sig := <-sigs.apiStop:
+			// A stop from the OS that arrived together with the
+			// disconnect decides: it may have to keep the kill switch.
+			select {
+			case other := <-sigs.stopCh:
+				return other
+			case other := <-serviceStop:
+				return other
+			default:
+				return sig
+			}
 		case <-sigs.hupCh:
 			if reload != nil {
 				log.Info("reload", "signal", "SIGHUP")

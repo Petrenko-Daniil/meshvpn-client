@@ -70,7 +70,8 @@ type upSystem struct {
 // cmdUp is the system-wide mode (docs/CLIENT.md §12): kill switch → TUN →
 // routing and DNS → path selection, in the foreground until SIGTERM.
 //
-// A clean stop (SIGINT/SIGTERM) removes everything and opens the network.
+// A clean stop (SIGINT/SIGTERM, or a local API disconnect) removes everything
+// and opens the network.
 // Any failure after the kill switch is installed leaves it in place
 // (fail-closed) until `meshvpn down`; so does kill -9.
 func cmdUp(args []string, stderr io.Writer) (retErr error) {
@@ -192,7 +193,8 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	}
 	log.Info("kill switch installed", append(s.lockAttrs, "geo_split", geo != nil)...)
 	// Started only now so that nothing in the local API can delay the lock.
-	stopLocalAPI := startLocalAPI(sw, log)
+	ctl := newSessionController(sw.snapshot, enroll.NewStore(stateDirPath).HasActiveBundle, fromBundle)
+	stopLocalAPI := startLocalAPI(sw, ctl, log)
 	defer stopLocalAPI()
 	// From here on: with `up` started before DHCP the LAN is still empty,
 	// and SSH from it stays cut until the address is picked up.
@@ -274,6 +276,8 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	// SIGHUP disposition and kill the daemon while the kill switch is armed.
 	sigs := watchSignals()
 	defer sigs.stop()
+	sigs.apiStop = ctl.stop
+	ctl.setReady()
 	log.Info("up", "tun", s.tun, "address", s.tunAddr.String(), "dns", s.dnsMode(), "paths", len(cfg.Paths))
 	notify(log, "READY=1\nSTATUS=up")
 
@@ -289,6 +293,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 		}
 	}
 	sig := waitForSignalSet(sigs, log, a, *kf.explainLog, sw, reload)
+	ctl.setStopping()
 
 	sw.setState(statusStopping)
 	notify(log, "STOPPING=1")
@@ -309,7 +314,7 @@ func cmdUp(args []string, stderr io.Writer) (retErr error) {
 	if s.removeBootKillSwitch != nil {
 		removeBoot = func() error { return s.removeBootKillSwitch(stateDirPath) }
 	}
-	if err := teardownSession(sys, s, eng.Shutdown, removeBoot, keepKillSwitch, log); err != nil {
+	if err := teardownSession(sys, s, eng.Shutdown, removeBoot, keepKillSwitch, unlockDespiteCleanupError(sig), log); err != nil {
 		return err
 	}
 	log.Info("down", "dropped_events", eng.Dropped(), "kill_switch_kept", keepKillSwitch)
@@ -356,12 +361,20 @@ func shouldKeepKillSwitchOnStop(ctx context.Context, sig os.Signal) bool {
 	return systemStoppingCheck(ctx)
 }
 
+// unlockDespiteCleanupError reports whether a stop by sig opens the network
+// even if routes, DNS or the engine could not be cleaned up. A local API
+// disconnect does not: ADR-0039 §7.4 keeps the kill switch on a hard error.
+func unlockDespiteCleanupError(sig os.Signal) bool {
+	return sig != sigDisconnect
+}
+
 func teardownSession(
 	ctxFn func() (context.Context, context.CancelFunc),
 	sess platform.Session,
 	shutdownEngine func() error,
 	removeBoot func() error,
 	keepKillSwitch bool,
+	unlockOnError bool,
 	log *slog.Logger,
 ) error {
 	ctx, cancel := ctxFn()
@@ -376,6 +389,9 @@ func teardownSession(
 		return nil
 	}
 	if err := errors.Join(detachErr, engErr); err != nil {
+		if !unlockOnError {
+			return fmt.Errorf("%w (the kill switch stays; `meshvpn down` opens the network)", err)
+		}
 		// An explicit user stop must still try to unlock so a localized or
 		// stale-route cleanup error cannot leave the host permanently offline.
 		log.Warn("detach/shutdown failed during stop; still unlocking kill switch (run 'meshvpn down' to clean leftovers)", "err", err.Error())

@@ -45,6 +45,8 @@ type Config struct {
 	Auth AuthPolicy
 	// Status supplies the snapshot for the `status` command.
 	Status StatusFunc
+	// Control performs `connect` and `disconnect`; nil answers `unsupported`.
+	Control Controller
 	// MaxConnections bounds concurrent accepted connections (default: spec.DefaultMaxConnections).
 	MaxConnections int
 	// MaxConnectionsPerUID bounds concurrent connections of one non-root UID,
@@ -70,15 +72,16 @@ type Config struct {
 
 // Server serves the v1 local agent IPC API over a supplied net.Listener.
 //
-// `status` and `events` are implemented; the remaining v1 commands return
-// well-formed `unsupported` error responses (or `unauthorized` when forbidden by
-// AuthPolicy or ADR-0039 §12 D3). Every outgoing message, including each event
+// `status` and `events` are implemented, and `connect` and `disconnect` when a
+// Controller is configured; the rest return well-formed `unsupported` error
+// responses (or `unauthorized` when forbidden by AuthPolicy or ADR-0039 §12 D3). Every outgoing message, including each event
 // frame, is checked by spec.AuditAgentMessage before transmission.
 type Server struct {
 	ln              net.Listener
 	peerFn          PeerFunc
 	auth            AuthPolicy
 	statusFn        StatusFunc
+	control         Controller
 	frameTimeout    time.Duration
 	maxRequestBytes uint32
 	log             *slog.Logger
@@ -152,6 +155,7 @@ func NewServer(ln net.Listener, cfg Config) (*Server, error) {
 		peerFn:          cfg.Peer,
 		auth:            cfg.Auth,
 		statusFn:        cfg.Status,
+		control:         cfg.Control,
 		frameTimeout:    frameTimeout,
 		maxRequestBytes: maxReqBytes,
 		log:             log,
@@ -364,21 +368,38 @@ func (s *Server) handleConn(conn net.Conn, peer Peer) {
 			return
 		}
 
-		resp := s.dispatch(peer, req)
-		if err := s.writeResponse(conn, resp); err != nil {
+		resp, commit := s.dispatch(peer, req)
+		sent, err := s.writeAudited(conn, resp)
+		if err != nil {
 			return
+		}
+		// A command takes effect only once its acceptance has been sent: a
+		// client that was told otherwise, or nothing, must not find that the
+		// network was opened.
+		if sent && commit != nil {
+			commit()
 		}
 	}
 }
 
-func (s *Server) dispatch(peer Peer, req spec.Request) spec.Response {
+// dispatch answers one request. The returned commit, if not nil, is to be
+// called after the response has been delivered.
+func (s *Server) dispatch(peer Peer, req spec.Request) (spec.Response, func()) {
 	// The connection is already authorized. Only the elevated tier needs a
 	// second check; repeating the first one would let a flood of requests make
 	// the agent re-read the user database for each.
 	if s.auth.RestrictControlToElevated && IsMutatingCommand(req.Cmd) && !s.auth.AuthorizeCommand(peer, req.Cmd) {
-		return errorResponse(req.ID, spec.ErrUnauthorized, "caller is not authorized for this command", nil)
+		return errorResponse(req.ID, spec.ErrUnauthorized, "caller is not authorized for this command", nil), nil
 	}
 
+	if s.control != nil && (req.Cmd == spec.CmdConnect || req.Cmd == spec.CmdDisconnect) {
+		return s.dispatchControl(req)
+	}
+	return s.answer(req), nil
+}
+
+// answer handles the commands that change nothing here.
+func (s *Server) answer(req spec.Request) spec.Response {
 	switch req.Cmd {
 	case spec.CmdStatus:
 		rep := SanitizeStatusReport(s.statusFn())
@@ -409,22 +430,34 @@ func (s *Server) dispatch(peer Peer, req spec.Request) spec.Response {
 }
 
 func (s *Server) writeResponse(conn net.Conn, resp spec.Response) error {
+	_, err := s.writeAudited(conn, resp)
+	return err
+}
+
+// writeAudited writes resp. sent is false when the frame that went out is not
+// resp but the internal_error replacing a response that failed the audit.
+func (s *Server) writeAudited(conn net.Conn, resp spec.Response) (sent bool, err error) {
 	body, err := json.Marshal(resp)
 	if err != nil {
-		return err
+		return false, err
 	}
+	sent = true
 	if err := spec.AuditAgentMessage(body); err != nil {
 		s.log.Warn("localapi: outgoing message failed audit; replaced with internal_error", "err", err.Error())
 		fallback := errorResponse(safeResponseID(resp.ID), spec.ErrInternalError, "internal error", nil)
 		body, err = json.Marshal(fallback)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if auditErr := spec.AuditAgentMessage(body); auditErr != nil {
-			return auditErr
+			return false, auditErr
 		}
+		sent = false
 	}
-	return s.writeBody(conn, body)
+	if err := s.writeBody(conn, body); err != nil {
+		return false, err
+	}
+	return sent, nil
 }
 
 // writeBody writes one agent frame under a fresh write deadline. The deadline
