@@ -22,6 +22,9 @@ Documentation=file:///usr/share/doc/meshvpn/CLIENT.md
 Wants=network-pre.target
 After=network-pre.target systemd-resolved.service
 Before=network.target
+# Keep retrying on failure instead of giving up at the default start limit
+# (which would leave the kill switch armed with no client running).
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify

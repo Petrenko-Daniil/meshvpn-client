@@ -162,6 +162,12 @@ func TestSystemdInstallDryRun(t *testing.T) {
 		t.Fatalf("read meshvpn.service: %v", err)
 	}
 	mainText := string(mainUnit)
+	if got := findUnitSectionDirective(mainText, "Unit", "StartLimitIntervalSec"); got != "0" {
+		t.Fatalf("meshvpn.service [Unit] StartLimitIntervalSec = %q, want 0:\n%s", got, mainText)
+	}
+	if got := findUnitSectionDirective(mainText, "Service", "StartLimitIntervalSec"); got != "" {
+		t.Fatalf("meshvpn.service StartLimitIntervalSec must be in [Unit], not [Service] (got %q):\n%s", got, mainText)
+	}
 	if !strings.Contains(mainText, "is-system-running") || !strings.Contains(mainText, "stopping") {
 		t.Fatalf("meshvpn.service ExecStopPost must skip down during system shutdown:\n%s", mainText)
 	}
@@ -512,6 +518,26 @@ func findUnitDirective(unitText, key string) string {
 	prefix := key + "="
 	for line := range strings.SplitSeq(unitText, "\n") {
 		trimmed := strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(trimmed, prefix); ok {
+			return after
+		}
+	}
+	return ""
+}
+
+func findUnitSectionDirective(unitText, section, key string) string {
+	target := "[" + section + "]"
+	inSection := false
+	prefix := key + "="
+	for line := range strings.SplitSeq(unitText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inSection = trimmed == target
+			continue
+		}
+		if !inSection || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
 		if after, ok := strings.CutPrefix(trimmed, prefix); ok {
 			return after
 		}
