@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -334,6 +336,194 @@ func TestStalledShortRequestClosedWithinTarget(t *testing.T) {
 	if err := roundTrip(c2); err != nil {
 		t.Fatalf("post-failover roundTrip: %v", err)
 	}
+}
+
+// TestStalledShortRequestIPBlockRecover repeats the ip-block-then-recover
+// scenario from TestStalledShortRequestClosedWithinTarget across many
+// isolated runs (two fake SOCKS "server" hops, one blackholed mid-flight to
+// emulate a censor dropping/ignoring the connection, then a follow-up short
+// request that must succeed on the surviving hop) and checks the aggregate
+// p95/max stall-to-close latency against the field target carried on
+// meshvpn#11 ("Stalled short request is closed at p95 4s / max 5.3s vs
+// target 3/5s"): p95 <= 3s, max <= 5s (docs/CLIENT.md §"Freeze & interrupt
+// handling").
+func TestStalledShortRequestIPBlockRecover(t *testing.T) {
+	const runs = 10
+	hangs := make([]time.Duration, 0, runs)
+
+	for i := 0; i < runs; i++ {
+		t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
+			hangs = append(hangs, runStalledShortRequestIPBlockRecoverOnce(t))
+		})
+	}
+
+	if t.Failed() {
+		return
+	}
+
+	sorted := append([]time.Duration(nil), hangs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	maxHang := sorted[len(sorted)-1]
+	// p95 over N=10..: ceil(0.95*N)-th smallest value (1-indexed).
+	p95idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
+	if p95idx < 0 {
+		p95idx = 0
+	}
+	if p95idx >= len(sorted) {
+		p95idx = len(sorted) - 1
+	}
+	p95 := sorted[p95idx]
+
+	t.Logf("ip-block/recover stall-to-close over %d runs: %v", len(sorted), sorted)
+	t.Logf("p95=%v max=%v (target: p95<=3s, max<=5s)", p95, maxHang)
+
+	if maxHang > 5*time.Second {
+		t.Errorf("max stall-to-close %v > 5s target over %d runs: %v", maxHang, len(sorted), sorted)
+	}
+	if p95 > 3*time.Second {
+		t.Errorf("p95 stall-to-close %v > 3s target over %d runs: %v", p95, len(sorted), sorted)
+	}
+}
+
+// runStalledShortRequestIPBlockRecoverOnce runs one instance of the
+// ip-block-then-recover scenario and returns how long the stalled short
+// request took to close after it was written. It fails the (sub)test if
+// setup doesn't converge or the follow-up request on the surviving path
+// doesn't succeed.
+func runStalledShortRequestIPBlockRecoverOnce(t *testing.T) time.Duration {
+	t.Helper()
+	hops := map[path.PathID]*socksHop{
+		"A": newSocksHop(t),
+		"B": newSocksHop(t),
+	}
+	echo := echoServer(t)
+	probeSrv := probeServer(t)
+
+	cands := []path.Candidate{
+		{Spec: path.PathSpec{ID: "A", Hops: []path.Hop{{Node: "n1", Transport: "socks"}}, CarryUDP: true}, Prior: 50 * time.Millisecond},
+		{Spec: path.PathSpec{ID: "B", Hops: []path.Hop{{Node: "n2", Transport: "socks"}}, CarryUDP: true}, Prior: 100 * time.Millisecond},
+	}
+	kc := path.DefaultConfig()
+	a := agent.New(agent.Config{Kernel: &kc}, cands)
+
+	eng, err := engine.New(engine.Config{
+		Decider: a.Decider(),
+		Resolver: func(s path.PathSpec) ([]json.RawMessage, error) {
+			h := hops[s.ID]
+			return []json.RawMessage{json.RawMessage(fmt.Sprintf(
+				`{"type":"socks","tag":"x","server":"127.0.0.1","server_port":%d,"version":"5"}`, h.port()))}, nil
+		},
+		ProbeTarget:    probeSrv.Listener.Addr().String(),
+		DialTimeout:    kc.DialTimeout,
+		SampleInterval: kc.SampleInterval,
+		ProbeConnIdle:  kc.ProbeConnIdle,
+		LogLevel:       "error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Start(eng); err != nil {
+		_ = eng.Shutdown()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		a.Stop()
+		_ = eng.Shutdown()
+	})
+
+	// Wait until both paths are verified, and determine which path is primary
+	// (on loopback RTTs are sub-millisecond so either A or B can win verify).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		verified := 0
+		for _, in := range a.Snapshot().Paths {
+			if in.Verified {
+				verified++
+			}
+		}
+		if verified == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("paths not verified in time: %+v", a.Snapshot().Paths)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silentLn.Close() })
+	var silentAccepted []net.Conn
+	var silentMu sync.Mutex
+	go func() {
+		for {
+			sc, err := silentLn.Accept()
+			if err != nil {
+				return
+			}
+			silentMu.Lock()
+			silentAccepted = append(silentAccepted, sc)
+			silentMu.Unlock()
+			go func() { _, _ = io.Copy(io.Discard, sc) }()
+		}
+	}()
+	t.Cleanup(func() {
+		silentMu.Lock()
+		for _, sc := range silentAccepted {
+			_ = sc.Close()
+		}
+		silentMu.Unlock()
+	})
+
+	reqConn, err := socks5Dial(eng.ProxyAddr(), silentLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reqConn.Close() })
+
+	// Identify which path carried reqConn, then ip-block it (the hop keeps
+	// accepting TCP but never answers again, as a censor dropping/ignoring
+	// the connection would).
+	var victim path.PathID
+	deadline = time.Now().Add(5 * time.Second)
+	for victim == "" {
+		for _, in := range a.Snapshot().Paths {
+			if in.Conns > 0 {
+				victim = in.Path
+				break
+			}
+		}
+		if victim == "" {
+			if time.Now().After(deadline) {
+				t.Fatalf("reqConn not tracked on any path: %+v", a.Snapshot().Paths)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	hops[victim].blackhole.Store(true)
+
+	stuckAt := time.Now()
+	if _, err := reqConn.Write([]byte("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	hang := waitClosed(t, reqConn, 6*time.Second)
+	t.Logf("stalled short request on %s closed in %v (since write: %v)", victim, hang, time.Since(stuckAt))
+
+	// Recover: a subsequent short request must succeed on the surviving path.
+	c2, err := socks5Dial(eng.ProxyAddr(), echo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c2.Close() }()
+	if err := roundTrip(c2); err != nil {
+		t.Fatalf("post-failover roundTrip: %v", err)
+	}
+	return hang
 }
 
 func TestNormalCloseOnSocksCleansLiveConns(t *testing.T) {
