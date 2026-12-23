@@ -238,8 +238,9 @@ func startBundleUpdater(cfg bundleUpdaterSetup) (stop func()) {
 		log.Info("background bundle updates off (explicit --paths)")
 		return func() {}
 	}
-	st, err := enroll.NewStore(cfg.stateDir).LoadState()
-	if err != nil || len(st.Authorities) == 0 {
+	store := enroll.NewStore(cfg.stateDir)
+	st, err := store.LoadState()
+	if err != nil || len(store.Authorities(st)) == 0 {
 		log.Info("background bundle updates off (not enrolled with an authority)")
 		return func() {}
 	}

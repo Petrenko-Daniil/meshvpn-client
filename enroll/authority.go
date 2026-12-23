@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
@@ -43,6 +44,10 @@ type AuthorityError struct {
 }
 
 func (e *AuthorityError) Error() string {
+	// A plain 404 is the website of a server that does not serve this path.
+	if e.HTTPStatus == http.StatusNotFound && e.Code == "" {
+		return fmt.Sprintf("authority %s: HTTP %d (the authority address may be outdated)", e.URL, e.HTTPStatus)
+	}
 	if e.Code != "" && e.Detail != "" {
 		return fmt.Sprintf("authority %s: HTTP %d (%s: %s)", e.URL, e.HTTPStatus, e.Code, e.Detail)
 	}
@@ -66,6 +71,29 @@ type AuthorityClient struct {
 	// unchanged: the hook only supplies the raw connection. Nil (the
 	// default) uses the standard dialer.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ConnectTimeout bounds opening the connection to one address. When
+	// zero, DefaultConnectTimeout applies.
+	ConnectTimeout time.Duration
+}
+
+// DefaultConnectTimeout is the connect timeout per authority address
+// (spec/proto/authority/README.md §4.8).
+const DefaultConnectTimeout = 5 * time.Second
+
+// dialer returns DialContext bounded by the connect timeout.
+func (c *AuthorityClient) dialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dial, limit := (&net.Dialer{}).DialContext, DefaultConnectTimeout
+	if c != nil && c.DialContext != nil {
+		dial = c.DialContext
+	}
+	if c != nil && c.ConnectTimeout > 0 {
+		limit = c.ConnectTimeout
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		return dial(ctx, network, addr)
+	}
 }
 
 // NewAuthorityClient creates an AuthorityClient with ADR-0031 default timeouts.
@@ -152,7 +180,7 @@ func (c *AuthorityClient) httpClient(a Authority, reqTimeout time.Duration) (*ht
 		return nil, err
 	}
 	tr := &http.Transport{
-		DialContext:           c.DialContext,
+		DialContext:           c.dialer(),
 		TLSClientConfig:       tlsCfg,
 		TLSHandshakeTimeout:   min(10*time.Second, reqTimeout),
 		ResponseHeaderTimeout: min(15*time.Second, reqTimeout),
@@ -175,27 +203,35 @@ func (c *AuthorityClient) withDial(dial func(ctx context.Context, network, addr 
 	return &cp
 }
 
-func endpointURL(base, path string) (string, error) {
-	u, err := url.Parse(base)
-	if err != nil {
-		return "", err
+// redactError removes the secret path of the authority URL rawURL, and secret,
+// from err (ADR-0043). err stays wrapped unless its text had to change.
+func redactError(err error, rawURL, secret string) error {
+	// The URL error of net/http quotes the whole request URL.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
 	}
-	u.User = nil
-	u.Path = strings.TrimRight(u.Path, "/") + path
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String(), nil
+	msg := err.Error()
+	if clean := redactText(msg, rawURL, secret); clean != msg {
+		return errors.New(clean)
+	}
+	return err
 }
 
-func safeAuthorityURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "<invalid-url>"
+func redactText(s, rawURL, secret string) string {
+	if secret != "" {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
 	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return s
+	}
+	for _, p := range []string{u.EscapedPath(), u.Path} {
+		if p = strings.Trim(p, "/"); p != "" {
+			s = strings.ReplaceAll(s, p, "[REDACTED]")
+		}
+	}
+	return s
 }
 
 // Health calls GET /v1/health on authority a (spec/proto/authority/README.md §4.6).
@@ -206,8 +242,8 @@ func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.Healt
 	}
 	defer hc.CloseIdleConnections()
 
-	safeURL := safeAuthorityURL(a.URL)
-	target, err := endpointURL(a.URL, csync.PathHealth)
+	safeURL := authurl.Redact(a.URL)
+	target, err := authurl.Join(a.URL, csync.PathHealth)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +255,12 @@ func (c *AuthorityClient) Health(ctx context.Context, a Authority) (*csync.Healt
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("authority %s health: %w", safeURL, err)
+		return nil, fmt.Errorf("authority %s health: %w", safeURL, redactError(err, a.URL, ""))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, readAuthorityError(safeURL, resp, "")
+		return nil, readAuthorityError(a.URL, resp, "")
 	}
 	if err := checkCBORContentType(resp.Header, ""); err != nil {
 		return nil, fmt.Errorf("authority %s health: %w", safeURL, err)
@@ -262,8 +298,8 @@ func (c *AuthorityClient) postChallenge(ctx context.Context, hc *http.Client, a 
 	if len(reqBytes) > csync.MaxGetBundleChallengeRequestBytes {
 		return nil, fmt.Errorf("enroll: GetBundleChallengeRequest exceeds %d bytes", csync.MaxGetBundleChallengeRequestBytes)
 	}
-	safeURL := safeAuthorityURL(a.URL)
-	target, err := endpointURL(a.URL, csync.PathGetBundleChallenge)
+	safeURL := authurl.Redact(a.URL)
+	target, err := authurl.Join(a.URL, csync.PathGetBundleChallenge)
 	if err != nil {
 		return nil, err
 	}
@@ -282,12 +318,12 @@ func (c *AuthorityClient) postChallenge(ctx context.Context, hc *http.Client, a 
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, wrapRedacted(fmt.Sprintf("authority %s challenge", safeURL), err, bearerToken)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s challenge", safeURL), redactError(err, a.URL, bearerToken), bearerToken)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, readAuthorityError(safeURL, resp, bearerToken)
+		return nil, readAuthorityError(a.URL, resp, bearerToken)
 	}
 	if err := checkCBORContentType(resp.Header, bearerToken); err != nil {
 		return nil, fmt.Errorf("authority %s challenge: %w", safeURL, err)
@@ -326,8 +362,8 @@ func (c *AuthorityClient) postBundle(ctx context.Context, hc *http.Client, a Aut
 		return nil, fmt.Errorf("enroll: GetBundleRequest exceeds %d bytes", csync.MaxGetBundleRequestBytes)
 	}
 
-	safeURL := safeAuthorityURL(a.URL)
-	target, err := endpointURL(a.URL, csync.PathGetBundle)
+	safeURL := authurl.Redact(a.URL)
+	target, err := authurl.Join(a.URL, csync.PathGetBundle)
 	if err != nil {
 		return nil, err
 	}
@@ -343,12 +379,12 @@ func (c *AuthorityClient) postBundle(ctx context.Context, hc *http.Client, a Aut
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, wrapRedacted(fmt.Sprintf("authority %s", safeURL), err, bearerToken)
+		return nil, wrapRedacted(fmt.Sprintf("authority %s", safeURL), redactError(err, a.URL, bearerToken), bearerToken)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, readAuthorityError(safeURL, resp, bearerToken)
+		return nil, readAuthorityError(a.URL, resp, bearerToken)
 	}
 	if err := checkCBORContentType(resp.Header, bearerToken); err != nil {
 		return nil, fmt.Errorf("authority %s: %w", safeURL, err)
@@ -382,7 +418,7 @@ func (c *AuthorityClient) GetBundleWithPoP(ctx context.Context, a Authority, req
 	}
 	defer hc.CloseIdleConnections()
 
-	safeURL := safeAuthorityURL(a.URL)
+	safeURL := authurl.Redact(a.URL)
 	chReq := &csync.GetBundleChallengeRequest{
 		Version:   csync.ProtocolVersion,
 		NetworkID: req.NetworkID,
@@ -464,7 +500,8 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-func readAuthorityError(safeURL string, resp *http.Response, secret string) error {
+func readAuthorityError(rawURL string, resp *http.Response, secret string) error {
+	safeURL := authurl.Redact(rawURL)
 	if !isCBORContentType(resp.Header) || resp.ContentLength > maxErrorResponseBytes {
 		return &AuthorityError{URL: safeURL, HTTPStatus: resp.StatusCode}
 	}
@@ -472,11 +509,14 @@ func readAuthorityError(safeURL string, resp *http.Response, secret string) erro
 	if err != nil {
 		return &AuthorityError{URL: safeURL, HTTPStatus: resp.StatusCode}
 	}
-	return parseAuthorityError(safeURL, resp.StatusCode, body, secret)
+	ae := parseAuthorityError(safeURL, resp.StatusCode, body, secret)
+	ae.Code = redactText(ae.Code, rawURL, "")
+	ae.Detail = redactText(ae.Detail, rawURL, "")
+	return ae
 }
 
-func parseAuthorityError(rawURL string, status int, body []byte, secret string) error {
-	ae := &AuthorityError{URL: rawURL, HTTPStatus: status}
+func parseAuthorityError(safeURL string, status int, body []byte, secret string) *AuthorityError {
+	ae := &AuthorityError{URL: safeURL, HTTPStatus: status}
 	if len(body) > 0 {
 		if er, err := csync.DecodeErrorResponse(body); err == nil {
 			ae.Code = sanitizeServerText(er.Code, secret)
@@ -576,6 +616,12 @@ type Manager struct {
 	// newOnly makes an enrollment fail instead of touching an existing one
 	// (set by EnrollNew).
 	newOnly bool
+
+	// tried holds the addresses of rounds that ran out of time, shuffle
+	// replaces the random order in tests. Neither makes Manager safe for
+	// concurrent Update calls.
+	tried   map[string]bool
+	shuffle func([]Authority)
 }
 
 // NewManager creates a Manager using stateDir and default ADR-0031 settings.
@@ -619,6 +665,7 @@ func (m *Manager) Enroll(ctx context.Context, inv *Invite, force bool) (*UpdateR
 			// unless --force is explicitly requested.
 			if sameIdentity && !force {
 				s.Bundle = existing.Bundle
+				s.AuthorityList = existing.AuthorityList.afterInvite()
 			}
 		} else if !force {
 			return nil, fmt.Errorf("enroll: existing state is unreadable: %w (use --force to overwrite)", loadErr)
@@ -662,7 +709,16 @@ func (m *Manager) ImportBytes(ctx context.Context, raw []byte) (*InstallResult, 
 	if err != nil {
 		return nil, err
 	}
-	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
+	return m.logList(m.Store.verifyAndInstallLocked(raw, s, key, nil, 0))
+}
+
+// logList reports an authority list that an installed bundle carried and that
+// was rejected.
+func (m *Manager) logList(res *InstallResult, err error) (*InstallResult, error) {
+	if res != nil && res.ListError != nil && m.Log != nil {
+		m.Log.Warn("authority list rejected; keeping the stored one", "reason", res.ListError.Error())
+	}
+	return res, err
 }
 
 // Update fetches a newer bundle from the stored authorities with failover,
@@ -678,7 +734,7 @@ func (m *Manager) Update(ctx context.Context) (*UpdateResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(s.Authorities) == 0 {
+	if len(m.Store.Authorities(s)) == 0 {
 		return nil, errors.New("enroll: no authorities configured in state")
 	}
 	return m.fetchAndInstall(ctx, s, key, false, m.Fallback)
@@ -728,6 +784,13 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 		}
 	}
 
+	// An enrollment uses the invite's addresses only.
+	current, spare := s.Authorities, []Authority(nil)
+	if !isEnroll {
+		current, spare = m.Store.authorityTiers(s)
+	}
+	order, rotated := m.roundOrder(s, current, spare)
+
 	// The direct channel is m.Client itself (its own DialContext).
 	channels := append([]Channel{{Name: ChannelDirect}}, fallback...)
 	var errs []error
@@ -740,12 +803,16 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 		if i > 0 {
 			client = m.Client.withDial(ch.Dial)
 		}
-		res, chErrs, fatal := m.tryAuthorities(ctx, client, s, req, local, key, isEnroll)
+		res, served, attempted, chErrs, fatal := m.tryAuthorities(ctx, client, order, s, req, local, key, isEnroll)
+		if i == 0 && res == nil && fatal == nil && ctx.Err() != nil {
+			m.noteTimedOut(attempted, order)
+		}
 		if fatal != nil {
 			return nil, fatal
 		}
 		if res != nil {
 			res.Channel = ch.Name
+			m.rememberAuthority(ctx, s, served, rotated)
 			if m.Log != nil {
 				m.Log.Info("authority reached", "channel", ch.Name, "authority", res.AuthorityURL, "status", string(res.Status), "seq", res.Seq)
 			}
@@ -758,17 +825,22 @@ func (m *Manager) fetchAndInstall(ctx context.Context, s *State, key *DeviceKey,
 		errs = append(errs, fmt.Errorf("channel %s: %w", ch.Name, joined))
 	}
 	if len(channels) == 1 {
-		return nil, fmt.Errorf("enroll: all %d authorities failed: %w", len(s.Authorities), errors.Unwrap(errs[0]))
+		return nil, fmt.Errorf("enroll: all %d authorities failed: %w", len(order), errors.Unwrap(errs[0]))
 	}
-	return nil, fmt.Errorf("enroll: all %d authorities failed over %d channels: %w", len(s.Authorities), len(channels), errors.Join(errs...))
+	return nil, fmt.Errorf("enroll: all %d authorities failed over %d channels: %w", len(order), len(channels), errors.Join(errs...))
 }
 
-// tryAuthorities is one pass over s.Authorities with client. It returns
-// the result of the first usable authority, or the errors of all of them.
+// tryAuthorities is one pass over order with client. It returns the result of
+// the first usable authority and its URL, or the errors of those attempted.
 // A local failure (saving state) is returned as fatal and ends the update.
-func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s *State, req *csync.GetBundleRequest, local *bundle.Local, key *DeviceKey, isEnroll bool) (res *UpdateResult, errs []error, fatal error) {
-	for _, auth := range s.Authorities {
-		safeURL := safeAuthorityURL(auth.URL)
+func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, order []Authority, s *State, req *csync.GetBundleRequest, local *bundle.Local, key *DeviceKey, isEnroll bool) (res *UpdateResult, served string, attempted []Authority, errs []error, fatal error) {
+	for _, auth := range order {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		attempted = append(attempted, auth)
+		safeURL := authurl.Redact(auth.URL)
 		resp, err := client.GetBundleWithPoP(ctx, auth, req, s.BundleToken, key.Private[:])
 		if err != nil {
 			errs = append(errs, err)
@@ -787,7 +859,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				// Re-enrolling same device with updated authorities/pins/token
 				// while already holding the latest bundle.
 				if saveErr := m.saveStateLocked(s); saveErr != nil {
-					return nil, nil, saveErr
+					return nil, "", nil, nil, saveErr
 				}
 			}
 			return &UpdateResult{
@@ -796,13 +868,13 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				Seq:          local.Seq,
 				BundleHash:   local.BundleHash,
 				ChainHead:    local.Chain[len(local.Chain)-1],
-			}, nil, nil
+			}, auth.URL, attempted, nil, nil
 		case csync.BundleOK:
-			inst, vErr := m.installLocked(ctx, resp.Bundle, s, key, resp.OpsDigest, isEnroll)
+			inst, vErr := m.installLocked(ctx, resp.Bundle, s, key, resp.OpsDigest, &auth, isEnroll)
 			if vErr != nil {
 				// No other authority can make an enrolled directory new.
 				if m.newOnly && errors.Is(vErr, ErrAlreadyEnrolled) {
-					return nil, nil, ErrAlreadyEnrolled
+					return nil, "", nil, nil, ErrAlreadyEnrolled
 				}
 				errs = append(errs, wrapRedacted(fmt.Sprintf("authority %s: bundle rejected", safeURL), vErr, s.BundleToken))
 				continue
@@ -812,7 +884,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				status = UpdateNotModified
 				if isEnroll {
 					if saveErr := m.saveStateLocked(s); saveErr != nil {
-						return nil, nil, saveErr
+						return nil, "", nil, nil, saveErr
 					}
 				}
 			}
@@ -824,13 +896,13 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 				ChainHead:    inst.ChainHead,
 				TokenUpdated: inst.TokenUpdated,
 				Verified:     inst.Verified,
-			}, nil, nil
+			}, auth.URL, attempted, nil, nil
 		default:
 			errs = append(errs, fmt.Errorf("authority %s: unexpected GetBundle status %d", safeURL, resp.Status))
 			continue
 		}
 	}
-	return nil, errs, nil
+	return nil, "", attempted, errs, nil
 }
 
 // installLocked verifies and installs raw under the state directory lock
@@ -839,7 +911,7 @@ func (m *Manager) tryAuthorities(ctx context.Context, client *AuthorityClient, s
 // another process installed meanwhile takes part in anti-rollback. An
 // enrollment that keeps the anti-rollback state (s.Bundle set) refreshes
 // it the same way.
-func (m *Manager) installLocked(ctx context.Context, raw []byte, s *State, key *DeviceKey, opsDigest []byte, isEnroll bool) (*InstallResult, error) {
+func (m *Manager) installLocked(ctx context.Context, raw []byte, s *State, key *DeviceKey, opsDigest []byte, served *Authority, isEnroll bool) (*InstallResult, error) {
 	var unlock func()
 	var err error
 	if m.newOnly {
@@ -868,11 +940,12 @@ func (m *Manager) installLocked(ctx context.Context, raw []byte, s *State, key *
 		if isEnroll {
 			cur = s.Clone()
 			cur.Bundle = fresh.Bundle
+			cur.AuthorityList = fresh.AuthorityList.afterInvite()
 		} else {
 			cur = fresh
 		}
 	}
-	return m.Store.verifyAndInstallLocked(raw, cur, key, opsDigest, 0)
+	return m.logList(m.Store.installBundleLocked(raw, cur, key, opsDigest, 0, served))
 }
 
 func (m *Manager) saveStateLocked(s *State) error {
@@ -895,8 +968,10 @@ func (m *Manager) saveStateLocked(s *State) error {
 		if !strings.EqualFold(fresh.NetworkID, s.NetworkID) || !strings.EqualFold(fresh.DeviceID, s.DeviceID) {
 			return fmt.Errorf("enroll: state identity changed during enroll (expected network=%s device=%s)", s.NetworkID, s.DeviceID)
 		}
+		// The list on disk is the newest: installing may have replaced it.
+		toSave = s.Clone()
+		toSave.AuthorityList = fresh.AuthorityList.afterInvite()
 		if fresh.Bundle != nil && fresh.Bundle.Seq > s.Bundle.Seq {
-			toSave = s.Clone()
 			toSave.Bundle = fresh.Bundle
 		}
 	}
@@ -926,7 +1001,7 @@ func (m *Manager) ImportFile(bundlePath string) (*InstallResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
+	return m.logList(m.Store.verifyAndInstallLocked(raw, s, key, nil, 0))
 }
 
 // ImportFileWithPin is like ImportFile for a fresh offline device that has
@@ -956,7 +1031,7 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 		if err != nil {
 			return nil, err
 		}
-		return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
+		return m.logList(m.Store.verifyAndInstallLocked(raw, s, key, nil, 0))
 	}
 	if !errors.Is(err, ErrNotEnrolled) {
 		return nil, err
@@ -981,7 +1056,7 @@ func (m *Manager) ImportFileWithPin(bundlePath, networkIDHex, deviceIDHex string
 	if err != nil {
 		return nil, err
 	}
-	return m.Store.verifyAndInstallLocked(raw, s, key, nil, 0)
+	return m.logList(m.Store.verifyAndInstallLocked(raw, s, key, nil, 0))
 }
 
 func readBundleFile(bundlePath string) ([]byte, error) {

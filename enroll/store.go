@@ -99,6 +99,13 @@ type State struct {
 	BundleToken string      `json:"bundle_token,omitempty"`
 	Authorities []Authority `json:"authorities,omitempty"`
 	Bundle      *BundleMeta `json:"bundle,omitempty"`
+	// AuthorityList is the signed list from the bundles (ADR-0042). Without
+	// it, Authorities, the invite's addresses, are used.
+	AuthorityList *StoredList `json:"authority_list,omitempty"`
+	// LastAuthority is the URL that answered last and RotatedAt the Unix
+	// time a round last started elsewhere (selection order).
+	LastAuthority string `json:"last_authority,omitempty"`
+	RotatedAt     int64  `json:"rotated_at,omitempty"`
 }
 
 // String redacts BundleToken.
@@ -144,6 +151,7 @@ func (s *State) Clone() *State {
 		bm.ChainPath = slices.Clone(s.Bundle.ChainPath)
 		cp.Bundle = &bm
 	}
+	cp.AuthorityList = s.AuthorityList.clone()
 	return &cp
 }
 
@@ -223,6 +231,9 @@ type InstallResult struct {
 	BundleHash   bundle.Hash
 	ChainHead    bundle.Hash
 	TokenUpdated bool
+	// ListError is why the bundle's authority list was rejected; the bundle
+	// is installed all the same.
+	ListError error
 }
 
 // ActiveBundle is the currently installed verified bundle loaded for offline
@@ -486,6 +497,12 @@ func (st *Store) VerifyAndInstall(raw []byte, s *State, key *DeviceKey, opsDiges
 
 // verifyAndInstallLocked requires the caller to hold st.Lock.
 func (st *Store) verifyAndInstallLocked(raw []byte, s *State, key *DeviceKey, opsDigest []byte, opCount uint64) (*InstallResult, error) {
+	return st.installBundleLocked(raw, s, key, opsDigest, opCount, nil)
+}
+
+// installBundleLocked is verifyAndInstallLocked for a bundle that the
+// authority served answered with (nil: none).
+func (st *Store) installBundleLocked(raw []byte, s *State, key *DeviceKey, opsDigest []byte, opCount uint64, served *Authority) (*InstallResult, error) {
 	if s == nil {
 		return nil, errors.New("enroll: nil state")
 	}
@@ -523,11 +540,23 @@ func (st *Store) verifyAndInstallLocked(raw []byte, s *State, key *DeviceKey, op
 		ChainHead:  verified.ChainHead,
 	}
 
+	list, listErr := nextList(s.AuthorityList, verified, served, nowHLC)
+	res.ListError = listErr
 	if verified.Result == bundle.ResultDuplicate && st.HasActiveBundle() {
+		// An installed bundle may still carry a list not yet stored.
+		if sameList(s.AuthorityList, list) {
+			return res, nil
+		}
+		next := s.Clone()
+		next.AuthorityList = list
+		if err := st.SaveState(next); err != nil {
+			return nil, fmt.Errorf("enroll: save state: %w", err)
+		}
 		return res, nil
 	}
 
 	next := s.Clone()
+	next.AuthorityList = list
 	chainPath := make([]string, len(verified.ChainPath))
 	for i, h := range verified.ChainPath {
 		chainPath[i] = hex.EncodeToString(h[:])

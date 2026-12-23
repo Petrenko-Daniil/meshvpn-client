@@ -182,6 +182,7 @@ type bundleOpts struct {
 	chainHead   []byte
 	networkID   []byte
 	entryIPByte byte
+	list        []byte // AuthorityList op carried in the view
 }
 
 func (w *testWorld) makeBundle(t testing.TB, opts bundleOpts) []byte {
@@ -269,6 +270,7 @@ func (w *testWorld) makeBundle(t testing.TB, opts bundleOpts) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	view.AuthorityList = opts.list
 	tokRaw, _ := w.bundleToken(t, opts.tokenGen)
 	dc := &bundle.DeviceCreds{
 		Version:  1,

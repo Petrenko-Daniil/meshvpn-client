@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/crypto"
 )
@@ -75,6 +76,14 @@ type Authority struct {
 	WebPKI bool   `json:"webpki,omitempty"`  // allow standard CA-verified TLS 1.3 without a pin
 }
 
+// String shows the URL without its secret path (ADR-0043).
+func (a Authority) String() string {
+	return fmt.Sprintf("Authority{url=%s webpki=%t}", authurl.Redact(a.URL), a.WebPKI)
+}
+
+// LogValue implements slog.LogValuer like String.
+func (a Authority) LogValue() slog.Value { return slog.StringValue(a.String()) }
+
 // Validate checks that the authority URL is HTTPS and that TLS authentication
 // is explicitly configured (at least one pin or WebPKI), in the order required
 // by spec/proto/authority/README.md §5.6 step 8.
@@ -84,13 +93,13 @@ func (a Authority) Validate() error {
 	}
 	u, err := url.Parse(a.URL)
 	if err != nil {
-		return inviteErr(CodeBadValue, fmt.Sprintf("invalid authority url %q: %v", a.URL, err))
+		return inviteErr(CodeBadValue, "invalid authority url")
 	}
 	if u.Scheme != "https" {
-		return inviteErr(CodeBadValue, fmt.Sprintf("authority url %q must use https scheme", a.URL))
+		return inviteErr(CodeBadValue, fmt.Sprintf("authority url %q must use https scheme", authurl.Redact(a.URL)))
 	}
 	if u.Host == "" {
-		return inviteErr(CodeBadValue, fmt.Sprintf("authority url %q missing host", a.URL))
+		return inviteErr(CodeBadValue, fmt.Sprintf("authority url %q missing host", authurl.Redact(a.URL)))
 	}
 	if a.PinKey != "" {
 		if _, err := a.PinKeyBytes(); err != nil {

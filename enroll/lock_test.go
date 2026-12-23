@@ -19,11 +19,11 @@ func TestInstallUsesStateUnderLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	b3 := w.makeBundle(t, bundleOpts{seq: 3, devicePub: pub, entryIPByte: 13})
-	if _, err := mgr.installLocked(context.Background(), b3, stale, key, nil, false); err != nil {
+	if _, err := mgr.installLocked(context.Background(), b3, stale, key, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	b2 := w.makeBundle(t, bundleOpts{seq: 2, devicePub: pub, entryIPByte: 12})
-	if _, err := mgr.installLocked(context.Background(), b2, stale, key, nil, false); err == nil {
+	if _, err := mgr.installLocked(context.Background(), b2, stale, key, nil, nil, false); err == nil {
 		t.Fatal("seq 2 installed over seq 3 from a stale state")
 	}
 	if v, err := mgr.Store.LoadActiveVerified(); err != nil || v.Verified.Bundle.Seq != 3 {

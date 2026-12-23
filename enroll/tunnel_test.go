@@ -76,6 +76,7 @@ func enrolledTwoAuthorities(t *testing.T) (*Manager, *testWorld, crypto.BoxPubli
 		Authorities: []Authority{a1.authorityWithPinKey(), a2.authorityWithPinKey()},
 	}
 	mgr := NewManager(dir)
+	mgr.shuffle = func([]Authority) {} // the tests assume the invite's order
 	mgr.Store.WithClock(func() time.Time { return w.baseTime.Add(time.Minute) })
 	if _, err := mgr.Enroll(context.Background(), inv, false); err != nil {
 		t.Fatal(err)

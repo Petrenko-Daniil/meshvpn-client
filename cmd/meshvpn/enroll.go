@@ -198,7 +198,7 @@ func cmdBundleUpdate(args []string, stdout, stderr io.Writer) error {
 	// running `up` / `run` (issue #19).
 	mgr.Log = newLogger(stderr, "info")
 	mgr.Fallback = tunnelFallback(dir, mgr.Log)
-	budget := *timeout * time.Duration(max(1, len(st.Authorities))*(1+len(mgr.Fallback)))
+	budget := *timeout * time.Duration(max(1, len(mgr.Store.Authorities(st)))*(1+len(mgr.Fallback)))
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 

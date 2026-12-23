@@ -192,8 +192,8 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	// Reach authorities (read-only GET /v1/health) and collect server time for
 	// clock skew check.
 	var authCheck, clockCheck doctorCheck
-	if st != nil && len(st.Authorities) > 0 {
-		authCheck, clockCheck = checkAuthoritiesAndClock(ctx, st.Authorities, timeout, killSwitchLikely, deps, red)
+	if auths := store.Authorities(st); len(auths) > 0 {
+		authCheck, clockCheck = checkAuthoritiesAndClock(ctx, auths, timeout, killSwitchLikely, deps, red)
 	} else {
 		authCheck = doctorCheck{
 			Name:   "authority_reachability",
@@ -301,6 +301,10 @@ func inspectDoctorState(store *enroll.Store, now time.Time, red *doctorRedactor)
 		return nil, nil, nil, nil, enrollCheck, bundleCheck
 	}
 	red.addState(st)
+	auths := store.Authorities(st)
+	for _, a := range auths {
+		red.addAuthority(a)
+	}
 
 	key, err = enroll.LoadKey(store.Dir())
 	if err != nil {
@@ -320,13 +324,13 @@ func inspectDoctorState(store *enroll.Store, now time.Time, red *doctorRedactor)
 	if st.Bundle != nil {
 		seqDesc = fmt.Sprintf("%d", st.Bundle.Seq)
 	}
-	if len(st.Authorities) == 0 {
+	if len(auths) == 0 {
 		enrollCheck.Status = doctorWarn
 		enrollCheck.Detail = fmt.Sprintf("enrolled without authority entries (bundle_seq=%s)", seqDesc)
 		enrollCheck.Hint = "re-enroll with an authority invite to enable updates and clock checks"
 	} else {
 		enrollCheck.Status = doctorOK
-		enrollCheck.Detail = fmt.Sprintf("enrolled (authorities=%d, bundle_seq=%s)", len(st.Authorities), seqDesc)
+		enrollCheck.Detail = fmt.Sprintf("enrolled (authorities=%d, bundle_seq=%s)", len(auths), seqDesc)
 	}
 
 	if !hasBundle {
@@ -830,6 +834,7 @@ func (r *doctorRedactor) addAuthority(a enroll.Authority) {
 	if u, err := url.Parse(a.URL); err == nil {
 		r.addLiteral(u.Host)
 		r.addLiteral(u.Hostname())
+		r.addLiteral(strings.Trim(u.Path, "/"))
 	}
 }
 
