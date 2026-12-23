@@ -3,9 +3,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestStateDirFromArgs(t *testing.T) {
@@ -91,4 +97,110 @@ func TestAbsRulesArg(t *testing.T) {
 	if _, err := absRulesArg([]string{"--rules", "bad.json"}, fakeAbs); err == nil {
 		t.Fatal("expected error from abs callback")
 	}
+}
+
+func TestCleanupAfterUninstall(t *testing.T) {
+	t.Run("refuses while up.lock is held", func(t *testing.T) {
+		dir := t.TempDir()
+		lk, err := acquireUpLock(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lk.release()
+
+		called := false
+		err = cleanupAfterUninstall(dir, func(context.Context) error {
+			called = true
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected refusal while up.lock is held")
+		}
+		if called {
+			t.Fatal("downFn must not be called while up.lock is held")
+		}
+		for _, want := range []string{"service removed", "still running", "meshvpn down"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "pid ") {
+			t.Fatalf("unexpected pid without status.json: %q", err.Error())
+		}
+	})
+
+	t.Run("includes live pid from status.json", func(t *testing.T) {
+		dir := t.TempDir()
+		lk, err := acquireUpLock(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lk.release()
+
+		b, err := json.Marshal(statusReport{
+			State:     statusConnected,
+			PID:       os.Getpid(),
+			Running:   true,
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statusFilePath(dir), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = cleanupAfterUninstall(dir, func(context.Context) error {
+			t.Fatal("downFn must not be called while up.lock is held")
+			return nil
+		})
+		wantPID := fmt.Sprintf("pid %d", os.Getpid())
+		if err == nil || !strings.Contains(err.Error(), wantPID) {
+			t.Fatalf("err = %v, want %q", err, wantPID)
+		}
+	})
+
+	t.Run("fails closed when lock cannot be opened", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(upLockPath(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		err := cleanupAfterUninstall(dir, func(context.Context) error {
+			called = true
+			return nil
+		})
+		if err == nil || called {
+			t.Fatalf("called=%v err=%v, want refusal without calling downFn", called, err)
+		}
+		if !strings.Contains(err.Error(), "service removed") {
+			t.Fatalf("error %q missing %q", err.Error(), "service removed")
+		}
+	})
+
+	t.Run("holds lock during cleanup and releases after", func(t *testing.T) {
+		dir := t.TempDir()
+		called := false
+		err := cleanupAfterUninstall(dir, func(context.Context) error {
+			called = true
+			if _, lockErr := acquireUpLock(dir); !errors.Is(lockErr, errUpRunning) {
+				if lockErr == nil {
+					return errors.New("expected up.lock held during cleanup, got nil")
+				}
+				return fmt.Errorf("expected up.lock held during cleanup, got %w", lockErr)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("cleanupAfterUninstall failed: %v", err)
+		}
+		if !called {
+			t.Fatal("downFn was not called")
+		}
+		lk, err := acquireUpLock(dir)
+		if err != nil {
+			t.Fatalf("expected up.lock free after cleanup, got %v", err)
+		}
+		lk.release()
+	})
 }

@@ -168,9 +168,9 @@ func cmdService(args []string, stderr io.Writer) error {
 		}
 		// A stopped service leaves nothing after a clean stop; this
 		// removes what a crashed run left.
-		ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)
-		defer cancel()
-		return winsession.Down(ctx, sysexec.Exec{}, wfp.Firewall{}, filepath.Join(dataDir(), "routes.json"))
+		return cleanupAfterUninstall(resolveStateDir(""), func(ctx context.Context) error {
+			return winsession.Down(ctx, sysexec.Exec{}, wfp.Firewall{}, filepath.Join(dataDir(), "routes.json"))
+		})
 	case "start":
 		return service.Start(service.DefaultName, serviceTimeout)
 	case "stop":
@@ -201,6 +201,26 @@ func keepKillSwitchArg(args []string) (bool, error) {
 		}
 	}
 	return keep, nil
+}
+
+// cleanupAfterUninstall takes the same up.lock that `up` and `down` use
+// before running downFn, so uninstalling a stopped service does not strip the
+// kill switch out from under a live console `meshvpn up`.
+func cleanupAfterUninstall(stateDir string, downFn func(context.Context) error) error {
+	lock, err := acquireUpLock(stateDir)
+	if err != nil {
+		if errors.Is(err, errUpRunning) {
+			if pid := liveStatusPID(stateDir); pid > 0 {
+				return fmt.Errorf("service removed, but cleanup was skipped: meshvpn up is still running (pid %d); stop it first, then run `meshvpn down` to remove leftovers", pid)
+			}
+			return errors.New("service removed, but cleanup was skipped: meshvpn up is still running; stop it first, then run `meshvpn down` to remove leftovers")
+		}
+		return fmt.Errorf("service removed, but cleanup was skipped: %w (run `meshvpn down` after stopping meshvpn up)", err)
+	}
+	defer lock.release()
+	ctx, cancel := context.WithTimeout(context.Background(), sysTimeout)
+	defer cancel()
+	return downFn(ctx)
 }
 
 // stopKeepingKillSwitch runs fn (a service stop) with the upgrade marker set,
