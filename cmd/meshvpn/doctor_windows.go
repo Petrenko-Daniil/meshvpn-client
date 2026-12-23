@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -248,5 +249,13 @@ func checkPlatformTooling() doctorCheck {
 			Status: doctorOK,
 			Detail: fmt.Sprintf("MeshVPN service installed (state=%d)", st.CurrentState),
 		}
+	}
+}
+
+func checkVPNConflict(context.Context, bool) doctorCheck {
+	return doctorCheck{
+		Name:   "vpn_conflict",
+		Status: doctorSkip,
+		Detail: "VPN/proxy route conflict check is not yet implemented on Windows",
 	}
 }

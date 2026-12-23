@@ -86,8 +86,30 @@ func okDoctorDeps(now time.Time) doctorDeps {
 		checkTooling: func() doctorCheck {
 			return doctorCheck{Name: "system_tools", Status: doctorOK, Detail: "nft and ip found"}
 		},
+		checkVPNConflict: func(context.Context, bool) doctorCheck {
+			return doctorCheck{Name: "vpn_conflict", Status: doctorOK, Detail: "no conflicting VPN or proxy routes or policy rules found"}
+		},
+		lookupHost: func(context.Context, string) ([]string, error) {
+			return []string{"192.0.2.1"}, nil
+		},
 		processAlive: func(int) bool { return false },
 	}
+}
+
+func stubHostDoctorProbes(t *testing.T) {
+	t.Helper()
+	prev := doctorDepsProvider
+	doctorDepsProvider = func() doctorDeps {
+		d := defaultDoctorDeps()
+		d.checkVPNConflict = func(context.Context, bool) doctorCheck {
+			return doctorCheck{Name: "vpn_conflict", Status: doctorOK, Detail: "no conflicting VPN or proxy routes or policy rules found"}
+		}
+		d.lookupHost = func(context.Context, string) ([]string, error) {
+			return []string{"192.0.2.1"}, nil
+		}
+		return d
+	}
+	t.Cleanup(func() { doctorDepsProvider = prev })
 }
 
 func TestDoctorHealthyAndNoSecrets(t *testing.T) {
@@ -126,6 +148,12 @@ func TestDoctorHealthyAndNoSecrets(t *testing.T) {
 	}
 	if got := doctorCheckByName(t, rep, "entries_reachable").Status; got != doctorOK {
 		t.Fatalf("entries_reachable=%s", got)
+	}
+	if got := doctorCheckByName(t, rep, "vpn_conflict").Status; got != doctorOK {
+		t.Fatalf("vpn_conflict=%s", got)
+	}
+	if got := doctorCheckByName(t, rep, "dns_resolution").Status; got != doctorOK {
+		t.Fatalf("dns_resolution=%s", got)
 	}
 
 	jb, err := json.Marshal(rep)
@@ -473,6 +501,7 @@ func TestDoctorStateDirPermsUnix(t *testing.T) {
 }
 
 func TestDoctorCLIFlagsAndJSON(t *testing.T) {
+	stubHostDoctorProbes(t)
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
 	code := dispatch([]string{"doctor", "--state-dir", dir, "--timeout", "100ms", "--json"}, &stdout, &stderr)
@@ -636,6 +665,7 @@ func TestDoctorLocalRules(t *testing.T) {
 }
 
 func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
+	stubHostDoctorProbes(t)
 	dir, f, auth, tok := setupDoctorEnrolledDir(t, 42)
 	key, err := enroll.LoadKey(dir)
 	if err != nil {
@@ -717,5 +747,126 @@ func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
 				t.Fatalf("%s leaked forbidden value %q:\n%s", label, s, out)
 			}
 		}
+	}
+}
+
+func TestDoctorDNSResolution(t *testing.T) {
+	dir, _, _, _ := setupDoctorEnrolledDir(t, 55)
+	now := time.Now().UTC()
+
+	// Disabled lookupHost skips cleanly.
+	deps := okDoctorDeps(now)
+	deps.lookupHost = nil
+	rep := runDoctor(context.Background(), dir, time.Second, deps)
+	if c := doctorCheckByName(t, rep, "dns_resolution"); c.Status != doctorSkip {
+		t.Fatalf("expected skip when lookupHost is nil, got %+v", c)
+	}
+
+	// First host fails, second succeeds -> ok (DNS works overall).
+	deps = okDoctorDeps(now)
+	calls := 0
+	deps.lookupHost = func(_ context.Context, _ string) ([]string, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("temporary failure")
+		}
+		return []string{"192.0.2.5"}, nil
+	}
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	c := doctorCheckByName(t, rep, "dns_resolution")
+	if c.Status != doctorOK || calls != 2 {
+		t.Fatalf("expected ok after fallback host (calls=%d), got %+v", calls, c)
+	}
+	for _, host := range doctorDNSProbeHosts {
+		if strings.Contains(c.Detail, host) {
+			t.Fatalf("dns_resolution detail leaked probe host %q: %s", host, c.Detail)
+		}
+	}
+
+	// All hosts fail with net.DNSError containing private server IP & hostname -> fail, redacted, plain hint.
+	deps = okDoctorDeps(now)
+	deps.lookupHost = func(_ context.Context, host string) ([]string, error) {
+		return nil, &net.DNSError{
+			Err:       "read udp 192.0.2.10:54321->198.51.100.53:53: i/o timeout",
+			Name:      host,
+			Server:    "198.51.100.53:53",
+			IsTimeout: true,
+		}
+	}
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	if rep.OK {
+		t.Fatal("expected overall fail when DNS fails")
+	}
+	c = doctorCheckByName(t, rep, "dns_resolution")
+	if c.Status != doctorFail || c.Hint == "" || !strings.Contains(c.Detail, "timed out") {
+		t.Fatalf("expected dns timeout fail with hint, got %+v", c)
+	}
+	if strings.Contains(c.Hint, "[REDACTED") {
+		t.Fatalf("dns hint unexpectedly redacted: %s", c.Hint)
+	}
+	for _, forbidden := range append([]string{"192.0.2.10", "198.51.100.53"}, doctorDNSProbeHosts...) {
+		if strings.Contains(c.Detail, forbidden) || strings.Contains(c.Hint, forbidden) {
+			t.Fatalf("dns_resolution leaked %q: %+v", forbidden, c)
+		}
+	}
+
+	// Generic error containing IP and hostname is redacted.
+	deps = okDoctorDeps(now)
+	deps.lookupHost = func(_ context.Context, host string) ([]string, error) {
+		return nil, fmt.Errorf("lookup %s on 203.0.113.53:53: connection refused", host)
+	}
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	c = doctorCheckByName(t, rep, "dns_resolution")
+	if c.Status != doctorFail {
+		t.Fatalf("expected fail, got %+v", c)
+	}
+	for _, forbidden := range append([]string{"203.0.113.53"}, doctorDNSProbeHosts...) {
+		if strings.Contains(c.Detail, forbidden) {
+			t.Fatalf("dns_resolution leaked %q: %+v", forbidden, c)
+		}
+	}
+
+	// Empty answer counts as DNS failure.
+	deps = okDoctorDeps(now)
+	deps.lookupHost = func(_ context.Context, _ string) ([]string, error) {
+		return nil, nil
+	}
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	if c := doctorCheckByName(t, rep, "dns_resolution"); c.Status != doctorFail || !strings.Contains(c.Detail, "empty") {
+		t.Fatalf("expected fail on empty DNS answer, got %+v", c)
+	}
+
+	// When a conflicting VPN is warned, the DNS hint points to it.
+	deps = okDoctorDeps(now)
+	deps.checkVPNConflict = func(context.Context, bool) doctorCheck {
+		return doctorCheck{Name: "vpn_conflict", Status: doctorWarn, Detail: "another VPN or proxy interface (tun0) owns the IPv4 default route"}
+	}
+	deps.lookupHost = func(_ context.Context, _ string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	c = doctorCheckByName(t, rep, "dns_resolution")
+	if c.Status != doctorFail || !strings.Contains(c.Hint, "another VPN") {
+		t.Fatalf("expected VPN conflict hint on DNS fail, got %+v", c)
+	}
+
+	// When kill switch is likely active, DNS hint mentions kill switch / meshvpn down.
+	statusBytes, err := json.Marshal(statusReport{
+		State:   statusConnected,
+		Mode:    "tun",
+		PID:     os.Getpid(),
+		Running: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusFilePath(dir), statusBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deps.processAlive = func(int) bool { return true }
+	rep = runDoctor(context.Background(), dir, time.Second, deps)
+	c = doctorCheckByName(t, rep, "dns_resolution")
+	if c.Status != doctorFail || !strings.Contains(c.Hint, "kill switch") {
+		t.Fatalf("expected kill switch hint on DNS fail, got %+v", c)
 	}
 }

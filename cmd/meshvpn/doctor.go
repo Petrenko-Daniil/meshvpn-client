@@ -61,18 +61,22 @@ type doctorReport struct {
 }
 
 type doctorDeps struct {
-	now          func() time.Time
-	health       func(ctx context.Context, a enroll.Authority, timeout time.Duration) (*csync.HealthResponse, error)
-	dialTCP      func(ctx context.Context, addr string) error
-	checkPerms   func(stateDir string) doctorCheck
-	checkTUNPriv func() doctorCheck
-	checkTooling func() doctorCheck
-	processAlive func(pid int) bool
-	rulesFile    string
+	now              func() time.Time
+	health           func(ctx context.Context, a enroll.Authority, timeout time.Duration) (*csync.HealthResponse, error)
+	dialTCP          func(ctx context.Context, addr string) error
+	checkPerms       func(stateDir string) doctorCheck
+	checkTUNPriv     func() doctorCheck
+	checkTooling     func() doctorCheck
+	checkVPNConflict func(ctx context.Context, killSwitchLikely bool) doctorCheck
+	lookupHost       func(ctx context.Context, host string) ([]string, error)
+	processAlive     func(pid int) bool
+	rulesFile        string
 	// goos selects the `up` TUN profile used to validate --rules; empty means
 	// runtime.GOOS. Injected so tests do not depend on the host OS.
 	goos string
 }
+
+var doctorDepsProvider = defaultDoctorDeps
 
 func defaultDoctorDeps() doctorDeps {
 	return doctorDeps{
@@ -91,10 +95,12 @@ func defaultDoctorDeps() doctorDeps {
 			_ = conn.Close()
 			return nil
 		},
-		checkPerms:   checkStateDirPerms,
-		checkTUNPriv: checkTUNAndPrivileges,
-		checkTooling: checkPlatformTooling,
-		processAlive: processAlive,
+		checkPerms:       checkStateDirPerms,
+		checkTUNPriv:     checkTUNAndPrivileges,
+		checkTooling:     checkPlatformTooling,
+		checkVPNConflict: checkVPNConflict,
+		lookupHost:       net.DefaultResolver.LookupHost,
+		processAlive:     processAlive,
 	}
 }
 
@@ -115,7 +121,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--timeout must be positive")
 	}
 	dir := resolveStateDir(*stateDir)
-	deps := defaultDoctorDeps()
+	deps := doctorDepsProvider()
 	deps.rulesFile = *rulesFile
 	rep := runDoctor(context.Background(), dir, *timeout, deps)
 	if *asJSON {
@@ -211,6 +217,16 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	if deps.checkTooling != nil {
 		rep.Checks = append(rep.Checks, deps.checkTooling())
 	}
+
+	vpnConflict := false
+	if deps.checkVPNConflict != nil {
+		vctx, cancel := context.WithTimeout(ctx, timeout)
+		vc := deps.checkVPNConflict(vctx, killSwitchLikely)
+		cancel()
+		vpnConflict = vc.Status == doctorWarn || vc.Status == doctorFail
+		rep.Checks = append(rep.Checks, vc)
+	}
+	rep.Checks = append(rep.Checks, checkDNSResolution(ctx, timeout, killSwitchLikely, vpnConflict, deps, red))
 
 	rep.Checks = append(rep.Checks, authCheck)
 	rep.Checks = append(rep.Checks, checkEntriesReachable(ctx, cfg, timeout, killSwitchLikely, deps, red))
@@ -615,6 +631,98 @@ func checkEntriesReachable(
 			Hint:   hint,
 		}
 	}
+}
+
+var doctorDNSProbeHosts = []string{"example.com", "one.one.one.one"}
+
+func checkDNSResolution(
+	ctx context.Context,
+	timeout time.Duration,
+	killSwitchLikely bool,
+	vpnConflict bool,
+	deps doctorDeps,
+	red *doctorRedactor,
+) doctorCheck {
+	if deps.lookupHost == nil {
+		return doctorCheck{
+			Name:   "dns_resolution",
+			Status: doctorSkip,
+			Detail: "DNS resolution check disabled",
+		}
+	}
+
+	var firstErr string
+	for _, host := range doctorDNSProbeHosts {
+		t0 := deps.now()
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		addrs, err := deps.lookupHost(dctx, host)
+		cancel()
+		rtt := max(time.Duration(0), deps.now().Sub(t0))
+
+		if err == nil && len(addrs) > 0 {
+			return doctorCheck{
+				Name:   "dns_resolution",
+				Status: doctorOK,
+				Detail: fmt.Sprintf("system DNS resolved (rtt=%dms)", rtt.Milliseconds()),
+			}
+		}
+		if firstErr == "" {
+			if err != nil {
+				firstErr = describeDNSError(err, host, red)
+			} else {
+				firstErr = "empty DNS response"
+			}
+		}
+	}
+
+	detail := "system DNS did not resolve any test domain"
+	if firstErr != "" {
+		detail += " (" + firstErr + ")"
+	}
+	hint := "check your internet connection and system DNS settings (for example, reconnect to Wi-Fi/Ethernet, check your resolver service such as systemd-resolved, or switch to a public DNS server)"
+	switch {
+	case killSwitchLikely:
+		hint = "if 'meshvpn up' is running, the kill switch may block direct DNS queries; check 'meshvpn status', or stop the tunnel with 'meshvpn down' if DNS is stuck"
+	case vpnConflict:
+		hint = "another VPN or proxy appears to be active and may have broken DNS; disconnect it and check your internet and DNS settings"
+	}
+	return doctorCheck{
+		Name:   "dns_resolution",
+		Status: doctorFail,
+		Detail: detail,
+		Hint:   hint,
+	}
+}
+
+func describeDNSError(err error, host string, red *doctorRedactor) string {
+	strip := []string{host}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.Name != "" {
+			strip = append(strip, dnsErr.Name)
+		}
+		if dnsErr.Server != "" {
+			strip = append(strip, dnsErr.Server)
+		}
+		switch {
+		case dnsErr.IsTimeout:
+			return "DNS query timed out"
+		case dnsErr.IsNotFound:
+			return "domain not found"
+		case dnsErr.IsTemporary:
+			return "temporary DNS failure"
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "DNS query timed out"
+	}
+	msg := err.Error()
+	for _, s := range strip {
+		if len(s) >= 4 {
+			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		}
+	}
+	return red.clean(msg)
 }
 
 func formatCompactDuration(d time.Duration) string {
