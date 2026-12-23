@@ -40,10 +40,11 @@ func genX25519(t *testing.T) (pub []byte, privB64 string) {
 	return k.PublicKey().Bytes(), base64.StdEncoding.EncodeToString(k.Bytes())
 }
 
-func startAWGProbeHTTPServer(t *testing.T) string {
+func startAWGProbeHTTPServer(t *testing.T, onHello func()) string {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, _ *http.Request) {
+		onHello()
 		_, _ = io.WriteString(w, "hello-over-awg")
 	})
 	mux.HandleFunc("/generate_204", func(w http.ResponseWriter, _ *http.Request) {
@@ -175,7 +176,6 @@ func compileAWG(t *testing.T, port uint16, srvPub []byte, obfs map[string]bundle
 // against an in-process meshbox AWG inbound on loopback: an HTTP fetch and
 // light/deep probes go through the AWG endpoint hop (userspace netstack).
 func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
-	httpPort := startAWGProbeHTTPServer(t)
 	srvPub, srvPriv := genX25519(t)
 
 	lo := loopbackDefaultInterface()
@@ -229,6 +229,13 @@ func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddAWGPeer: %v", err)
 	}
+
+	// The server session of a plain proxied GET is short-lived: without
+	// "Proxy-Connection: keep-alive" the engine's HTTP inbound closes the
+	// upstream connection right after the response. Snapshot the sessions
+	// while the request is in flight, when the session must exist.
+	inFlight := make(chan map[string][]meshbox.SessionInfo, 1)
+	httpPort := startAWGProbeHTTPServer(t, func() { inFlight <- srv.Sessions() })
 
 	// The server endpoint maps its own tunnel address to loopback, so the
 	// HTTP server is reachable inside the tunnel at 10.77.0.1.
@@ -293,8 +300,9 @@ func TestEngineAWGLoopbackHTTPAndProbe(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "hello-over-awg" {
 		t.Fatalf("HTTP response = %d %q, want 200 hello-over-awg", resp.StatusCode, string(body))
 	}
-	if len(srv.Sessions()[userKey]) == 0 {
-		t.Fatalf("expected a server session for %s, got %+v", userKey, srv.Sessions())
+	// The handler sent the snapshot before it wrote the response.
+	if sessions := <-inFlight; len(sessions[userKey]) == 0 {
+		t.Fatalf("expected a server session for %s, got %+v", userKey, sessions)
 	}
 
 	for _, kind := range []path.ProbeKind{path.ProbeLight, path.ProbeDeep} {
