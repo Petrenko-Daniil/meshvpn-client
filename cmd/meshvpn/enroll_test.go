@@ -193,6 +193,11 @@ type cliNoopTimer struct{}
 func (cliNoopTimer) Stop() bool { return false }
 
 func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub crypto.BoxPublicKey) (*httptest.Server, enroll.Authority, func(raw []byte, seq uint64)) {
+	srv, auth, setBundle, _, _ := startCLITLSAuthorityCtrl(t, f, tok, devPub)
+	return srv, auth, setBundle
+}
+
+func startCLITLSAuthorityCtrl(t *testing.T, f *cliTestFixture, tok string, devPub crypto.BoxPublicKey) (*httptest.Server, enroll.Authority, func(raw []byte, seq uint64), func(bool), func() int) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -238,6 +243,8 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub cr
 	var mu sync.Mutex
 	var curRaw []byte
 	var curSeq uint64
+	var notModified bool
+	var bundleReqs int
 
 	writeErr := func(w http.ResponseWriter, status int, code string) {
 		er := &csync.ErrorResponse{Version: 1, Code: code}
@@ -321,8 +328,10 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub cr
 			return
 		}
 		mu.Lock()
+		bundleReqs++
 		raw := bytes.Clone(curRaw)
 		seq := curSeq
+		nm := notModified
 		mu.Unlock()
 		resp := &csync.GetBundleResponse{
 			Version:   1,
@@ -331,6 +340,11 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub cr
 			OpsDigest: bytes.Repeat([]byte{byte(seq % 251)}, 32),
 			Bundle:    raw,
 			Seq:       seq,
+		}
+		if nm {
+			resp.Status = csync.BundleNotModified
+			resp.Bundle = nil
+			resp.Seq = 0
 		}
 		b, _ := resp.Encode()
 		w.WriteHeader(http.StatusOK)
@@ -348,8 +362,19 @@ func startCLITLSAuthority(t *testing.T, f *cliTestFixture, tok string, devPub cr
 		defer mu.Unlock()
 		curRaw = bytes.Clone(raw)
 		curSeq = seq
+		notModified = false
 	}
-	return srv, enroll.Authority{URL: srv.URL, PinKey: hex.EncodeToString(pub)}, setBundle
+	setNotModified := func(v bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		notModified = v
+	}
+	reqCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return bundleReqs
+	}
+	return srv, enroll.Authority{URL: srv.URL, PinKey: hex.EncodeToString(pub)}, setBundle, setNotModified, reqCount
 }
 
 func TestCLIEndToEndKeygenEnrollUpdateAndUpBundle(t *testing.T) {
@@ -598,6 +623,189 @@ func TestCLIEnrollStdinAndRedaction(t *testing.T) {
 	}
 	if strings.Contains(out.String(), badInv.BundleToken) || strings.Contains(errBuf.String(), badInv.BundleToken) {
 		t.Fatal("enroll error leaked bad bundle_token")
+	}
+}
+
+func TestCLIReEnrollReplacesAuthoritiesAndKeepsRollback(t *testing.T) {
+	f := newCLITestFixture(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	var out, errBuf bytes.Buffer
+	if code := dispatch([]string{"keygen", "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("keygen exit=%d stderr=%s", code, errBuf.String())
+	}
+	key, err := enroll.LoadKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok := f.token(t)
+
+	srvA, authA, setA, _, reqsA := startCLITLSAuthorityCtrl(t, f, tok, key.Public)
+	srvB, authB, setB, setNotModB, _ := startCLITLSAuthorityCtrl(t, f, tok, key.Public)
+	srvC, authC, setC, _, _ := startCLITLSAuthorityCtrl(t, f, tok, key.Public)
+	_, authD, setD, _, _ := startCLITLSAuthorityCtrl(t, f, tok, key.Public)
+	_, authE, setE, _, _ := startCLITLSAuthorityCtrl(t, f, tok, key.Public)
+
+	writeInvite := func(name string, auths ...enroll.Authority) string {
+		t.Helper()
+		inv := &enroll.Invite{
+			Version:     enroll.InviteVersion,
+			NetworkID:   hex.EncodeToString(f.netID[:]),
+			DeviceID:    hex.EncodeToString(f.deviceID),
+			BundleToken: tok,
+			Authorities: auths,
+		}
+		raw, err := json.Marshal(inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(t.TempDir(), name+".json")
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	assertAuthorities := func(want ...enroll.Authority) *enroll.State {
+		t.Helper()
+		st, err := enroll.NewStore(stateDir).LoadState()
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if len(st.Authorities) != len(want) {
+			t.Fatalf("authorities len = %d (%+v), want %d (%+v)", len(st.Authorities), st.Authorities, len(want), want)
+		}
+		for i := range want {
+			if st.Authorities[i] != want[i] {
+				t.Fatalf("authorities[%d] = %+v, want %+v", i, st.Authorities[i], want[i])
+			}
+		}
+		return st
+	}
+
+	b1 := f.makeBundle(t, key.Public, 1, 10, false)
+	b2 := f.makeBundle(t, key.Public, 2, 11, false)
+	b2Alt := f.makeBundle(t, key.Public, 2, 99, false)
+	b3 := f.makeBundle(t, key.Public, 3, 12, false)
+	b4 := f.makeBundle(t, key.Public, 4, 13, false)
+
+	// 1. Initial CLI enroll on authority A (seq=1), then update to seq=2.
+	setA(b1, 1)
+	invA := writeInvite("inv-a", authA)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invA, "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("initial enroll exit=%d stderr=%s", code, errBuf.String())
+	}
+	setA(b2, 2)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("bundle update to seq=2 exit=%d stderr=%s", code, errBuf.String())
+	}
+	st2 := assertAuthorities(authA)
+	if st2.Bundle == nil || st2.Bundle.Seq != 2 {
+		t.Fatalf("expected bundle seq=2 after update, got %+v", st2.Bundle)
+	}
+	b2Hash := st2.Bundle.BundleHash
+
+	// 2. Re-enrolling without --force rejects older seq and same-seq substitution,
+	// leaving the previous authority list and active bundle untouched.
+	invBC := writeInvite("inv-bc", authB, authC)
+	setB(b1, 1)
+	setC(b2Alt, 2)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invBC, "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+		t.Fatalf("re-enroll accepted rollback/substitution: stdout=%s", out.String())
+	}
+	stAfterReject := assertAuthorities(authA)
+	if stAfterReject.Bundle == nil || stAfterReject.Bundle.Seq != 2 || stAfterReject.Bundle.BundleHash != b2Hash {
+		t.Fatalf("rejected re-enroll altered bundle state: %+v", stAfterReject.Bundle)
+	}
+
+	// 3. Re-enrolling with BundleNotModified replaces [A] with [B, C] and keeps seq=2.
+	setNotModB(true)
+	aReqsBefore := reqsA()
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invBC, "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("re-enroll (not_modified) exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), tok) || strings.Contains(errBuf.String(), tok) {
+		t.Fatal("re-enroll leaked bundle_token")
+	}
+	if !strings.Contains(out.String(), "status=not_modified") || !strings.Contains(out.String(), "seq=2") || !strings.Contains(out.String(), authB.URL) {
+		t.Fatalf("unexpected re-enroll output: %q", out.String())
+	}
+	stBC := assertAuthorities(authB, authC)
+	if stBC.Bundle == nil || stBC.Bundle.Seq != 2 || stBC.Bundle.BundleHash != b2Hash {
+		t.Fatalf("re-enroll (not_modified) lost rollback state: %+v", stBC.Bundle)
+	}
+
+	// Old authority A is gone; bundle update must still reject rollback on [B, C]
+	// and accept seq=3 without contacting A.
+	srvA.Close()
+	setB(b1, 1)
+	setC(b2Alt, 2)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+		t.Fatalf("bundle update after re-enroll accepted rollback: stdout=%s", out.String())
+	}
+	setB(b3, 3)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("bundle update to seq=3 exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "seq=3") || !strings.Contains(out.String(), authB.URL) {
+		t.Fatalf("unexpected bundle update output: %q", out.String())
+	}
+	if got := reqsA(); got != aReqsBefore {
+		t.Fatalf("old authority A received %d requests after re-enroll", got-aReqsBefore)
+	}
+
+	// 4. Re-enrolling onto a newer bundle (BundleOK seq=4) replaces [B, C] with [D]
+	// and keeps rollback protection at seq=4.
+	setD(b4, 4)
+	invD := writeInvite("inv-d", authD)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invD, "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("re-enroll (updated seq=4) exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "status=updated") || !strings.Contains(out.String(), "seq=4") || !strings.Contains(out.String(), authD.URL) {
+		t.Fatalf("unexpected re-enroll seq=4 output: %q", out.String())
+	}
+	stD := assertAuthorities(authD)
+	if stD.Bundle == nil || stD.Bundle.Seq != 4 {
+		t.Fatalf("expected bundle seq=4 after re-enroll, got %+v", stD.Bundle)
+	}
+	b4Hash := stD.Bundle.BundleHash
+	srvB.Close()
+	srvC.Close()
+	setD(b3, 3)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"bundle", "update", "--state-dir", stateDir}, &out, &errBuf); code == 0 {
+		t.Fatalf("bundle update after seq=4 re-enroll accepted seq=3: stdout=%s", out.String())
+	}
+
+	// 5. Re-enrolling when the new authority returns the exact same bundle (BundleOK
+	// duplicate) replaces [D] with [E] while keeping seq=4 and its hash.
+	setE(b4, 4)
+	invE := writeInvite("inv-e", authE)
+	out.Reset()
+	errBuf.Reset()
+	if code := dispatch([]string{"enroll", invE, "--state-dir", stateDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("re-enroll (duplicate BundleOK) exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "status=not_modified") || !strings.Contains(out.String(), "seq=4") || !strings.Contains(out.String(), authE.URL) {
+		t.Fatalf("unexpected duplicate re-enroll output: %q", out.String())
+	}
+	stE := assertAuthorities(authE)
+	if stE.Bundle == nil || stE.Bundle.Seq != 4 || stE.Bundle.BundleHash != b4Hash {
+		t.Fatalf("duplicate re-enroll lost rollback state: %+v", stE.Bundle)
 	}
 }
 
