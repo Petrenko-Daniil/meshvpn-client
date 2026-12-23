@@ -1046,18 +1046,6 @@ class _ImportBundleScreenState extends State<ImportBundleScreen> {
           ],
         ),
         const SizedBox(height: 6),
-        if (_ipcSource == IpcImportSourceKind.bundleFile) ...[
-          UiActionButton(
-            key: const Key('ipc_import_choose_file_button'),
-            label: s.ipcImportChooseFileAction,
-            primary: false,
-            enabled: !_ipcBusy && !_ipcPickingFile,
-            verticalPadding: 9,
-            fontSize: 12,
-            onPressed: () => unawaited(_pickIpcBundleFile()),
-          ),
-          const SizedBox(height: 8),
-        ],
         GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: activeFocus.requestFocus,
