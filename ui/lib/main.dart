@@ -5,6 +5,7 @@ import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/diagnostics_screen.dart';
 import 'package:meshvpn_ui/enroll_client.dart';
+import 'package:meshvpn_ui/local_api_client.dart';
 import 'package:meshvpn_ui/rules_client.dart';
 import 'package:meshvpn_ui/rules_screen.dart';
 import 'package:meshvpn_ui/explain_client.dart';
@@ -65,9 +66,11 @@ void main(List<String> args) {
 
 /// Root widget for the MeshVPN desktop UI.
 ///
-/// Uses the read-only [CliVpnClient] by default to poll `meshvpn status --json`.
-/// Pass [useFake] (or `--fake` / `--dart-define=MESHVPN_USE_FAKE=true`) to run
-/// with [FakeVpnClient] for demos. Settings are held in memory only.
+/// Uses [LocalApiVpnClient] by default to control and observe the permanent
+/// agent service over the local IPC API (falling back to read-only
+/// [CliVpnClient] only when the API is unavailable or unsupported). Pass
+/// [useFake] (or `--fake` / `--dart-define=MESHVPN_USE_FAKE=true`) to run with
+/// [FakeVpnClient] for demos. Settings are held in memory only.
 class MeshVpnApp extends StatefulWidget {
   const MeshVpnApp({
     super.key,
@@ -81,6 +84,7 @@ class MeshVpnApp extends StatefulWidget {
     this.now,
     this.initiallyExpandedDetails = false,
     this.initialPage = AppPage.status,
+    this.localApiClientFactory,
     this.cliClientFactory,
     this.explainClientFactory,
     this.enrollClientFactory,
@@ -104,6 +108,10 @@ class MeshVpnApp extends StatefulWidget {
 
   /// Starting top-level navigation page.
   final AppPage initialPage;
+
+  /// Optional factory for creating [LocalApiVpnClient] instances when
+  /// settings use the real agent source or change binary path.
+  final VpnClient Function(String binaryPath)? localApiClientFactory;
 
   /// Optional factory for creating [CliVpnClient] instances when settings
   /// switch to the real CLI source or change binary path.
@@ -179,8 +187,11 @@ class _MeshVpnAppState extends State<MeshVpnApp> {
   VpnClient _createClient() {
     return switch (_settings.dataSource) {
       DataSource.fake => FakeVpnClient(),
-      DataSource.cli => widget.cliClientFactory?.call(_settings.binaryPath) ??
-          CliVpnClient(binaryPath: _settings.binaryPath),
+      DataSource.cli => widget.localApiClientFactory != null
+          ? widget.localApiClientFactory!(_settings.binaryPath)
+          : widget.cliClientFactory != null
+              ? widget.cliClientFactory!(_settings.binaryPath)
+              : LocalApiVpnClient(binaryPath: _settings.binaryPath),
     };
   }
 

@@ -11,6 +11,9 @@ import 'package:meshvpn_ui/ui_theme.dart';
 const List<ErrorKind> _troubleshootingKinds = <ErrorKind>[
   ErrorKind.cliMissing,
   ErrorKind.permissionDenied,
+  ErrorKind.apiPermissionDenied,
+  ErrorKind.agentNotRunning,
+  ErrorKind.connectRefused,
   ErrorKind.notEnrolled,
   ErrorKind.staleBundle,
 ];

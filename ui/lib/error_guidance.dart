@@ -3,10 +3,13 @@ import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/ui_theme.dart';
 
 /// Recognised failure categories shown with a next step. Classification is
-/// done on the text the CLI client already reports (`last_error`, `warning`),
-/// so no extra IPC or CLI change is needed.
+/// done on the text reported by the local agent API or CLI client
+/// (`last_error`, `warning`, or control refusal errors).
 enum ErrorKind {
   none,
+  apiPermissionDenied,
+  agentNotRunning,
+  connectRefused,
   cliMissing,
   permissionDenied,
   notEnrolled,
@@ -23,6 +26,26 @@ ErrorKind classifyErrorText(String text) {
   if (lower.isEmpty) {
     return ErrorKind.none;
   }
+  if (lower.contains('meshvpn group') ||
+      lower.contains('localapi: permission denied') ||
+      lower.contains('localapi: unauthorized') ||
+      lower.contains('agent.sock: permission denied') ||
+      lower.contains('not authorized to access the local agent')) {
+    return ErrorKind.apiPermissionDenied;
+  }
+  if (lower.contains('agent is not running') ||
+      lower.contains('agent not running') ||
+      lower.contains('localapi: not running')) {
+    return ErrorKind.agentNotRunning;
+  }
+  if (lower.contains('not enrolled')) {
+    return ErrorKind.notEnrolled;
+  }
+  if (lower.contains('connect refused') ||
+      lower.contains('disconnect refused') ||
+      lower.contains('connection request refused')) {
+    return ErrorKind.connectRefused;
+  }
   if (lower.contains('binary not found') ||
       lower.contains('no such file or directory')) {
     return ErrorKind.cliMissing;
@@ -30,9 +53,6 @@ ErrorKind classifyErrorText(String text) {
   if (lower.contains('permission denied') ||
       lower.contains('access is denied')) {
     return ErrorKind.permissionDenied;
-  }
-  if (lower.contains('not enrolled')) {
-    return ErrorKind.notEnrolled;
   }
   if (lower.contains('soft expiry') || lower.contains('bundle expired')) {
     return ErrorKind.staleBundle;
@@ -59,6 +79,14 @@ extension ErrorGuidanceStrings on AppStrings {
   String errorTitle(ErrorKind kind) {
     return switch (kind) {
       ErrorKind.none => '',
+      ErrorKind.apiPermissionDenied => isRussian
+          ? 'Нет доступа к локальному API агента'
+          : 'Local agent access denied',
+      ErrorKind.agentNotRunning => isRussian
+          ? 'Агент MeshVPN не запущен'
+          : 'MeshVPN agent is not running',
+      ErrorKind.connectRefused =>
+        isRussian ? 'Агент отклонил запрос' : 'Agent refused the request',
       ErrorKind.cliMissing =>
         isRussian ? 'CLI meshvpn не найден' : 'meshvpn CLI not found',
       ErrorKind.permissionDenied =>
@@ -79,6 +107,31 @@ extension ErrorGuidanceStrings on AppStrings {
   String errorNextStep(ErrorKind kind) {
     return switch (kind) {
       ErrorKind.none => '',
+      ErrorKind.apiPermissionDenied => isRussian
+          ? 'У вашей учётной записи нет доступа к API агента MeshVPN. В Linux '
+              'добавьте пользователя в группу meshvpn '
+              '(`sudo usermod -aG meshvpn <user>`) и перезайдите в систему. '
+              'В Windows запустите приложение от пользователя, выполнившего '
+              '`meshvpn service install`, или от имени администратора.'
+          : 'Your account is not allowed to use the MeshVPN agent API. On '
+              'Linux, add your user to the meshvpn group '
+              '(`sudo usermod -aG meshvpn <user>`) and sign out and back in. '
+              'On Windows, run as the user who ran `meshvpn service install` '
+              'or as Administrator.',
+      ErrorKind.agentNotRunning => isRussian
+          ? 'Сначала запустите службу MeshVPN (`sudo systemctl start meshvpn` '
+              'в Linux или службу MeshVPN в Windows). Приложение подключится '
+              'автоматически.'
+          : 'Start the MeshVPN service first (`sudo systemctl start meshvpn` '
+              'on Linux, or start the MeshVPN service on Windows). The app '
+              'reconnects automatically.',
+      ErrorKind.connectRefused => isRussian
+          ? 'Агент отклонил запрос на подключение или отключение. Подождите, '
+              'если выполняется переход или импорт, проверьте регистрацию в '
+              'разделе «Импорт бандла» или посмотрите сообщение выше.'
+          : 'The agent refused the connect or disconnect request. Wait if '
+              'another transition or import is in progress, check enrollment '
+              'in Import bundle, or review the message above.',
       ErrorKind.cliMissing => isRussian
           ? 'Установите бинарник meshvpn или укажите его полный путь в '
               'настройках и нажмите «Применить».'

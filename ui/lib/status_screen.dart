@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:meshvpn_ui/app_strings.dart';
 import 'package:meshvpn_ui/cli_vpn_client.dart';
 import 'package:meshvpn_ui/error_guidance.dart';
+import 'package:meshvpn_ui/local_api_client.dart';
 import 'package:meshvpn_ui/status_glyph.dart';
 import 'package:meshvpn_ui/ui_theme.dart';
 import 'package:meshvpn_ui/vpn_client.dart';
@@ -68,8 +69,11 @@ class _StatusScreenState extends State<StatusScreen> {
         return;
       }
       setState(() {
+        final stateChanged = next.state != _status.state;
         _status = next;
-        _actionError = null;
+        if (stateChanged || next.lastError.isNotEmpty) {
+          _actionError = null;
+        }
       });
     });
   }
@@ -328,6 +332,15 @@ class _StatusScreenState extends State<StatusScreen> {
     }
     if (reason == CliVpnClient.readOnlyReason) {
       return s.readOnlyReason;
+    }
+    if (reason == LocalApiVpnClient.permissionDeniedReason) {
+      return s.apiPermissionDeniedReason;
+    }
+    if (reason == LocalApiVpnClient.agentNotRunningReason) {
+      return s.agentNotRunningReason;
+    }
+    if (reason == LocalApiVpnClient.apiUnsupportedReason) {
+      return s.apiUnsupportedReason;
     }
     return reason;
   }

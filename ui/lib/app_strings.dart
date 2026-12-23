@@ -95,6 +95,23 @@ class AppStrings {
       ? 'Режим только для чтения: подключение и отключение недоступны (без прав администратора).'
       : 'Read-only mode: Connect/Disconnect is disabled (no elevation).';
 
+  String get apiPermissionDeniedReason => isRussian
+      ? 'Нет доступа к локальному API агента. В Linux добавьте пользователя в '
+          'группу meshvpn (`sudo usermod -aG meshvpn <user>`) и перезайдите.'
+      : 'Local agent access denied. On Linux, add your user to the meshvpn '
+          'group and sign in again.';
+
+  String get agentNotRunningReason => isRussian
+      ? 'Агент MeshVPN не запущен. Запустите службу, чтобы подключаться и '
+          'отключаться.'
+      : 'MeshVPN agent is not running. Start the service to connect or '
+          'disconnect.';
+
+  String get apiUnsupportedReason => isRussian
+      ? 'Локальный API агента не поддерживается; показан статус из CLI '
+          '(только чтение).'
+      : 'Local agent API is unsupported; showing read-only CLI status.';
+
   String get detailsTitle => isRussian ? 'Подробности' : 'Details';
   String detailsCount(int count) =>
       isRussian ? '$count полей' : '$count fields';
