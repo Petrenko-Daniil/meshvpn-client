@@ -29,11 +29,14 @@ func upLockPath(stateDir string) string {
 	return filepath.Join(stateDir, upLockFileName)
 }
 
-// acquireUpLock takes the exclusive non-blocking instance lock for `meshvpn up`.
+// acquireUpLock takes the exclusive non-blocking instance lock shared by
+// `meshvpn up` and `meshvpn down`, creating the state directory and the lock
+// file if they are absent: a check that creates nothing would let a first `up`
+// lock the file while `down` removes its kill switch.
 // The kernel drops the lock automatically if the process exits or crashes, so
 // leftovers from a dead process never block recovery via `meshvpn down`.
 func acquireUpLock(stateDir string) (*upLock, error) {
-	f, err := openUpLockFile(upLockPath(stateDir), true)
+	f, err := openUpLockFile(upLockPath(stateDir))
 	if err != nil {
 		return nil, fmt.Errorf("open up lock: %w", err)
 	}
@@ -41,30 +44,6 @@ func acquireUpLock(stateDir string) (*upLock, error) {
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock up state: %w", err)
-	}
-	if !ok {
-		_ = f.Close()
-		return nil, errUpRunning
-	}
-	return &upLock{file: f}, nil
-}
-
-// acquireDownLock checks whether a live `meshvpn up` holds up.lock.
-// If the lock file does not exist it returns (nil, nil), keeping cleanup of
-// leftovers working when no up.lock was created. When acquired, the caller
-// holds the lock until cleanup finishes so a new `up` cannot race with it.
-func acquireDownLock(stateDir string) (*upLock, error) {
-	f, err := openUpLockFile(upLockPath(stateDir), false)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("open up lock: %w", err)
-	}
-	ok, err := tryLockUpFile(f)
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("check up lock: %w", err)
 	}
 	if !ok {
 		_ = f.Close()

@@ -437,13 +437,14 @@ func runDown(args []string, stderr io.Writer, downFn func(context.Context, *sysF
 		return err
 	}
 	stateDirPath := resolveStateDir(*stateDir)
-	lock, err := acquireDownLock(stateDirPath)
+	// Held until the teardown ends, so that no `up` can start meanwhile.
+	lock, err := acquireUpLock(stateDirPath)
 	if err != nil {
 		if !*force {
 			if errors.Is(err, errUpRunning) {
 				return upRunningForDownError(stateDirPath)
 			}
-			return err
+			return fmt.Errorf("%w (nothing was changed; pass --force to tear down without the lock)", err)
 		}
 		if errors.Is(err, errUpRunning) {
 			_, _ = fmt.Fprintf(stderr, "meshvpn down: warning: forcing teardown while meshvpn up is still running\n")

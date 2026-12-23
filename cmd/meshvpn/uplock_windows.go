@@ -12,15 +12,11 @@ import (
 	"meshvpn.local/client/platform/windows/service"
 )
 
-func openUpLockFile(path string, create bool) (*os.File, error) {
-	if create {
-		if err := service.EnsurePrivateDir(filepath.Dir(path)); err != nil {
-			return nil, err
-		}
-		return service.OpenPrivateFile(path)
+func openUpLockFile(path string) (*os.File, error) {
+	if err := service.EnsurePrivateDir(filepath.Dir(path)); err != nil {
+		return nil, err
 	}
-	// LockFileEx with LOCKFILE_EXCLUSIVE_LOCK requires write access on Windows.
-	return os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // fixed name in state dir
+	return service.OpenPrivateFile(path)
 }
 
 func tryLockUpFile(f *os.File) (bool, error) {

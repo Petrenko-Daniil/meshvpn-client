@@ -10,14 +10,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openUpLockFile(path string, create bool) (*os.File, error) {
-	if create {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
-		}
-		return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // fixed name in state dir
+func openUpLockFile(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
-	return os.OpenFile(path, os.O_RDONLY, 0) //nolint:gosec // fixed name in state dir
+	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // fixed name in state dir
 }
 
 func tryLockUpFile(f *os.File) (bool, error) {

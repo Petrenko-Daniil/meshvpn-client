@@ -184,54 +184,111 @@ func TestDownForceBypassesLiveLock(t *testing.T) {
 	}
 }
 
-func TestDownCleansUpLeftovers(t *testing.T) {
-	t.Run("missing up.lock and missing state dir", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "absent")
-		called := false
-		var stderr bytes.Buffer
-		err := runDown([]string{"--state-dir", dir}, &stderr, func(context.Context, *sysFlags) error {
-			called = true
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("runDown failed: %v", err)
-		}
-		if !called {
-			t.Fatal("downFn was not called")
-		}
-		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
-			t.Fatalf("runDown should not create absent state dir, err=%v", statErr)
-		}
-	})
+// expectUpLocked is what a first `up` would meet if it started now.
+func expectUpLocked(dir string) error {
+	lk, err := acquireUpLock(dir)
+	if errors.Is(err, errUpRunning) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	lk.release()
+	return errors.New("a first up could lock the state dir during down")
+}
 
-	t.Run("missing up.lock removes boot kill switch without creating lock", func(t *testing.T) {
-		dir := t.TempDir()
-		ks := filepath.Join(dir, "killswitch.nft")
+// A first `up` that starts while `down` runs must not get the lock, even when
+// there was no lock file or state directory before.
+func TestDownLocksOutConcurrentFirstUp(t *testing.T) {
+	for name, sub := range map[string]string{
+		"missing up.lock":   "",
+		"missing state dir": filepath.Join("absent", "state"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), sub)
+			called := false
+			var stderr bytes.Buffer
+			err := runDown([]string{"--state-dir", dir}, &stderr, func(context.Context, *sysFlags) error {
+				called = true
+				return expectUpLocked(dir)
+			})
+			if err != nil {
+				t.Fatalf("runDown failed: %v", err)
+			}
+			if !called {
+				t.Fatal("downFn was not called")
+			}
+			if runtime.GOOS != "windows" {
+				for p, want := range map[string]os.FileMode{dir: 0o700, upLockPath(dir): 0o600} {
+					if sub == "" && p == dir {
+						continue // made by the test, not by down
+					}
+					st, err := os.Stat(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := st.Mode().Perm(); got != want {
+						t.Errorf("%s mode %v, want %v", p, got, want)
+					}
+				}
+			}
+			lk, err := acquireUpLock(dir)
+			if err != nil {
+				t.Fatalf("expected up.lock free after runDown, got %v", err)
+			}
+			lk.release()
+		})
+	}
+}
+
+func TestDownWithoutUsableLock(t *testing.T) {
+	// A directory in place of the lock file cannot be opened for locking.
+	setup := func(t *testing.T) (dir, ks string) {
+		t.Helper()
+		dir = t.TempDir()
+		if err := os.Mkdir(upLockPath(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ks = filepath.Join(dir, "killswitch.nft")
 		if err := os.WriteFile(ks, []byte("table inet meshvpn_client {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		called := false
+		return dir, ks
+	}
+
+	t.Run("fails closed", func(t *testing.T) {
+		dir, ks := setup(t)
 		var stderr bytes.Buffer
 		err := runDown([]string{"--state-dir", dir}, &stderr, func(context.Context, *sysFlags) error {
-			called = true
+			t.Fatal("downFn must not be called without the lock")
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDown failed: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("err = %v, want a refusal naming --force", err)
 		}
-		if !called {
-			t.Fatal("downFn was not called")
-		}
-		if _, statErr := os.Stat(upLockPath(dir)); !os.IsNotExist(statErr) {
-			t.Fatalf("runDown should not create up.lock when absent, err=%v", statErr)
-		}
-		if hasBootKillSwitchFile() {
-			if _, statErr := os.Stat(ks); !os.IsNotExist(statErr) {
-				t.Fatalf("expected killswitch.nft removed, err=%v", statErr)
-			}
+		if _, statErr := os.Stat(ks); statErr != nil {
+			t.Fatalf("killswitch.nft must remain: %v", statErr)
 		}
 	})
 
+	t.Run("force proceeds", func(t *testing.T) {
+		dir, _ := setup(t)
+		called := false
+		var stderr bytes.Buffer
+		err := runDown([]string{"--state-dir", dir, "--force"}, &stderr, func(context.Context, *sysFlags) error {
+			called = true
+			return nil
+		})
+		if err != nil || !called {
+			t.Fatalf("called=%v err=%v", called, err)
+		}
+		if !strings.Contains(stderr.String(), "ignoring up lock check error") {
+			t.Fatalf("expected warning, got %q", stderr.String())
+		}
+	})
+}
+
+func TestDownCleansUpLeftovers(t *testing.T) {
 	t.Run("released up.lock cleans up and holds lock during teardown", func(t *testing.T) {
 		dir := t.TempDir()
 		ks := filepath.Join(dir, "killswitch.nft")
