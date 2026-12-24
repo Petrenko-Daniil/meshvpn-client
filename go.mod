@@ -3,13 +3,6 @@ module meshvpn.local/client
 go 1.27.5
 
 require (
-	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
-	github.com/sagernet/sing-box v1.14.9
-	golang.org/x/net v0.64.0
-	golang.org/x/sys v0.51.0
-)
-
-require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/ajg/form v1.5.1 // indirect
@@ -135,7 +128,6 @@ require (
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db // indirect
 	github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496 // indirect
-	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20261207105222-acdb2783a594 // indirect
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e // indirect
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
@@ -183,6 +175,11 @@ require (
 )
 
 require (
+	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
+	github.com/sagernet/sing-box v1.14.9
+	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc
+	golang.org/x/net v0.64.0
+	golang.org/x/sys v0.51.0
 	meshvpn.local/core v0.0.0
 	meshvpn.local/engine v0.0.0
 	meshvpn.local/spec v0.0.0
