@@ -187,10 +187,13 @@ func validateStrictStateDir(dir string) error {
 	if dir == "" {
 		return errors.New("service: state directory path is empty")
 	}
-	if strings.HasPrefix(dir, `\\`) {
+	if strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, `//`) {
 		return fmt.Errorf("service: state dir %q must not be a UNC or device path", dir)
 	}
 	clean := normalizeWindowsPath(dir)
+	if strings.HasPrefix(clean, `\\`) {
+		return fmt.Errorf("service: state dir %q must not be a UNC or device path", dir)
+	}
 	if !filepath.IsAbs(clean) {
 		return fmt.Errorf("service: state dir %q must be an absolute path", dir)
 	}
@@ -515,6 +518,9 @@ func ensureBFEDependency(s *mgr.Service) (bool, error) {
 // If configuring recovery fails, the newly created service is deleted so no
 // half-configured service without auto-restart is left behind.
 func Install(c Config) error {
+	if err := validateConfig(c); err != nil {
+		return err
+	}
 	policy := DefaultRecoveryPolicy()
 	actions, err := mgrRecoveryActions(policy)
 	if err != nil {
@@ -655,9 +661,14 @@ func waitState(s *mgr.Service, done func(svc.State) bool, timeout time.Duration)
 func Run(name string, run func(stop <-chan struct{}) error) error {
 	return RunWithReason(name, func(stop <-chan StopReason) error {
 		ch := make(chan struct{})
+		done := make(chan struct{})
+		defer close(done)
 		go func() {
-			<-stop
-			close(ch)
+			select {
+			case <-stop:
+				close(ch)
+			case <-done:
+			}
 		}()
 		return run(ch)
 	})

@@ -150,6 +150,28 @@ func TestEncodeDependenciesBlock(t *testing.T) {
 	}
 }
 
+func TestValidateConfig(t *testing.T) {
+	valid := Config{
+		Name: DefaultName,
+		Exe:  `C:\Program Files\MeshVPN\meshvpn.exe`,
+		Args: []string{"up", "--lan", "auto"},
+	}
+	if err := validateConfig(valid); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	for name, bad := range map[string]Config{
+		"empty_name": {Exe: valid.Exe},
+		"nul_name":   {Name: "Mesh\x00VPN", Exe: valid.Exe},
+		"empty_exe":  {Name: valid.Name},
+		"nul_exe":    {Name: valid.Name, Exe: "mesh\x00.exe"},
+		"nul_arg":    {Name: valid.Name, Exe: valid.Exe, Args: []string{"up", "--tun\x00"}},
+	} {
+		if err := validateConfig(bad); err == nil {
+			t.Errorf("validateConfig(%s) = nil, want error", name)
+		}
+	}
+}
+
 var errTestSentinel = &sentinelErr{"boom"}
 
 type sentinelErr struct{ msg string }
