@@ -40,11 +40,12 @@ func parse(a *windows.IpAdapterAddresses) []Interface {
 	var out []Interface
 	for ; a != nil; a = a.Next {
 		i := Interface{
-			Name:   windows.UTF16PtrToString(a.FriendlyName),
-			Index:  int(a.IfIndex),
-			LUID:   a.Luid,
-			Up:     a.OperStatus == windows.IfOperStatusUp,
-			Metric: a.Ipv4Metric,
+			Name:     windows.UTF16PtrToString(a.FriendlyName),
+			Index:    int(a.IfIndex),
+			LUID:     a.Luid,
+			Up:       a.OperStatus == windows.IfOperStatusUp,
+			Loopback: a.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK,
+			Metric:   a.Ipv4Metric,
 		}
 		for g := a.FirstGatewayAddress; g != nil; g = g.Next {
 			if g.Address.Sockaddr == nil {
@@ -55,9 +56,36 @@ func parse(a *windows.IpAdapterAddresses) []Interface {
 				continue
 			}
 			if v4, ok := sa.(*syscall.SockaddrInet4); ok {
-				i.Gateway = netip.AddrFrom4(v4.Addr)
+				addr := netip.AddrFrom4(v4.Addr)
+				if addr.IsUnspecified() || addr.IsLoopback() {
+					continue
+				}
+				i.Gateway = addr
 				break
 			}
+		}
+		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
+			if u.Address.Sockaddr == nil {
+				continue
+			}
+			sa, err := u.Address.Sockaddr.Sockaddr()
+			if err != nil {
+				continue
+			}
+			var addr netip.Addr
+			switch v := sa.(type) {
+			case *syscall.SockaddrInet4:
+				addr = netip.AddrFrom4(v.Addr)
+			case *syscall.SockaddrInet6:
+				addr = netip.AddrFrom16(v.Addr)
+			default:
+				continue
+			}
+			bits := int(u.OnLinkPrefixLength)
+			if bits < 0 || bits > addr.BitLen() {
+				continue
+			}
+			i.Prefixes = append(i.Prefixes, netip.PrefixFrom(addr, bits).Masked())
 		}
 		out = append(out, i)
 	}

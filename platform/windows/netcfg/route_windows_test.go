@@ -3,11 +3,15 @@
 package netcfg
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"meshvpn.local/client/platform/linux/sysexec"
 )
 
 func TestRouteRowAndNotFound(t *testing.T) {
@@ -42,5 +46,20 @@ func TestRouteRowAndNotFound(t *testing.T) {
 	}
 	if isWindowsNotFound(windows.ERROR_ACCESS_DENIED) {
 		t.Fatal("ERROR_ACCESS_DENIED treated as absent")
+	}
+	if !isExecRunner(sysexec.Exec{}) {
+		t.Fatal("sysexec.Exec value not recognized")
+	}
+	if !isExecRunner(&sysexec.Exec{}) {
+		t.Fatal("*sysexec.Exec pointer not recognized")
+	}
+	var nilExec *sysexec.Exec
+	if isExecRunner(nilExec) || isExecRunner(&sysexec.Fake{}) {
+		t.Fatal("nil *sysexec.Exec or Fake recognized as Exec")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := deleteRouteNative(ctx, r); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled deleteRouteNative = %v, want context.Canceled", err)
 	}
 }

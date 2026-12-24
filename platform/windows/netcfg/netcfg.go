@@ -71,7 +71,7 @@ func DeleteRoute(ctx context.Context, run sysexec.Runner, r Route) error {
 		return err
 	}
 	if isExecRunner(run) {
-		return deleteRouteNative(r)
+		return deleteRouteNative(ctx, r)
 	}
 	out, err := run.Run(ctx, "", "netsh", r.args("delete")...)
 	if err != nil {
@@ -132,7 +132,7 @@ func notFound(stdout string, err error) bool {
 // registration, no reachability check: the resolver answers only through
 // the tunnel).
 func SetDNS(ctx context.Context, run sysexec.Runner, ifIndex int, addr netip.Addr) error {
-	if !addr.Is4() || ifIndex <= 0 {
+	if !addr.Is4() || addr.IsUnspecified() || ifIndex <= 0 {
 		return fmt.Errorf("netcfg: invalid DNS %v on interface %d", addr, ifIndex)
 	}
 	_, err := run.Run(ctx, "", "netsh", "interface", "ipv4", "set", "dnsservers",
@@ -170,22 +170,25 @@ func FlushDNS(ctx context.Context, run sysexec.Runner) error {
 
 // Interface is one network adapter.
 type Interface struct {
-	Name    string // friendly name (the wintun adapter name for the TUN)
-	Index   int    // IPv4 interface index
-	LUID    uint64
-	Up      bool
-	Gateway netip.Addr // first IPv4 gateway, if any
-	Metric  uint32     // IPv4 interface metric
+	Name     string // friendly name (the wintun adapter name for the TUN)
+	Index    int    // IPv4 interface index
+	LUID     uint64
+	Up       bool
+	Loopback bool
+	Gateway  netip.Addr     // first IPv4 gateway, if any
+	Metric   uint32         // IPv4 interface metric
+	Prefixes []netip.Prefix // unicast IP prefixes assigned to the adapter
 }
 
 // DefaultGateway picks the IPv4 default gateway the host uses outside the
 // TUN: the operational adapter with an IPv4 gateway and the lowest metric,
-// ignoring the adapter named tun.
+// ignoring loopback adapters and the adapter named tun.
 func DefaultGateway(ifs []Interface, tun string) (Interface, error) {
 	var best Interface
 	found := false
 	for _, i := range ifs {
-		if i.Name == tun || !i.Up || !i.Gateway.Is4() || i.Gateway.IsUnspecified() || i.Index <= 0 {
+		if strings.EqualFold(i.Name, tun) || i.Loopback || !i.Up ||
+			!i.Gateway.Is4() || i.Gateway.IsUnspecified() || i.Gateway.IsLoopback() || i.Index <= 0 {
 			continue
 		}
 		if !found || i.Metric < best.Metric {
@@ -196,6 +199,19 @@ func DefaultGateway(ifs []Interface, tun string) (Interface, error) {
 		return Interface{}, errors.New("netcfg: no IPv4 default gateway outside the TUN")
 	}
 	return best, nil
+}
+
+// LocalLAN returns the masked private and link-local prefixes of all
+// operational non-loopback adapters outside tun, sorted and deduplicated.
+func LocalLAN(ifs []Interface, tun string) []netip.Prefix {
+	var addrs []netip.Prefix
+	for _, i := range ifs {
+		if i.Loopback || !i.Up || (tun != "" && strings.EqualFold(i.Name, tun)) {
+			continue
+		}
+		addrs = append(addrs, i.Prefixes...)
+	}
+	return platform.LocalLAN(addrs)
 }
 
 // CurrentGateway returns the active IPv4 default gateway outside tun as a
@@ -214,10 +230,10 @@ func CurrentGateway(ifs []Interface, tun string) platform.Gateway {
 	}
 }
 
-// Find returns the adapter with the given friendly name.
+// Find returns the adapter with the given friendly name (case-insensitive).
 func Find(ifs []Interface, name string) (Interface, error) {
 	for _, i := range ifs {
-		if i.Name == name {
+		if strings.EqualFold(i.Name, name) {
 			return i, nil
 		}
 	}
