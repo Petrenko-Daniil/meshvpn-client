@@ -167,6 +167,7 @@ func (s *Session) Lock(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = false
+	s.tun = netcfg.Interface{}
 	if err := s.Config.Validate(); err != nil {
 		return err
 	}
@@ -229,13 +230,17 @@ func (s *Session) Attach(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ks := c.KillSwitch(tun.LUID)
+	if _, err := wfp.Plan(ks); err != nil {
+		return err
+	}
 	// Recorded before any is added: a crash half-way still leaves a full
 	// list for Down (including routes kept from an earlier partial Attach).
 	persisted := mergeUniqueRoutes(slices.Clone(s.routes), routes)
 	if err := saveState(c.StateFile, state{Routes: persisted}); err != nil {
 		return err
 	}
-	if err := s.Firewall.Apply(c.KillSwitch(tun.LUID)); err != nil {
+	if err := s.Firewall.Apply(ks); err != nil {
 		return err
 	}
 	s.tun = tun
@@ -271,10 +276,14 @@ func (s *Session) AllowEndpoints(ctx context.Context, eps []wfp.Endpoint) error 
 	if s.closed {
 		return nil
 	}
-	if err := s.applyEndpointsLocked(ctx, unionEndpoints(s.Config.Endpoints, eps)); err != nil {
-		return err
+	next := slices.Clone(eps)
+	union := unionEndpoints(s.Config.Endpoints, next)
+	if len(union) > len(s.Config.Endpoints) {
+		if err := s.applyEndpointsLocked(ctx, union); err != nil {
+			return err
+		}
 	}
-	return s.applyEndpointsLocked(ctx, eps)
+	return s.applyEndpointsLocked(ctx, next)
 }
 
 func unionEndpoints(a, b []wfp.Endpoint) []wfp.Endpoint {
@@ -290,7 +299,7 @@ func unionEndpoints(a, b []wfp.Endpoint) []wfp.Endpoint {
 // applyEndpointsLocked sets the admitted endpoints to eps. s.mu is held.
 func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) error {
 	prev := s.Config.Endpoints
-	s.Config.Endpoints = eps
+	s.Config.Endpoints = slices.Clone(eps)
 	if err := s.Config.Validate(); err != nil {
 		s.Config.Endpoints = prev
 		return err
@@ -312,16 +321,22 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 		s.Config.Endpoints = prev
 		return err
 	}
+	ks := s.Config.KillSwitch(tun.LUID)
+	if _, err := wfp.Plan(ks); err != nil {
+		s.Config.Endpoints = prev
+		return err
+	}
 	// Recorded before anything changes: a crash half-way leaves a list that
 	// covers the old, the added and the not yet deleted routes.
 	if err := saveState(s.Config.StateFile, state{Routes: mergeUniqueRoutes(slices.Clone(s.routes), planned)}); err != nil {
 		s.Config.Endpoints = prev
 		return err
 	}
-	if err := s.Firewall.Apply(s.Config.KillSwitch(tun.LUID)); err != nil {
+	if err := s.Firewall.Apply(ks); err != nil {
 		s.Config.Endpoints = prev
 		return err
 	}
+	s.tun = tun
 	// Host routes for new entries go in before anything is removed.
 	for _, r := range planned {
 		if slices.Contains(s.routes, r) {
@@ -334,9 +349,8 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 	}
 	var errs []error
 	var remaining []netcfg.Route
-	hosts := endpointHostAddrs(eps)
 	for _, r := range s.routes {
-		if r.Prefix.Bits() == 32 && !slices.Contains(hosts, r.Prefix.Addr()) {
+		if r.Prefix.Bits() == 32 && !slices.Contains(planned, r) {
 			if err := netcfg.DeleteRoute(ctx, s.Runner, r); err != nil {
 				errs = append(errs, err)
 				remaining = append(remaining, r)
@@ -434,6 +448,7 @@ func (s *Session) Detach(ctx context.Context) error {
 	var errs []error
 	if s.tun.Index > 0 {
 		errs = append(errs, netcfg.ClearDNS(ctx, s.Runner, s.tun.Index))
+		s.tun = netcfg.Interface{}
 	}
 	// Reverse order: the split routes into the TUN go before the host
 	// routes that keep the entries reachable.

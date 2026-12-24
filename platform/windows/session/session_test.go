@@ -771,3 +771,15 @@ func TestRecoverMetricFailureStillAppliesDNS(t *testing.T) {
 		t.Fatalf("DNS/flush skipped after metric failure:\n%s", joined)
 	}
 }
+
+func TestAttachInvalidWFPPlanDoesNotWriteState(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	s.Config.App = "" // invalid for wfp.Plan
+	if err := s.Attach(context.Background()); err == nil {
+		t.Fatal("expected Attach error for empty App")
+	}
+	if _, err := os.Stat(s.Config.StateFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file written despite invalid WFP plan: %v", err)
+	}
+}
