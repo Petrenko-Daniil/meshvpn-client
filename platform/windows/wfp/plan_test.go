@@ -214,4 +214,60 @@ func TestPlanRejects(t *testing.T) {
 	if !found {
 		t.Fatalf("expected IPv4-mapped /120 LAN prefix normalized to %s, got:\n%s", want, Render(fs))
 	}
+	for _, addr := range []string{"0.0.0.0", "::", "::ffff:0.0.0.0"} {
+		c = base()
+		c.Endpoints = []Endpoint{{Addr: netip.MustParseAddr(addr), Port: 443, Proto: "tcp"}}
+		if _, err := Plan(c); err == nil {
+			t.Errorf("unspecified endpoint %s accepted", addr)
+		}
+	}
+}
+
+func TestPlanNormalizesEndpointsAndLAN(t *testing.T) {
+	c := Config{
+		App:        app,
+		IPv6Tunnel: true,
+		Endpoints: []Endpoint{
+			{Addr: netip.MustParseAddr("192.0.2.10"), Port: 443, Proto: "tcp"},
+			{Addr: netip.MustParseAddr("::ffff:192.0.2.10"), Port: 443, Proto: "tcp"},
+			{Addr: netip.MustParseAddr("fe80::1%eth0"), Port: 8443, Proto: "udp"},
+			{Addr: netip.MustParseAddr("fe80::1"), Port: 8443, Proto: "udp"},
+		},
+		LAN: []netip.Prefix{
+			netip.MustParsePrefix("192.168.1.128/25"),
+			netip.MustParsePrefix("192.168.1.5/24"),
+			netip.MustParsePrefix("::ffff:192.168.1.0/120"),
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("fd00:1::/48"),
+			netip.MustParsePrefix("fd00::/16"),
+		},
+	}
+	fs, err := Plan(c)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	var epCount int
+	for _, f := range fs {
+		if strings.HasPrefix(f.Name, "endpoint ") {
+			epCount++
+			if strings.Contains(f.Name, "%") {
+				t.Errorf("zone leaked into endpoint filter name: %s", f.Name)
+			}
+		}
+		if f.Name == "lan" && f.Layer == ConnectV4 {
+			if len(f.Conditions) != 2 ||
+				f.Conditions[0].Prefix != netip.MustParsePrefix("10.0.0.0/8") ||
+				f.Conditions[1].Prefix != netip.MustParsePrefix("192.168.1.0/24") {
+				t.Errorf("unexpected v4 LAN conditions: %v", f.Conditions)
+			}
+		}
+		if f.Name == "lan" && f.Layer == ConnectV6 {
+			if len(f.Conditions) != 1 || f.Conditions[0].Prefix != netip.MustParsePrefix("fd00::/16") {
+				t.Errorf("unexpected v6 LAN conditions: %v", f.Conditions)
+			}
+		}
+	}
+	if epCount != 2 {
+		t.Fatalf("endpoint filter count = %d, want 2:\n%s", epCount, Render(fs))
+	}
 }
