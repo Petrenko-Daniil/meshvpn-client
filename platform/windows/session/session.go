@@ -73,6 +73,12 @@ type Config struct {
 	App       string
 	Endpoints []wfp.Endpoint
 	LAN       []netip.Prefix
+	// AutoLAN recomputes the LAN allow-list from operational non-loopback
+	// adapters at Lock, during Recover, and on RefreshLAN.
+	AutoLAN bool
+	// ExtraLAN is allowed in addition to LAN and, with AutoLAN, kept
+	// through recalculation (subnets not assigned to local adapters).
+	ExtraLAN []netip.Prefix
 	// InboundReplies keeps connections opened from outside working.
 	InboundReplies bool
 	// IPv6Tunnel is false for the IPv6 block (the only mode while paths
@@ -123,7 +129,7 @@ func (c Config) KillSwitch(luid uint64) wfp.Config {
 		App:            c.App,
 		Endpoints:      c.Endpoints,
 		TUNLUID:        luid,
-		LAN:            c.LAN,
+		LAN:            slices.Concat(c.LAN, c.ExtraLAN),
 		InboundReplies: c.InboundReplies,
 		IPv6Tunnel:     c.IPv6Tunnel,
 		MonitorApp:     c.MonitorApp,
@@ -137,10 +143,12 @@ type Session struct {
 	Interfaces Interfaces
 	Config     Config
 
-	mu     sync.Mutex       // serializes Lock, Attach, Recover, AllowEndpoints, Detach, Unlock
-	closed bool             // set by Detach / Unlock: late changes are dropped
-	tun    netcfg.Interface // set by Attach / Recover
-	routes []netcfg.Route   // added by Attach / Recover, in order
+	mu      sync.Mutex       // serializes Lock, Attach, Recover, AllowEndpoints, RefreshLAN, UpdateLAN, Detach, Unlock
+	closed  bool             // set by Detach / Unlock: late changes are dropped
+	tun     netcfg.Interface // set by Attach / Recover
+	routes  []netcfg.Route   // added by Attach / Recover, in order
+	lastLAN []netip.Prefix   // active LAN prefixes when hasLAN is true
+	hasLAN  bool
 }
 
 var _ platform.Session = (*Session)(nil)
@@ -171,7 +179,37 @@ func (s *Session) Lock(context.Context) error {
 	if err := s.Config.Validate(); err != nil {
 		return err
 	}
-	return s.Firewall.Apply(s.Config.KillSwitch(0))
+	ks := s.Config.KillSwitch(0)
+	detected := platform.LocalLAN(s.Config.LAN)
+	if s.Config.AutoLAN && len(s.Config.LAN) == 0 && s.Interfaces != nil {
+		if ifs, err := s.Interfaces(); err == nil {
+			detected = netcfg.LocalLAN(ifs, s.Config.TUN)
+			ks.LAN = s.withExtraLAN(detected)
+		}
+	}
+	if err := s.Firewall.Apply(ks); err != nil {
+		return err
+	}
+	if s.Config.AutoLAN {
+		s.lastLAN = s.withExtraLAN(detected)
+		s.hasLAN = true
+	} else {
+		s.lastLAN = nil
+		s.hasLAN = false
+	}
+	return nil
+}
+
+func (s *Session) withExtraLAN(detected []netip.Prefix) []netip.Prefix {
+	return slices.Concat(detected, s.Config.ExtraLAN)
+}
+
+func (s *Session) killSwitchLocked(luid uint64) wfp.Config {
+	ks := s.Config.KillSwitch(luid)
+	if s.hasLAN {
+		ks.LAN = slices.Clone(s.lastLAN)
+	}
+	return ks
 }
 
 func endpointHostAddrs(eps []wfp.Endpoint) []netip.Addr {
@@ -230,7 +268,7 @@ func (s *Session) Attach(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ks := c.KillSwitch(tun.LUID)
+	ks := s.killSwitchLocked(tun.LUID)
 	if _, err := wfp.Plan(ks); err != nil {
 		return err
 	}
@@ -305,7 +343,7 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 		return err
 	}
 	if s.tun.Index == 0 {
-		if err := s.Firewall.Apply(s.Config.KillSwitch(0)); err != nil {
+		if err := s.Firewall.Apply(s.killSwitchLocked(0)); err != nil {
 			s.Config.Endpoints = prev
 			return err
 		}
@@ -321,7 +359,7 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 		s.Config.Endpoints = prev
 		return err
 	}
-	ks := s.Config.KillSwitch(tun.LUID)
+	ks := s.killSwitchLocked(tun.LUID)
 	if _, err := wfp.Plan(ks); err != nil {
 		s.Config.Endpoints = prev
 		return err
@@ -364,9 +402,58 @@ func (s *Session) applyEndpointsLocked(ctx context.Context, eps []wfp.Endpoint) 
 	return errors.Join(errs...)
 }
 
+// RefreshLAN recomputes LocalLAN from operational adapters and atomically
+// re-applies the WFP kill switch when the LAN allow-list changed. After Detach
+// or Unlock it is a no-op.
+func (s *Session) RefreshLAN(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ifs, err := s.Interfaces()
+	if err != nil {
+		return fmt.Errorf("session: refresh lan: %w", err)
+	}
+	lan := s.withExtraLAN(netcfg.LocalLAN(ifs, s.Config.TUN))
+	if s.hasLAN && slices.Equal(lan, s.lastLAN) {
+		return nil
+	}
+	return s.updateLANLocked(lan)
+}
+
+// UpdateLAN atomically updates the LAN allow-list in the WFP kill switch.
+// After Detach or Unlock it is a no-op.
+func (s *Session) UpdateLAN(ctx context.Context, lan []netip.Prefix) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.updateLANLocked(lan)
+}
+
+func (s *Session) updateLANLocked(lan []netip.Prefix) error {
+	ks := s.killSwitchLocked(s.tun.LUID)
+	ks.LAN = slices.Clone(lan)
+	if err := s.Firewall.Apply(ks); err != nil {
+		return err
+	}
+	s.lastLAN = slices.Clone(lan)
+	s.hasLAN = true
+	return nil
+}
+
 // Recover re-installs server bypass routes, split default routes, TUN metric,
 // and DNS after a default gateway change or sleep/resume without removing or
-// weakening the WFP kill switch.
+// weakening the WFP kill switch. When Config.AutoLAN is true, it also updates
+// the WFP LAN allow-list from the current operational adapters if it changed.
 //
 // New routes are persisted in a union with prior routes and added BEFORE
 // stale routes are deleted so there is no window without a bypass route (nor
@@ -398,9 +485,23 @@ func (s *Session) Recover(ctx context.Context) error {
 	if err := saveState(c.StateFile, state{Routes: persisted}); err != nil {
 		return err
 	}
-	if tun.LUID != s.tun.LUID {
-		if err := s.Firewall.Apply(c.KillSwitch(tun.LUID)); err != nil {
+	var nextLAN []netip.Prefix
+	lanChanged := false
+	if c.AutoLAN {
+		nextLAN = s.withExtraLAN(netcfg.LocalLAN(ifs, c.TUN))
+		lanChanged = !s.hasLAN || !slices.Equal(nextLAN, s.lastLAN)
+	}
+	if tun.LUID != s.tun.LUID || lanChanged {
+		ks := s.killSwitchLocked(tun.LUID)
+		if lanChanged {
+			ks.LAN = nextLAN
+		}
+		if err := s.Firewall.Apply(ks); err != nil {
 			return err
+		}
+		if lanChanged {
+			s.lastLAN = nextLAN
+			s.hasLAN = true
 		}
 	}
 	s.tun = tun
