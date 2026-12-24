@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -680,5 +681,187 @@ func TestRunnerStopDuringStartRuntimeStartAndShutdownError(t *testing.T) {
 	}
 	if st := r.Status(); st.Running || st.State != stateError || st.LastError != "shutdown boom" {
 		t.Fatalf("status after failed start+shutdown = %+v, want error", st)
+	}
+}
+
+// TestDeriveState exercises deriveState directly: it decides what state the
+// Android UI shows the user (connected/connecting/degraded/no_path), so every
+// branch gets its own case rather than relying on incidental coverage from
+// lifecycle tests (which only ever exercise the single-healthy-verified-path
+// case).
+func TestDeriveState(t *testing.T) {
+	cases := []struct {
+		name      string
+		infos     []path.Info
+		primary   path.PathID
+		wantState string
+		wantPath  string
+	}{
+		{
+			name:      "no paths at all",
+			infos:     nil,
+			primary:   "p1",
+			wantState: stateNoPath,
+			wantPath:  "",
+		},
+		{
+			name: "primary healthy and verified",
+			infos: []path.Info{
+				{Path: "p1", State: path.Healthy, Verified: true},
+			},
+			primary:   "p1",
+			wantState: stateConnected,
+			wantPath:  "p1",
+		},
+		{
+			name: "primary healthy but not yet verified",
+			infos: []path.Info{
+				{Path: "p1", State: path.Healthy, Verified: false},
+			},
+			primary:   "p1",
+			wantState: stateConnecting,
+			wantPath:  "p1",
+		},
+		{
+			name: "primary suspect",
+			infos: []path.Info{
+				{Path: "p1", State: path.Suspect, Verified: true},
+			},
+			primary:   "p1",
+			wantState: stateDegraded,
+			wantPath:  "p1",
+		},
+		{
+			name: "primary recovering",
+			infos: []path.Info{
+				{Path: "p1", State: path.Recovering, Verified: true},
+			},
+			primary:   "p1",
+			wantState: stateDegraded,
+			wantPath:  "p1",
+		},
+		{
+			name: "primary failed, falls back to a healthy verified candidate",
+			infos: []path.Info{
+				{Path: "p1", State: path.Failed, Verified: true},
+				{Path: "p2", State: path.Healthy, Verified: true},
+			},
+			primary:   "p1",
+			wantState: stateConnected,
+			wantPath:  "p2",
+		},
+		{
+			name: "primary failed, only an unverified healthy candidate remains",
+			infos: []path.Info{
+				{Path: "p1", State: path.Failed, Verified: true},
+				{Path: "p2", State: path.Healthy, Verified: false},
+			},
+			primary:   "p1",
+			wantState: stateConnecting,
+			wantPath:  "p2",
+		},
+		{
+			name: "primary failed, every candidate failed",
+			infos: []path.Info{
+				{Path: "p1", State: path.Failed, Verified: true},
+				{Path: "p2", State: path.Failed, Verified: false},
+			},
+			primary:   "p1",
+			wantState: stateNoPath,
+			wantPath:  "",
+		},
+		{
+			name: "primary id unknown falls straight to best candidate",
+			infos: []path.Info{
+				{Path: "p2", State: path.Healthy, Verified: true},
+			},
+			primary:   "missing",
+			wantState: stateConnected,
+			wantPath:  "p2",
+		},
+		{
+			name: "verified suspect candidate preferred over unverified healthy one",
+			infos: []path.Info{
+				{Path: "p1", State: path.Suspect, Verified: true},
+				{Path: "p2", State: path.Healthy, Verified: false},
+			},
+			primary:   "missing",
+			wantState: stateDegraded,
+			wantPath:  "p1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotState, gotPath, _ := deriveState(tc.infos, tc.primary)
+			if gotState != tc.wantState || gotPath != tc.wantPath {
+				t.Fatalf("deriveState() = (%q, %q), want (%q, %q)", gotState, gotPath, tc.wantState, tc.wantPath)
+			}
+		})
+	}
+}
+
+// TestSanitizeErr checks the two transformations that keep Status.LastError
+// a single short line safe to surface in the Android UI: newlines/repeated
+// whitespace collapsed, and a hard cap at maxErrLen.
+func TestSanitizeErr(t *testing.T) {
+	if got := sanitizeErr(nil); got != "" {
+		t.Fatalf("sanitizeErr(nil) = %q, want empty", got)
+	}
+	if got := sanitizeErr(errors.New("line one\n  line   two")); got != "line one line two" {
+		t.Fatalf("sanitizeErr whitespace collapse = %q", got)
+	}
+	long := errors.New(strings.Repeat("x", maxErrLen+100))
+	got := sanitizeErr(long)
+	if len(got) != maxErrLen {
+		t.Fatalf("sanitizeErr length = %d, want %d", len(got), maxErrLen)
+	}
+}
+
+// TestRunnerPathMetaExitEqualsEntry checks that a path whose Exit equals its
+// Entry (a direct, non-split path) is reported with an empty Exit in Status,
+// matching the blanking done when building the paths map in Start.
+func TestRunnerPathMetaExitEqualsEntry(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+
+	direct := &pathconf.File{
+		Version: pathconf.Version,
+		Probe:   pathconf.Probe{Target: "192.0.2.1:80"},
+		Paths: []pathconf.Entry{
+			{
+				ID:        "p1",
+				Entry:     "entry-1",
+				Exit:      "entry-1",
+				Transport: "direct",
+				Outbound:  json.RawMessage(`{"type":"direct","tag":"x"}`),
+			},
+		},
+	}
+
+	rt := &fakeRuntime{}
+	snap := &fakeStatus{
+		primary: "p1",
+		snap: agent.Snapshot{
+			Paths: []path.Info{{Path: "p1", Verified: true, State: path.Healthy}},
+		},
+	}
+
+	r := NewRunner()
+	r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+		return &loadedConfig{file: direct}, nil
+	}
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		return rt, snap, nil
+	}
+
+	if err := r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Stop()
+
+	st := r.Status()
+	if st.Server != "entry-1" || st.Exit != "" {
+		t.Fatalf("status = %+v, want Exit blanked for a direct path", st)
 	}
 }
