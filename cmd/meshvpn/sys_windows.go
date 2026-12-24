@@ -94,21 +94,32 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan lanSpec, inbound bool,
 		TUN:            *f.tun,
 		App:            exe,
 		Endpoints:      wfpEndpoints(eps),
-		LAN:            lan.prefixes(*f.tun),
 		InboundReplies: inbound,
 		// The paths carry no IPv6 yet: block it, as on Linux.
 		IPv6Tunnel: false,
 		StateFile:  *f.state,
 		MonitorApp: *f.monitorApp,
 	}.WithDefaults()
+	// With auto the session detects the adapter subnets itself, at Lock
+	// and again while running; an explicit list is never rewritten.
+	if lan.auto {
+		cfg.AutoLAN, cfg.ExtraLAN = true, lan.extra
+	} else {
+		cfg.LAN = lan.extra
+	}
 	s := &winsession.Session{Runner: sysexec.Exec{}, Firewall: wfp.Firewall{}, Interfaces: netcfg.Interfaces, Config: cfg}
+	var refreshLAN func(context.Context) error
+	if cfg.AutoLAN {
+		refreshLAN = s.RefreshLAN
+	}
 	lockAttrs := []any{"wfp_provider", wfp.ProviderKey.String(), "endpoints", len(cfg.Endpoints),
-		"lan", fmt.Sprint(cfg.LAN), "ipv6", "block"}
+		"lan", fmt.Sprint(lan.prefixes(cfg.TUN)), "lan_auto", lan.auto, "ipv6", "block"}
 	if cfg.MonitorApp != "" {
 		lockAttrs = append(lockAttrs, "monitor_app", cfg.MonitorApp)
 	}
 	return &upSystem{
-		Session:   s,
+		refreshLAN: refreshLAN,
+		Session:    s,
 		tun:       cfg.TUN,
 		tunAddr:   cfg.TUNAddr,
 		ipv4Only:  !cfg.IPv6Tunnel,
