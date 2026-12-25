@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshVPN</string>
+    <string name="app_subtitle">Censorship-resistant VPN</string>
+
+    <string name="status_section">Status</string>
+    <string name="status_stopped">Disconnected</string>
+    <string name="status_starting">Starting…</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_degraded">Degraded</string>
+    <string name="status_no_path">No path (traffic blocked)</string>
+    <string name="status_stopping">Disconnecting…</string>
+    <string name="status_error">Error (traffic blocked)</string>
+    <string name="status_revoked">VPN permission revoked</string>
+
+    <string name="detail_server">Entry: %1$s</string>
+    <string name="detail_exit">Exit: %1$s</string>
+    <string name="detail_transport">Transport: %1$s</string>
+    <string name="detail_path_state">Path: %1$s</string>
+    <string name="detail_bundle_seq">Bundle seq: %1$d</string>
+    <string name="detail_uptime">Uptime: %1$s</string>
+    <string name="detail_dropped">Dropped events: %1$d</string>
+    <string name="detail_error">Error: %1$s</string>
+    <string name="detail_none">—</string>
+
+    <string name="killswitch_section">Kill Switch (Block without VPN)</string>
+    <string name="killswitch_active">System lockdown is active (Always-on + Block without VPN).</string>
+    <string name="killswitch_always_on_only">Always-on is enabled, but Block without VPN is off: traffic may leak if the process dies.</string>
+    <string name="killswitch_off">System Always-on VPN is not enabled. Traffic is not blocked if the process dies or consent is revoked.</string>
+    <string name="killswitch_unknown">Always-on VPN status is unavailable on this Android version or before the service runs. Check system settings.</string>
+    <string name="btn_open_vpn_settings">Android VPN Settings</string>
+
+    <string name="btn_connect">Connect</string>
+    <string name="btn_disconnect">Disconnect</string>
+
+    <string name="config_section">Configuration</string>
+    <string name="config_none">No configuration loaded. Import a bundle, paths.json, or invite.</string>
+    <string name="config_active_bundle">Active bundle (bundle.cbor) found.</string>
+    <string name="config_paths_file">Using paths.json (%1$s).</string>
+    <string name="config_staged_bundle">Staged bundle saved (imported_bundle.cbor). Verification and install are not yet wired in androidvpn.</string>
+    <string name="config_pending_invite">Pending invite saved: network %1$s…, device %2$s…, authorities: %3$d. Enrollment is not yet wired in androidvpn.</string>
+    <string name="btn_import_file">Import file (bundle / paths.json)</string>
+    <string name="btn_import_invite">Enter invite</string>
+    <string name="btn_clear_paths">Clear paths.json</string>
+
+    <string name="dialog_invite_title">Import invite</string>
+    <string name="dialog_invite_hint">meshvpn-invite:… or JSON</string>
+    <string name="dialog_ok">Save</string>
+    <string name="dialog_cancel">Cancel</string>
+
+    <string name="msg_import_paths_ok">paths.json saved.</string>
+    <string name="msg_import_bundle_staged">bundle.cbor saved as imported_bundle.cbor. Verification and install require an import API in androidvpn.</string>
+    <string name="msg_import_invite_saved">Invite validated and saved locally. Token redacted. Activation requires an enroll API in androidvpn.</string>
+    <string name="msg_import_error">Import error: %1$s</string>
+    <string name="msg_vpn_permission_denied">VPN permission denied.</string>
+    <string name="msg_no_config_before_connect">Add an active bundle.cbor + device.key + state.json or import paths.json first.</string>
+    <string name="msg_paths_cleared">paths.json removed.</string>
+
+    <string name="notif_channel_name">MeshVPN Status</string>
+    <string name="notif_channel_desc">Persistent notification for the active VPN tunnel and fail-closed hold</string>
+    <string name="notif_title">MeshVPN</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="notif_action_retry">Retry</string>
+    <string name="notif_text_locked">Traffic blocked (fail-closed). %1$s</string>
+    <string name="notif_text_connected">Connected (%1$s)</string>
+</resources>
