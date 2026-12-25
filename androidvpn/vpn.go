@@ -19,6 +19,7 @@ import (
 	"meshvpn.local/client/engine"
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/client/telemetry"
 	"meshvpn.local/core/path"
 )
 
@@ -164,6 +165,7 @@ type Runner struct {
 	paths         map[path.PathID]pathMeta
 	rt            runtimeHandle
 	snap          statusSource
+	recorder      *telemetry.Recorder
 }
 
 // NewRunner returns a stopped Runner configured with the default embedded
@@ -455,6 +457,25 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	r.lastError = ""
 	r.starting = nil
 	r.mu.Unlock()
+	// The recorder is deliberately local to the app-private state directory.
+	// Failure to open it must not prevent VPN connectivity.
+	if rec, recErr := telemetry.Open(telemetry.Config{Dir: filepath.Join(vc.stateDir, "telemetry")}); recErr == nil {
+		ids := make([]string, 0, len(paths))
+		for id := range paths {
+			ids = append(ids, string(id))
+		}
+		if recErr = rec.RecordSessionUp("android", ids); recErr == nil {
+			r.mu.Lock()
+			if r.running && r.rt == rt {
+				r.recorder = rec
+				rec = nil
+			}
+			r.mu.Unlock()
+		}
+		if rec != nil {
+			_ = rec.Close()
+		}
+	}
 	close(flight.done)
 	return nil
 }
@@ -477,6 +498,8 @@ func (r *Runner) Stop() error {
 		return nil
 	}
 	rt := r.rt
+	rec := r.recorder
+	r.recorder = nil
 	r.rt = nil
 	r.snap = nil
 	r.running = false
@@ -484,6 +507,14 @@ func (r *Runner) Stop() error {
 	r.mu.Unlock()
 
 	err := rt.Shutdown()
+	if rec != nil {
+		if recErr := rec.RecordSessionDown(telemetry.DownUser, ""); err == nil {
+			err = recErr
+		}
+		if recErr := rec.Close(); err == nil {
+			err = recErr
+		}
+	}
 
 	r.mu.Lock()
 	r.startedAt = time.Time{}
