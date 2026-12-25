@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0F1419</color>
+    <color name="surface">#182028</color>
+    <color name="text_primary">#F2F5F7</color>
+    <color name="text_secondary">#9AA6B2</color>
+    <color name="accent">#2FA4FF</color>
+    <color name="accent_dark">#1A73C4</color>
+    <color name="state_connected">#2EC27E</color>
+    <color name="state_connecting">#F5C211</color>
+    <color name="state_degraded">#FF7800</color>
+    <color name="state_error">#E01B24</color>
+    <color name="state_stopped">#77838F</color>
+    <color name="danger">#C01C28</color>
+</resources>

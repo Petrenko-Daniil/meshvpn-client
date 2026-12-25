@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshVPN</string>
+    <string name="app_subtitle">Устойчивый к блокировкам VPN</string>
+
+    <string name="status_section">Состояние</string>
+    <string name="status_stopped">Отключено</string>
+    <string name="status_starting">Запуск…</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Подключено</string>
+    <string name="status_degraded">Нестабильно</string>
+    <string name="status_no_path">Нет маршрута (трафик заблокирован)</string>
+    <string name="status_stopping">Отключение…</string>
+    <string name="status_error">Ошибка (трафик заблокирован)</string>
+    <string name="status_revoked">Разрешение VPN отозвано</string>
+
+    <string name="detail_server">Вход: %1$s</string>
+    <string name="detail_exit">Выход: %1$s</string>
+    <string name="detail_transport">Транспорт: %1$s</string>
+    <string name="detail_path_state">Путь: %1$s</string>
+    <string name="detail_bundle_seq">Пакет (seq): %1$d</string>
+    <string name="detail_uptime">Время работы: %1$s</string>
+    <string name="detail_dropped">Потеряно событий: %1$d</string>
+    <string name="detail_error">Ошибка: %1$s</string>
+    <string name="detail_none">—</string>
+
+    <string name="killswitch_section">Блокировка без VPN (Kill Switch)</string>
+    <string name="killswitch_active">Системная блокировка активна (Always-on + Блокировать без VPN).</string>
+    <string name="killswitch_always_on_only">Always-on включён, но «Блокировать без VPN» выключено: при сбое или завершении процесса трафик может пойти напрямую.</string>
+    <string name="killswitch_off">Системный Always-on VPN не включён. При завершении процесса или отзыве разрешения трафик не блокируется.</string>
+    <string name="killswitch_unknown">Состояние Always-on VPN недоступно на этой версии Android или до запуска сервиса. Проверьте настройки системы.</string>
+    <string name="btn_open_vpn_settings">Настройки VPN Android</string>
+
+    <string name="btn_connect">Подключить</string>
+    <string name="btn_disconnect">Отключить</string>
+
+    <string name="config_section">Конфигурация</string>
+    <string name="config_none">Конфигурация не загружена. Импортируйте пакет, paths.json или инвайт.</string>
+    <string name="config_active_bundle">Активный пакет (bundle.cbor) найден.</string>
+    <string name="config_paths_file">Используется paths.json (%1$s).</string>
+    <string name="config_staged_bundle">Загружен staged-пакет (imported_bundle.cbor). Установка и проверка пока не реализованы в androidvpn.</string>
+    <string name="config_pending_invite">Сохранён инвайт: сеть %1$s…, устройство %2$s…, серверов: %3$d. Автоматическая регистрация пока не реализована в androidvpn.</string>
+    <string name="btn_import_file">Импорт файла (bundle / paths.json)</string>
+    <string name="btn_import_invite">Ввести инвайт</string>
+    <string name="btn_clear_paths">Очистить paths.json</string>
+
+    <string name="dialog_invite_title">Импорт инвайта</string>
+    <string name="dialog_invite_hint">meshvpn-invite:… или JSON</string>
+    <string name="dialog_ok">Сохранить</string>
+    <string name="dialog_cancel">Отмена</string>
+
+    <string name="msg_import_paths_ok">Файл paths.json сохранён.</string>
+    <string name="msg_import_bundle_staged">Файл bundle.cbor сохранён как imported_bundle.cbor. Проверка и активация требуют API импорта в androidvpn.</string>
+    <string name="msg_import_invite_saved">Инвайт проверен и сохранён локально. Токен скрыт. Активация требует API enroll в androidvpn.</string>
+    <string name="msg_import_error">Ошибка импорта: %1$s</string>
+    <string name="msg_vpn_permission_denied">Разрешение на создание VPN отклонено.</string>
+    <string name="msg_no_config_before_connect">Сначала добавьте активный bundle.cbor + device.key + state.json или импортируйте paths.json.</string>
+    <string name="msg_paths_cleared">Файл paths.json удалён.</string>
+
+    <string name="notif_channel_name">Состояние MeshVPN</string>
+    <string name="notif_channel_desc">Постоянное уведомление активного VPN-туннеля и режима блокировки</string>
+    <string name="notif_title">MeshVPN</string>
+    <string name="notif_action_disconnect">Отключить</string>
+    <string name="notif_action_retry">Повторить</string>
+    <string name="notif_text_locked">Трафик заблокирован (fail-closed). %1$s</string>
+    <string name="notif_text_connected">Подключено (%1$s)</string>
+</resources>
