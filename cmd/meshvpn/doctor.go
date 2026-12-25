@@ -21,7 +21,6 @@ import (
 
 	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
-	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/hlc"
 	csync "meshvpn.local/core/sync"
 )
@@ -243,11 +242,7 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 	}
 
 	for i := range rep.Checks {
-		// The authority_list detail is already reduced to scheme://host:port
-		// by authurl.Redact; the literal-host redaction would blank the host.
-		if rep.Checks[i].Name != authorityListCheckName {
-			rep.Checks[i].Detail = red.clean(rep.Checks[i].Detail)
-		}
+		rep.Checks[i].Detail = red.clean(rep.Checks[i].Detail)
 		rep.Checks[i].Hint = red.clean(rep.Checks[i].Hint)
 		switch rep.Checks[i].Status {
 		case doctorOK:
@@ -266,8 +261,10 @@ func runDoctor(ctx context.Context, stateDir string, timeout time.Duration, deps
 
 const authorityListCheckName = "authority_list"
 
-// authorityListCheck reports the authority addresses in use and warns when
-// the stored signed list was rejected (no usable entry, or its signer revoked).
+// authorityListCheck reports the authority list source and entry count
+// (without printing URLs, hostnames, IPs, or ports, per docs/CLIENT.md §12.4)
+// and warns when the stored signed list was rejected (no usable entry, or its
+// signer revoked).
 func authorityListCheck(store *enroll.Store, st *enroll.State) doctorCheck {
 	c := doctorCheck{Name: authorityListCheckName, Status: doctorOK}
 	info := store.AuthorityListStatus(st)
@@ -276,11 +273,7 @@ func authorityListCheck(store *enroll.Store, st *enroll.State) doctorCheck {
 		c.Detail = "no authorities configured"
 		return c
 	}
-	addrs := make([]string, 0, len(info.Addresses))
-	for _, a := range info.Addresses {
-		addrs = append(addrs, authurl.Redact(a.URL))
-	}
-	c.Detail = fmt.Sprintf("source=%s, entries=%d: %s", info.Source, len(info.Addresses), strings.Join(addrs, ", "))
+	c.Detail = fmt.Sprintf("source=%s, entries=%d", info.Source, len(info.Addresses))
 	if info.Fallback > 0 {
 		c.Detail += fmt.Sprintf(" (+%d fallback)", info.Fallback)
 	}

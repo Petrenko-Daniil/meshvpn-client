@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -92,9 +93,12 @@ func TestAuthoritiesViewRejectedList(t *testing.T) {
 func TestAuthorityListCheck(t *testing.T) {
 	dir := t.TempDir()
 	st := &enroll.State{
-		NetworkID:     strings.Repeat("aa", 32),
-		DeviceID:      strings.Repeat("bb", 8),
-		Authorities:   []enroll.Authority{{URL: "https://auth.example.invalid:8443/secret-path-0123456789abcdef", PinKey: strings.Repeat("cd", 32)}},
+		NetworkID: strings.Repeat("aa", 32),
+		DeviceID:  strings.Repeat("bb", 8),
+		Authorities: []enroll.Authority{
+			{URL: "https://auth.example.invalid:8443/secret-path-0123456789abcdef", PinKey: strings.Repeat("cd", 32)},
+			{URL: "https://203.0.113.9:9443/secret-path-2", PinKey: strings.Repeat("ef", 32)},
+		},
 		AuthorityList: &enroll.StoredList{Op: []byte("garbage")},
 	}
 	saveAuthState(t, dir, st)
@@ -103,15 +107,20 @@ func TestAuthorityListCheck(t *testing.T) {
 	if c.Name != authorityListCheckName || c.Status != doctorWarn {
 		t.Fatalf("check = %+v, want a warning", c)
 	}
-	if !strings.Contains(c.Detail, "https://auth.example.invalid:8443") || strings.Contains(c.Detail, "secret-path") {
-		t.Fatalf("detail = %q", c.Detail)
+	if !strings.Contains(c.Detail, "source=invite, entries=2") {
+		t.Fatalf("detail = %q, want source and entry count", c.Detail)
+	}
+	for _, forbidden := range []string{"auth.example.invalid", "203.0.113.9", "8443", "9443", "https://", "secret-path"} {
+		if strings.Contains(c.Detail, forbidden) || strings.Contains(c.Hint, forbidden) {
+			t.Fatalf("authority_list leaked %q: %+v", forbidden, c)
+		}
 	}
 	if !strings.Contains(c.Hint, "bundle update") {
 		t.Fatalf("hint = %q", c.Hint)
 	}
 
-	plain := &enroll.State{Authorities: st.Authorities}
-	if c := authorityListCheck(store, plain); c.Status != doctorOK || !strings.Contains(c.Detail, "source=invite, entries=1") {
+	plain := &enroll.State{Authorities: st.Authorities[:1]}
+	if c := authorityListCheck(store, plain); c.Status != doctorOK || c.Detail != "source=invite, entries=1" {
 		t.Fatalf("no list check = %+v", c)
 	}
 	if c := authorityListCheck(store, &enroll.State{}); c.Status != doctorSkip {
@@ -119,24 +128,50 @@ func TestAuthorityListCheck(t *testing.T) {
 	}
 }
 
-func TestDoctorAuthorityListIsNotLiteralRedacted(t *testing.T) {
-	// The redactor blanks the host of every known authority; the list check
-	// keeps the scheme://host:port form that the status output uses.
-	dir := t.TempDir()
-	st := &enroll.State{
-		NetworkID:   strings.Repeat("aa", 32),
-		DeviceID:    strings.Repeat("bb", 8),
-		Authorities: []enroll.Authority{{URL: "https://auth.example.invalid:8443/p", PinKey: strings.Repeat("cd", 32)}},
+func TestDoctorAuthorityListRedactsHostAndPort(t *testing.T) {
+	dir, _, _, _ := setupDoctorEnrolledDir(t, 42)
+	store := enroll.NewStore(dir)
+	st, err := store.LoadState()
+	if err != nil {
+		t.Fatal(err)
 	}
-	saveAuthState(t, dir, st)
-	red := newDoctorRedactor()
-	red.addState(st)
-	c := authorityListCheck(enroll.NewStore(dir), st)
-	if got := red.clean(c.Detail); strings.Contains(got, "auth.example.invalid") {
-		t.Fatalf("test assumes the host literal is redacted elsewhere: %q", got)
+	st.Authorities = []enroll.Authority{
+		{URL: "https://auth-secret.example.invalid:8443/secret-path-0123456789abcdef", PinKey: strings.Repeat("ab", 32)},
+		{URL: "https://203.0.113.9:9443/other-secret", PinKey: strings.Repeat("cd", 32)},
+		{URL: "https://[2001:db8::1]:7443/v6-secret", PinKey: strings.Repeat("ef", 32)},
 	}
-	if !strings.Contains(c.Detail, "https://auth.example.invalid:8443") {
-		t.Fatalf("list detail = %q", c.Detail)
+	if err := store.SaveState(st); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := runDoctor(context.Background(), dir, time.Second, okDoctorDeps(time.Now().UTC()))
+	c := doctorCheckByName(t, rep, authorityListCheckName)
+	if c.Status != doctorOK || c.Detail != "source=invite, entries=3" {
+		t.Fatalf("authority_list = %+v", c)
+	}
+
+	jb, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textBuf bytes.Buffer
+	formatDoctor(&textBuf, rep)
+	combined := string(jb) + "\n" + textBuf.String()
+	for _, forbidden := range []string{
+		"auth-secret.example.invalid",
+		"203.0.113.9",
+		"2001:db8::1",
+		"8443",
+		"9443",
+		"7443",
+		"https://",
+		"secret-path",
+		"other-secret",
+		"v6-secret",
+	} {
+		if strings.Contains(combined, forbidden) {
+			t.Fatalf("doctor output leaked %q:\n%s", forbidden, combined)
+		}
 	}
 }
 
