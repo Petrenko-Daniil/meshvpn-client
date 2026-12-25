@@ -8,25 +8,38 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import org.meshvpn.android.logic.ImportValidator
+import org.meshvpn.android.logic.canConnectWithConfig
+import org.meshvpn.android.logic.installVerifiedBundle
+import org.meshvpn.core.androidvpn.Androidvpn
 
 /**
  * Manages app-private storage under noBackupFilesDir/meshvpn so device keys,
  * bundles, and pending invites are never included in cloud backups or device
  * transfers.
  */
-class ConfigStorage(private val context: Context) {
+class ConfigStorage(
+    private val context: Context,
+    private val bundleInstaller: (stateDir: String, raw: ByteArray) -> Long = { dir, raw ->
+        Androidvpn.installBundle(dir, raw)
+    },
+) {
     data class Summary(
         val hasActiveBundle: Boolean,
         val hasPathsFile: Boolean,
         val hasStagedBundle: Boolean,
         val pendingInvite: ImportValidator.ValidatedInvite?,
     ) {
-        fun canConnect(): Boolean = hasActiveBundle || hasPathsFile
+        fun canConnect(): Boolean =
+            canConnectWithConfig(
+                hasActiveBundle = hasActiveBundle,
+                hasPathsFile = hasPathsFile,
+                hasPendingInvite = pendingInvite != null,
+            )
     }
 
     sealed class FileImportResult {
         data object PathsSaved : FileImportResult()
-        data object BundleStaged : FileImportResult()
+        data class BundleInstalled(val seq: Long) : FileImportResult()
         data class InviteSaved(val invite: ImportValidator.ValidatedInvite) : FileImportResult()
         data class Failed(val reason: String) : FileImportResult()
     }
@@ -92,6 +105,10 @@ class ConfigStorage(private val context: Context) {
 
     fun clearPathsFile(): Boolean = !pathsFile.exists() || pathsFile.delete()
 
+    fun clearPendingInvite(): Boolean = !pendingInviteFile.exists() || pendingInviteFile.delete()
+
+    fun clearStagedBundle(): Boolean = !stagedBundleFile.exists() || stagedBundleFile.delete()
+
     fun importDocument(uri: Uri): FileImportResult {
         return try {
             val fileName = queryDisplayName(uri)
@@ -113,13 +130,16 @@ class ConfigStorage(private val context: Context) {
                     FileImportResult.PathsSaved
                 }
                 ImportValidator.ImportKind.BUNDLE_CBOR -> {
-                    val err = ImportValidator.validateBundleBytes(bytes)
-                    if (err != null) return FileImportResult.Failed(err)
-                    ensureDirs()
-                    // Stage instead of overwriting bundle.cbor: cryptographic
-                    // verification and anti-rollback require an androidvpn import API.
-                    writeAtomic(stagedBundleFile, bytes)
-                    FileImportResult.BundleStaged
+                    val installRes = installVerifiedBundle(
+                        bytes = bytes,
+                        ensureDirs = { ensureDirs() },
+                        installer = { raw -> bundleInstaller(stateDir.absolutePath, raw) },
+                        onInstalled = { clearStagedBundle() },
+                    )
+                    installRes.fold(
+                        onSuccess = { seq -> FileImportResult.BundleInstalled(seq) },
+                        onFailure = { err -> FileImportResult.Failed(err.message ?: "bundle verification failed") },
+                    )
                 }
                 ImportValidator.ImportKind.INVITE_JSON -> {
                     if (bytes.size > ImportValidator.MAX_INVITE_BYTES) {
@@ -151,7 +171,7 @@ class ConfigStorage(private val context: Context) {
         }
     }
 
-    private fun readPendingInvite(): ImportValidator.ValidatedInvite? {
+    fun readPendingInvite(): ImportValidator.ValidatedInvite? {
         if (!pendingInviteFile.isFile) return null
         return try {
             if (pendingInviteFile.length() > ImportValidator.MAX_INVITE_BYTES) return null

@@ -11,6 +11,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import org.meshvpn.android.logic.ConnectPlan
 import org.meshvpn.android.logic.KillSwitchAction
 import org.meshvpn.android.logic.KillSwitchMachine
 import org.meshvpn.android.logic.LockdownStatus
@@ -20,6 +21,8 @@ import org.meshvpn.android.logic.TunConfigValidator
 import org.meshvpn.android.logic.UiStatus
 import org.meshvpn.android.logic.VpnState
 import org.meshvpn.android.logic.evaluateLockdown
+import org.meshvpn.android.logic.planConnect
+import org.meshvpn.android.logic.sanitizeEnrollError
 
 /**
  * Android VpnService wrapping the gomobile-bound androidvpn.Runner API.
@@ -144,11 +147,45 @@ class MeshVpnService : VpnService() {
             return
         }
 
-        val pathsFileArg = when {
-            storage.pathsFile.isFile -> storage.pathsFile.absolutePath
-            storage.hasCompleteActiveBundle() -> ""
-            else -> {
-                failConnect(getString(R.string.msg_no_config_before_connect))
+        val tunAlreadyOpen = synchronized(stateLock) { tunPfd != null }
+        val plan = planConnect(
+            hasPathsFile = storage.pathsFile.isFile,
+            pathsFilePath = storage.pathsFile.absolutePath,
+            hasActiveBundle = storage.hasCompleteActiveBundle(),
+            pendingInvite = storage.readPendingInvite(),
+            tunAlreadyOpen = tunAlreadyOpen,
+            noConfigMessage = getString(R.string.msg_no_config_before_connect),
+            tunLockedInviteMessage = getString(R.string.msg_enroll_blocked_tun_locked),
+        )
+
+        val pathsFileArg = when (plan) {
+            is ConnectPlan.UsePathsFile -> plan.path
+            ConnectPlan.UseActiveBundle -> ""
+            is ConnectPlan.EnrollAndConnect -> {
+                // Enrollment runs strictly before establishTun() so no invite
+                // traffic depends on an unconfigured tunnel.
+                try {
+                    bridge.enroll(
+                        stateDir = storage.stateDir.absolutePath,
+                        invite = plan.invite.normalizedJson,
+                        force = false,
+                        timeoutSeconds = ENROLL_TIMEOUT_SECONDS,
+                    )
+                } catch (e: Exception) {
+                    if (generation.get() != gen) return
+                    val errMsg = sanitizeEnrollError(
+                        rawMessage = e.message,
+                        secrets = listOf(plan.invite.normalizedJson),
+                    )
+                    failWithoutTun(errMsg)
+                    return
+                }
+                storage.clearPendingInvite()
+                if (generation.get() != gen) return
+                ""
+            }
+            is ConnectPlan.Fail -> {
+                failConnect(plan.reason)
                 return
             }
         }
@@ -416,5 +453,6 @@ class MeshVpnService : VpnService() {
         const val ACTION_CONNECT = "org.meshvpn.android.action.CONNECT"
         const val ACTION_DISCONNECT = "org.meshvpn.android.action.DISCONNECT"
         private const val POLL_INTERVAL_SECONDS = 1L
+        private const val ENROLL_TIMEOUT_SECONDS = 30L
     }
 }

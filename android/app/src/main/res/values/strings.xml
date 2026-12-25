@@ -38,8 +38,8 @@
     <string name="config_none">Конфигурация не загружена. Импортируйте пакет, paths.json или инвайт.</string>
     <string name="config_active_bundle">Активный пакет (bundle.cbor) найден.</string>
     <string name="config_paths_file">Используется paths.json (%1$s).</string>
-    <string name="config_staged_bundle">Загружен staged-пакет (imported_bundle.cbor). Установка и проверка пока не реализованы в androidvpn.</string>
-    <string name="config_pending_invite">Сохранён инвайт: сеть %1$s…, устройство %2$s…, серверов: %3$d. Автоматическая регистрация пока не реализована в androidvpn.</string>
+    <string name="config_staged_bundle">Загружен staged-пакет (imported_bundle.cbor). Импортируйте его заново для проверки и установки.</string>
+    <string name="config_pending_invite">Сохранён инвайт: сеть %1$s…, устройство %2$s…, серверов: %3$d. Нажмите «Подключить» для регистрации и подключения.</string>
     <string name="btn_import_file">Импорт файла (bundle / paths.json)</string>
     <string name="btn_import_invite">Ввести инвайт</string>
     <string name="btn_clear_paths">Очистить paths.json</string>
@@ -50,11 +50,12 @@
     <string name="dialog_cancel">Отмена</string>
 
     <string name="msg_import_paths_ok">Файл paths.json сохранён.</string>
-    <string name="msg_import_bundle_staged">Файл bundle.cbor сохранён как imported_bundle.cbor. Проверка и активация требуют API импорта в androidvpn.</string>
-    <string name="msg_import_invite_saved">Инвайт проверен и сохранён локально. Токен скрыт. Активация требует API enroll в androidvpn.</string>
+    <string name="msg_import_bundle_installed">Пакет проверен и установлен (seq %1$d).</string>
+    <string name="msg_import_invite_saved">Инвайт проверен и сохранён локально. Токен скрыт. Нажмите «Подключить» для регистрации и подключения.</string>
     <string name="msg_import_error">Ошибка импорта: %1$s</string>
     <string name="msg_vpn_permission_denied">Разрешение на создание VPN отклонено.</string>
-    <string name="msg_no_config_before_connect">Сначала добавьте активный bundle.cbor + device.key + state.json или импортируйте paths.json.</string>
+    <string name="msg_no_config_before_connect">Сначала введите инвайт, добавьте активный bundle.cbor + device.key + state.json или импортируйте paths.json.</string>
+    <string name="msg_enroll_blocked_tun_locked">Сначала отключите текущую блокировку VPN, затем повторите регистрацию по инвайту.</string>
     <string name="msg_paths_cleared">Файл paths.json удалён.</string>
 
     <string name="notif_channel_name">Состояние MeshVPN</string>
