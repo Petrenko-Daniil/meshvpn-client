@@ -120,11 +120,11 @@ func (f *sysFlags) newSystem(eps []pathconf.Endpoint, lan lanSpec, inbound bool,
 	return &upSystem{
 		refreshLAN: refreshLAN,
 		Session:    s,
-		tun:       cfg.TUN,
-		tunAddr:   cfg.TUNAddr,
-		ipv4Only:  !cfg.IPv6Tunnel,
-		lockAttrs: lockAttrs,
-		dnsMode:   func() string { return "interface " + cfg.DNSAddr.String() },
+		tun:        cfg.TUN,
+		tunAddr:    cfg.TUNAddr,
+		ipv4Only:   !cfg.IPv6Tunnel,
+		lockAttrs:  lockAttrs,
+		dnsMode:    func() string { return "interface " + cfg.DNSAddr.String() },
 		// A bundle update changes the admitted entries in place
 		// (Session.AllowEndpoints widens, then narrows); a failure leaves
 		// the kill switch on the old or the widened set, never open.
