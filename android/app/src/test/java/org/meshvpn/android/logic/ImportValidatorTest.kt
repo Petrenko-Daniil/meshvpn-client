@@ -125,4 +125,28 @@ class ImportValidatorTest {
         assertFalse(redacted.contains(validToken))
         assertTrue(redacted.contains("[REDACTED]"))
     }
+
+    @Test
+    fun decodeBase64UrlNoPadStrictRoundTripsAndRejectsNonCanonical() {
+        val samples = listOf(
+            byteArrayOf(0x00),
+            byteArrayOf(0xFF.toByte()),
+            byteArrayOf(0xFB.toByte(), 0xEF.toByte()),
+            byteArrayOf(0xFB.toByte(), 0xEF.toByte(), 0xFF.toByte()),
+            byteArrayOf(0x01, 0x23, 0x45, 0x67, 0x89.toByte(), 0xAB.toByte(), 0xCD.toByte()),
+        )
+        for (sample in samples) {
+            val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(sample)
+            val decoded = ImportValidator.decodeBase64UrlNoPadStrict(encoded)
+            assertNotNull(decoded)
+            assertTrue(sample.contentEquals(decoded))
+        }
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict(""))
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("A"))
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("AA=="))
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("AB")) // non-zero 4 trailing pad bits
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("AAB")) // non-zero 2 trailing pad bits
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("AA+B")) // standard alphabet '+' rejected
+        assertNull(ImportValidator.decodeBase64UrlNoPadStrict("AA/B")) // standard alphabet '/' rejected
+    }
 }

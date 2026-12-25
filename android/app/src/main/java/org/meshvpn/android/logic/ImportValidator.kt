@@ -3,7 +3,6 @@ package org.meshvpn.android.logic
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
-import java.util.Base64
 
 /**
  * Pure Kotlin validation for imported invites, bundles, and legacy paths.json
@@ -292,20 +291,52 @@ object ImportValidator {
 
     internal fun decodeBase64UrlNoPadStrict(input: String): ByteArray? {
         if (input.isEmpty()) return null
-        if (input.contains('=')) return null
-        for (ch in input) {
-            val valid = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '_'
-            if (!valid) return null
+        val rem = input.length % 4
+        if (rem == 1) return null
+        val fullGroups = input.length / 4
+        val outLen = fullGroups * 3 + when (rem) {
+            2 -> 1
+            3 -> 2
+            else -> 0
         }
-        if (input.length % 4 == 1) return null
-        val decoded = try {
-            Base64.getUrlDecoder().decode(input)
-        } catch (_: IllegalArgumentException) {
-            return null
+        val out = ByteArray(outLen)
+        var inIdx = 0
+        var outIdx = 0
+        repeat(fullGroups) {
+            val v0 = base64UrlValue(input[inIdx++])
+            val v1 = base64UrlValue(input[inIdx++])
+            val v2 = base64UrlValue(input[inIdx++])
+            val v3 = base64UrlValue(input[inIdx++])
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null
+            val triple = (v0 shl 18) or (v1 shl 12) or (v2 shl 6) or v3
+            out[outIdx++] = (triple ushr 16).toByte()
+            out[outIdx++] = (triple ushr 8).toByte()
+            out[outIdx++] = triple.toByte()
         }
         // Reject non-canonical trailing pad bits (mirrors Go base64.RawURLEncoding.Strict).
-        val reencoded = Base64.getUrlEncoder().withoutPadding().encodeToString(decoded)
-        return if (reencoded == input) decoded else null
+        if (rem == 2) {
+            val v0 = base64UrlValue(input[inIdx++])
+            val v1 = base64UrlValue(input[inIdx])
+            if (v0 < 0 || v1 < 0 || (v1 and 0x0F) != 0) return null
+            out[outIdx] = ((v0 shl 2) or (v1 ushr 4)).toByte()
+        } else if (rem == 3) {
+            val v0 = base64UrlValue(input[inIdx++])
+            val v1 = base64UrlValue(input[inIdx++])
+            val v2 = base64UrlValue(input[inIdx])
+            if (v0 < 0 || v1 < 0 || v2 < 0 || (v2 and 0x03) != 0) return null
+            out[outIdx++] = ((v0 shl 2) or (v1 ushr 4)).toByte()
+            out[outIdx] = (((v1 and 0x0F) shl 4) or (v2 ushr 2)).toByte()
+        }
+        return out
+    }
+
+    private fun base64UrlValue(ch: Char): Int = when (ch) {
+        in 'A'..'Z' -> ch - 'A'
+        in 'a'..'z' -> ch - 'a' + 26
+        in '0'..'9' -> ch - '0' + 52
+        '-' -> 62
+        '_' -> 63
+        else -> -1
     }
 
     private fun decodeUtf8Strict(bytes: ByteArray): String? {
