@@ -871,7 +871,7 @@ func TestRunnerPathMetaExitEqualsEntry(t *testing.T) {
 	if err := r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer r.Stop()
+	defer func() { _ = r.Stop() }()
 
 	st := r.Status()
 	if st.Server != "entry-1" || st.Exit != "" {
