@@ -166,12 +166,14 @@ type startFlight struct {
 
 // Runner manages one in-process MeshVPN client session for Android VpnService.
 type Runner struct {
-	newRuntime   func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
-	loadConfig   func(stateDir, pathsFile string, now func() time.Time) (*loadedConfig, error)
-	now          func() time.Time
-	newManager   func(stateDir string) *enroll.Manager
-	updaterClock enroll.UpdaterClock
-	updateJitter time.Duration
+	newRuntime    func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
+	loadConfig    func(stateDir, pathsFile string, now func() time.Time) (*loadedConfig, error)
+	now           func() time.Time
+	newManager    func(stateDir string) *enroll.Manager
+	openTelemetry func(telemetry.Config) (*telemetry.Recorder, error)
+	updaterClock  enroll.UpdaterClock
+	updateJitter  time.Duration
+	stopTimeout   time.Duration
 
 	mu            sync.Mutex
 	state         string
@@ -373,6 +375,7 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		r.snap = nil
 		r.live = nil
 		r.applier = nil
+		r.recorder = nil
 		r.fallback = nil
 		r.sessionCtx = nil
 		r.sessionCancel = nil
@@ -421,10 +424,18 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return failWithShutdown(err, nil)
 	}
 
-	stopCanceled := func(rt runtimeHandle) error {
+	stopCanceled := func(rt runtimeHandle, rec *telemetry.Recorder) error {
 		var shutdownErr error
 		if rt != nil {
 			shutdownErr = rt.Shutdown()
+		}
+		if rec != nil {
+			if recErr := rec.RecordSessionDown(telemetry.DownUser, ""); shutdownErr == nil {
+				shutdownErr = recErr
+			}
+			if recErr := rec.Close(); shutdownErr == nil {
+				shutdownErr = recErr
+			}
 		}
 		if shutdownErr != nil {
 			finish(stateError, sanitizeErr(shutdownErr), shutdownErr)
@@ -438,13 +449,13 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return fail(fmt.Errorf("androidvpn: state dir: %w", err))
 	}
 	if isStopRequested() {
-		return stopCanceled(nil)
+		return stopCanceled(nil, nil)
 	}
 	if err := ensureDir(vc.cacheDir); err != nil {
 		return fail(fmt.Errorf("androidvpn: cache dir: %w", err))
 	}
 	if isStopRequested() {
-		return stopCanceled(nil)
+		return stopCanceled(nil, nil)
 	}
 
 	loaded, err := r.loadConfig(vc.stateDir, vc.pathsFile, r.now)
@@ -455,7 +466,7 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return fail(errors.New("androidvpn: empty client config"))
 	}
 	if isStopRequested() {
-		return stopCanceled(nil)
+		return stopCanceled(nil, nil)
 	}
 
 	paths := buildPathMeta(loaded.file)
@@ -505,11 +516,14 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return fail(err)
 	}
 	if isStopRequested() {
-		return stopCanceled(rt)
+		return stopCanceled(rt, nil)
 	}
 	if err := rt.Start(); err != nil {
 		shutdownErr := rt.Shutdown()
 		return failWithShutdown(err, shutdownErr)
+	}
+	if isStopRequested() {
+		return stopCanceled(rt, nil)
 	}
 
 	var fallback []enroll.Channel
@@ -548,6 +562,27 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		},
 	}
 
+	// The recorder is deliberately local to the app-private state directory.
+	// Failure to open it must not prevent VPN connectivity.
+	// Open and record session.up before publishing running=true so Stop can
+	// never observe a running session with a nil recorder and skip session.down.
+	var rec *telemetry.Recorder
+	openTel := r.openTelemetry
+	if openTel == nil {
+		openTel = telemetry.Open
+	}
+	if rRec, recErr := openTel(telemetry.Config{Dir: filepath.Join(vc.stateDir, "telemetry")}); recErr == nil {
+		ids := make([]string, 0, len(paths))
+		for id := range paths {
+			ids = append(ids, string(id))
+		}
+		if recErr = rRec.RecordSessionUp("android", ids); recErr == nil {
+			rec = rRec
+		} else {
+			_ = rRec.Close()
+		}
+	}
+
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	sessionWG := &sync.WaitGroup{}
 	startUpdater := vc.pathsFile == "" && !vc.disableAutoUpdate && hasAuthorities
@@ -556,12 +591,13 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	if r.stopRequested {
 		r.mu.Unlock()
 		sessionCancel()
-		return stopCanceled(rt)
+		return stopCanceled(rt, rec)
 	}
 	r.rt = rt
 	r.snap = snap
 	r.live = live
 	r.applier = applier
+	r.recorder = rec
 	r.paths = paths
 	r.bundleSeq = loaded.bundleSeq
 	r.stateDir = vc.stateDir
@@ -599,25 +635,6 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 			u.Run(sessionCtx)
 		}()
 	}
-	// The recorder is deliberately local to the app-private state directory.
-	// Failure to open it must not prevent VPN connectivity.
-	if rec, recErr := telemetry.Open(telemetry.Config{Dir: filepath.Join(vc.stateDir, "telemetry")}); recErr == nil {
-		ids := make([]string, 0, len(paths))
-		for id := range paths {
-			ids = append(ids, string(id))
-		}
-		if recErr = rec.RecordSessionUp("android", ids); recErr == nil {
-			r.mu.Lock()
-			if r.running && r.rt == rt {
-				r.recorder = rec
-				rec = nil
-			}
-			r.mu.Unlock()
-		}
-		if rec != nil {
-			_ = rec.Close()
-		}
-	}
 	close(flight.done)
 	return nil
 }
@@ -641,6 +658,7 @@ func (r *Runner) Stop() error {
 	}
 	rt := r.rt
 	rec := r.recorder
+	ap := r.applier
 	cancel := r.sessionCancel
 	wg := r.sessionWG
 	r.recorder = nil
@@ -658,14 +676,33 @@ func (r *Runner) Stop() error {
 	r.state = stateStopping
 	r.mu.Unlock()
 
+	if ap != nil {
+		ap.beginClose()
+	}
 	if cancel != nil {
 		cancel()
 	}
-	if wg != nil {
-		waitGroupTimeout(wg, updaterStopTimeout)
+	timeout := r.stopTimeout
+	if timeout <= 0 {
+		timeout = updaterStopTimeout
 	}
+	deadline := time.Now().Add(timeout)
 
-	err := rt.Shutdown()
+	var err error
+	if ap != nil {
+		if ap.close(timeout, func() { _ = rt.Shutdown() }) {
+			err = rt.Shutdown()
+		} else {
+			err = errors.New("androidvpn: timed out waiting for bundle update to stop")
+		}
+	} else {
+		err = rt.Shutdown()
+	}
+	if wg != nil {
+		if rem := time.Until(deadline); rem > 0 {
+			waitGroupTimeout(wg, rem)
+		}
+	}
 	if rec != nil {
 		if recErr := rec.RecordSessionDown(telemetry.DownUser, ""); err == nil {
 			err = recErr

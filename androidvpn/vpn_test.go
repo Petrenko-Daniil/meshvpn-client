@@ -2,17 +2,21 @@ package androidvpn
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"meshvpn.local/client/agent"
 	"meshvpn.local/client/engine"
+	"meshvpn.local/client/enroll"
 	"meshvpn.local/client/pathconf"
+	"meshvpn.local/client/telemetry"
 	"meshvpn.local/core/path"
 )
 
@@ -873,4 +877,169 @@ func TestRunnerPathMetaExitEqualsEntry(t *testing.T) {
 	if st.Server != "entry-1" || st.Exit != "" {
 		t.Fatalf("status = %+v, want Exit blanked for a direct path", st)
 	}
+}
+
+func assertClosedTelemetrySession(t *testing.T, stateDir string) {
+	t.Helper()
+	telDir := filepath.Join(stateDir, "telemetry")
+	recs, torn, err := telemetry.ReadDir(telDir)
+	if err != nil {
+		t.Fatalf("telemetry.ReadDir: %v", err)
+	}
+	if torn != 0 {
+		t.Fatalf("telemetry torn lines = %d, want 0", torn)
+	}
+	tail, ok, err := telemetry.LastSessionInfo(telDir)
+	if err != nil {
+		t.Fatalf("telemetry.LastSessionInfo: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected telemetry session record, got none")
+	}
+	if !tail.Closed || tail.DownReason != telemetry.DownUser {
+		t.Fatalf("telemetry tail = %+v, want Closed=true DownReason=%q", tail, telemetry.DownUser)
+	}
+	var sawUp, sawDown bool
+	for _, rec := range recs {
+		if rec.SessionID != tail.SessionID {
+			continue
+		}
+		switch rec.Kind {
+		case telemetry.KindSessionUp:
+			sawUp = true
+		case telemetry.KindSessionDown:
+			sawDown = true
+		}
+	}
+	if !sawUp || !sawDown {
+		t.Fatalf("telemetry session %s missing events: sawUp=%v sawDown=%v (records=%d)",
+			tail.SessionID, sawUp, sawDown, len(recs))
+	}
+}
+
+// TestRunnerStopRacingStartWritesSessionDown verifies that Stop racing Start
+// right around publishing running=true and opening the telemetry recorder
+// always closes the telemetry session with session.down.
+func TestRunnerStopRacingStartWritesSessionDown(t *testing.T) {
+	t.Run("after_publish_before_updater_launch", func(t *testing.T) {
+		f := newBundleFixture(t)
+		stateDir := filepath.Join(t.TempDir(), "state")
+		devPub, err := enroll.GenerateKey(stateDir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tok := f.token(t)
+		_, auth, setBundle := startTestAuthority(t, f, tok, devPub)
+		setBundle(f.makeBundle(t, devPub, bundleBuildOpts{seq: 1, entryByte: 10}), 1)
+		if _, err := enroll.NewManager(stateDir).Enroll(context.Background(), &enroll.Invite{
+			Version:     enroll.InviteVersion,
+			NetworkID:   hex.EncodeToString(f.netID[:]),
+			DeviceID:    hex.EncodeToString(f.deviceID),
+			BundleToken: tok,
+			Authorities: []enroll.Authority{auth},
+		}, false); err != nil {
+			t.Fatalf("Enroll: %v", err)
+		}
+
+		inMakeManager := make(chan struct{})
+		releaseMakeManager := make(chan struct{})
+		var makeOnce sync.Once
+		rt := newOrderedStopRuntime(nil)
+
+		r := NewRunner()
+		r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+			return rt, &fakeStatus{}, nil
+		}
+		r.newManager = func(sd string) *enroll.Manager {
+			makeOnce.Do(func() { close(inMakeManager) })
+			<-releaseMakeManager
+			return enroll.NewManager(sd)
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+		}()
+
+		// Pause Start immediately after running=true is published.
+		waitFor(t, inMakeManager, "makeManager entry after publish")
+		if !r.Status().Running {
+			close(releaseMakeManager)
+			t.Fatal("expected Running=true once Start reached updater setup")
+		}
+
+		stopErrCh := make(chan error, 1)
+		go func() {
+			stopErrCh <- r.Stop()
+		}()
+
+		// Wait until Stop has taken ownership of the running session and shut
+		// down the runtime, then let Start finish launching the updater goroutine.
+		waitFor(t, rt.shutdownDone, "Stop runtime shutdown")
+		close(releaseMakeManager)
+
+		if err := <-startErrCh; err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := <-stopErrCh; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		assertClosedTelemetrySession(t, stateDir)
+	})
+
+	t.Run("during_telemetry_open", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+
+		inOpenTel := make(chan struct{})
+		releaseOpenTel := make(chan struct{})
+		rt := newOrderedStopRuntime(nil)
+
+		r := NewRunner()
+		r.loadConfig = func(string, string, func() time.Time) (*loadedConfig, error) {
+			return &loadedConfig{file: testPathFile()}, nil
+		}
+		r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+			return rt, &fakeStatus{}, nil
+		}
+		r.openTelemetry = func(cfg telemetry.Config) (*telemetry.Recorder, error) {
+			rec, err := telemetry.Open(cfg)
+			close(inOpenTel)
+			<-releaseOpenTel
+			return rec, err
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- r.Start(&Config{TunFD: 5, StateDir: stateDir}, &fakeProtector{})
+		}()
+
+		waitFor(t, inOpenTel, "openTelemetry entry")
+
+		stopErrCh := make(chan error, 1)
+		go func() {
+			stopErrCh <- r.Stop()
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if r.Status().State == stateStopping {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := r.Status().State; got != stateStopping {
+			close(releaseOpenTel)
+			t.Fatalf("status while stopping during openTelemetry = %q, want %q", got, stateStopping)
+		}
+
+		close(releaseOpenTel)
+
+		if err := <-stopErrCh; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if err := <-startErrCh; !errors.Is(err, errStartCanceled) {
+			t.Fatalf("Start err = %v, want %v", err, errStartCanceled)
+		}
+		assertClosedTelemetrySession(t, stateDir)
+	})
 }

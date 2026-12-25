@@ -19,6 +19,8 @@ import (
 
 const updaterStopTimeout = 10 * time.Second
 
+var errApplierClosed = errors.New("androidvpn: session stopped")
+
 // liveConfig holds the path configuration served by a running Android VPN
 // session. The engine's HopResolver and ProbeTargetFor read it atomically on
 // every use so paths added or rebuilt by a bundle update resolve to the new
@@ -68,8 +70,54 @@ type bundleApplier struct {
 	// onError records an apply failure while keeping the previous config.
 	onError func(err error)
 
+	closing    atomic.Bool
 	mu         sync.Mutex
+	closed     bool
 	appliedSeq uint64
+}
+
+func (b *bundleApplier) beginClose() {
+	b.closing.Store(true)
+}
+
+// close marks the applier closed under b.mu so no subsequent apply can touch
+// the runtime. It waits up to timeout for any in-flight apply to finish.
+// When close returns true, b.closed is true and no apply is running or can
+// start, so the caller may shut down the runtime immediately.
+// When close returns false (an in-flight apply is still holding b.mu after
+// timeout), onLateClose runs as soon as that apply releases b.mu and b.closed
+// has been set, keeping Shutdown ordered after SetPaths without letting Stop
+// block forever.
+func (b *bundleApplier) close(timeout time.Duration, onLateClose func()) bool {
+	b.closing.Store(true)
+	if b.mu.TryLock() {
+		b.closed = true
+		b.mu.Unlock()
+		return true
+	}
+	done := make(chan struct{})
+	var handedOff atomic.Bool
+	go func() {
+		b.mu.Lock()
+		b.closed = true
+		b.mu.Unlock()
+		if handedOff.Swap(true) && onLateClose != nil {
+			onLateClose()
+		}
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		if handedOff.Swap(true) {
+			<-done
+			return true
+		}
+		return false
+	}
 }
 
 func compileActive(b *enroll.ActiveBundle) (*pathconf.File, error) {
@@ -94,6 +142,9 @@ func (b *bundleApplier) apply(ctx context.Context, active *enroll.ActiveBundle) 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.closed || b.closing.Load() {
+		return errApplierClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -113,6 +164,9 @@ func (b *bundleApplier) apply(ctx context.Context, active *enroll.ActiveBundle) 
 		compile = compileActive
 	}
 	next, err := compile(active)
+	if b.closed || b.closing.Load() {
+		return errApplierClosed
+	}
 	var revokedMsg string
 	switch {
 	case errors.Is(err, pathconf.ErrNoCredentials):
@@ -135,13 +189,22 @@ func (b *bundleApplier) apply(ctx context.Context, active *enroll.ActiveBundle) 
 		}
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := b.switchToLocked(ctx, next); err != nil {
+		if b.closed || b.closing.Load() {
+			return errApplierClosed
+		}
 		err = fmt.Errorf("bundle update: %w", err)
 		if b.onError != nil {
 			b.onError(err)
 		}
 		return err
+	}
+	if b.closed || b.closing.Load() {
+		return errApplierClosed
 	}
 	b.appliedSeq = seq
 	if b.onApplied != nil {
@@ -156,7 +219,7 @@ func (b *bundleApplier) switchToLocked(ctx context.Context, next *pathconf.File)
 	b.live.cur.Store(next)
 	if err := b.setter.SetPaths(ctx, next.Candidates(), rebuild); err != nil {
 		b.live.cur.Store(prev)
-		if prev != nil {
+		if prev != nil && !b.closed && !b.closing.Load() && ctx.Err() == nil {
 			_ = b.setter.SetPaths(ctx, prev.Candidates(), rebuild)
 		}
 		return err
