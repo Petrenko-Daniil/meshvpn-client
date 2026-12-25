@@ -55,6 +55,27 @@ type Config struct {
 	Args []string
 }
 
+func validateConfig(c Config) error {
+	if c.Name == "" {
+		return errors.New("service: Name is required")
+	}
+	if strings.ContainsRune(c.Name, 0) {
+		return errors.New("service: Name contains NUL byte")
+	}
+	if c.Exe == "" {
+		return errors.New("service: Exe is required")
+	}
+	if strings.ContainsRune(c.Exe, 0) {
+		return errors.New("service: Exe contains NUL byte")
+	}
+	for _, a := range c.Args {
+		if strings.ContainsRune(a, 0) {
+			return errors.New("service: argument contains NUL byte")
+		}
+	}
+	return nil
+}
+
 // RecoveryActionKind identifies an SCM failure recovery action.
 type RecoveryActionKind uint8
 

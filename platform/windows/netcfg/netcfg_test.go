@@ -3,6 +3,7 @@ package netcfg
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"meshvpn.local/client/platform/linux/sysexec"
@@ -19,7 +20,9 @@ func noHostProbe(t *testing.T) {
 func TestDefaultGateway(t *testing.T) {
 	gw := netip.MustParseAddr("192.168.1.1")
 	ifs := []Interface{
-		{Name: "mvtun0", Index: 9, Up: true, Gateway: netip.MustParseAddr("198.18.0.2"), Metric: 1},
+		{Name: "MVTUN0", Index: 9, Up: true, Gateway: netip.MustParseAddr("198.18.0.2"), Metric: 1},
+		{Name: "Loopback Pseudo-Interface 1", Index: 1, Up: true, Loopback: true, Gateway: netip.MustParseAddr("10.0.0.1"), Metric: 1},
+		{Name: "loopback-gw", Index: 2, Up: true, Gateway: netip.MustParseAddr("127.0.0.1"), Metric: 2},
 		{Name: "down", Index: 3, Up: false, Gateway: netip.MustParseAddr("10.0.0.1"), Metric: 2},
 		{Name: "no-gw", Index: 4, Up: true, Metric: 3},
 		{Name: "Wi-Fi", Index: 7, Up: true, Gateway: gw, Metric: 35},
@@ -29,18 +32,45 @@ func TestDefaultGateway(t *testing.T) {
 	if err != nil || got.Name != "Wi-Fi" || got.Gateway != gw {
 		t.Fatalf("got %+v %v", got, err)
 	}
-	if _, err := DefaultGateway(ifs[:3], "mvtun0"); err == nil {
+	if _, err := DefaultGateway(ifs[:5], "mvtun0"); err == nil {
 		t.Fatal("no gateway accepted")
 	}
 	cg := CurrentGateway(ifs, "mvtun0")
 	if !cg.Present || cg.IfIndex != 7 || cg.Iface != "Wi-Fi" || cg.NextHop != gw || cg.Metric != 35 {
 		t.Fatalf("CurrentGateway: %+v", cg)
 	}
-	if CurrentGateway(ifs[:3], "mvtun0").Present {
+	if CurrentGateway(ifs[:5], "mvtun0").Present {
 		t.Fatal("expected Present=false when no gateway exists")
 	}
-	if i, err := Find(ifs, "Ethernet"); err != nil || i.Index != 5 {
+	if i, err := Find(ifs, "ethernet"); err != nil || i.Index != 5 {
 		t.Fatalf("find: %+v %v", i, err)
+	}
+}
+
+func TestLocalLAN(t *testing.T) {
+	p := netip.MustParsePrefix
+	ifs := []Interface{
+		{Name: "Loopback", Up: true, Loopback: true, Prefixes: []netip.Prefix{p("10.0.0.1/8")}},
+		{Name: "MVTUN0", Up: true, Prefixes: []netip.Prefix{p("192.168.99.1/24")}},
+		{Name: "Down", Up: false, Prefixes: []netip.Prefix{p("172.16.0.1/16")}},
+		{Name: "Wi-Fi", Up: true, Prefixes: []netip.Prefix{
+			p("192.168.10.5/24"),
+			p("203.0.113.5/24"), // public, ignored
+			p("fe80::1/64"),
+		}},
+		{Name: "Ethernet", Up: true, Prefixes: []netip.Prefix{
+			p("10.20.0.4/16"),
+			p("192.168.10.9/24"), // duplicate after mask
+		}},
+	}
+	got := LocalLAN(ifs, "mvtun0")
+	want := []netip.Prefix{
+		p("10.20.0.0/16"),
+		p("192.168.10.0/24"),
+		p("fe80::/64"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("LocalLAN = %v, want %v", got, want)
 	}
 }
 
@@ -76,6 +106,9 @@ func TestRouteCommands(t *testing.T) {
 	}
 	if SetDNS(ctx, f, 0, netip.MustParseAddr("198.18.0.3")) == nil {
 		t.Fatal("interface 0 accepted")
+	}
+	if SetDNS(ctx, f, 7, netip.IPv4Unspecified()) == nil {
+		t.Fatal("unspecified DNS address accepted")
 	}
 	if ClearDNS(ctx, f, 0) == nil {
 		t.Fatal("ClearDNS interface 0 accepted")

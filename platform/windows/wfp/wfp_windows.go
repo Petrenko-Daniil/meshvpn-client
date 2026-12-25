@@ -156,11 +156,12 @@ func withEngine(fn func(h uintptr) error) error {
 	}
 	session := newSession(name)
 	var h uintptr
-	if err := call(procEngineOpen0, 0, rpcCAuthnWinNT, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&h))); err != nil {
-		runtime.KeepAlive(name)
+	err = call(procEngineOpen0, 0, rpcCAuthnWinNT, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&h)))
+	runtime.KeepAlive(&session)
+	runtime.KeepAlive(name)
+	if err != nil {
 		return fmt.Errorf("wfp: open engine (administrator rights needed): %w", err)
 	}
-	runtime.KeepAlive(name)
 	defer func() { _ = call(procEngineClose0, h) }()
 	return fn(h)
 }
@@ -185,16 +186,20 @@ func ensureProviderAndSublayer(h uintptr) error {
 	if err != nil {
 		return err
 	}
+	defer runtime.KeepAlive(name)
+	defer runtime.KeepAlive(desc)
 	prov := newProvider(name, desc)
-	if err := call(procProviderAdd0, h, uintptr(unsafe.Pointer(&prov)), 0); err != nil && !isCode(err, fwpEAlreadyExists) {
+	err = call(procProviderAdd0, h, uintptr(unsafe.Pointer(&prov)), 0)
+	runtime.KeepAlive(&prov)
+	if err != nil && !isCode(err, fwpEAlreadyExists) {
 		return err
 	}
 	sub := newSublayer(name, desc)
-	if err := call(procSubLayerAdd0, h, uintptr(unsafe.Pointer(&sub)), 0); err != nil && !isCode(err, fwpEAlreadyExists) {
+	err = call(procSubLayerAdd0, h, uintptr(unsafe.Pointer(&sub)), 0)
+	runtime.KeepAlive(&sub)
+	if err != nil && !isCode(err, fwpEAlreadyExists) {
 		return err
 	}
-	runtime.KeepAlive(name)
-	runtime.KeepAlive(desc)
 	return nil
 }
 
@@ -395,6 +400,8 @@ func addFilter(h uintptr, f Filter, apps map[string]*fwpByteBlob) error {
 	}
 	var id uint64
 	err = call(procFilterAdd0, h, uintptr(unsafe.Pointer(&wf)), 0, uintptr(unsafe.Pointer(&id)))
+	runtime.KeepAlive(&wf)
+	runtime.KeepAlive(&id)
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(conds)
 	runtime.KeepAlive(name)

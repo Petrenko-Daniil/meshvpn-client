@@ -3,6 +3,7 @@
 package netcfg
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,8 +25,14 @@ func init() {
 }
 
 func isExecRunner(run sysexec.Runner) bool {
-	_, ok := run.(sysexec.Exec)
-	return ok
+	switch r := run.(type) {
+	case sysexec.Exec:
+		return true
+	case *sysexec.Exec:
+		return r != nil
+	default:
+		return false
+	}
 }
 
 func ipv4SockaddrInet(addr netip.Addr) windows.RawSockaddrInet {
@@ -67,7 +74,10 @@ func routeAbsentNative(r Route) (bool, error) {
 // deleteRouteNative removes r through IP Helper API (GetIpForwardEntry2 +
 // DeleteIpForwardEntry2), avoiding localized netsh output parsing and OEM
 // codepage issues on non-English Windows.
-func deleteRouteNative(r Route) error {
+func deleteRouteNative(ctx context.Context, r Route) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	row := routeRow(r)
 	if err := windows.GetIpForwardEntry2(&row); err != nil {
 		if isWindowsNotFound(err) {

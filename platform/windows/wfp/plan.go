@@ -261,10 +261,14 @@ func Plan(c Config) ([]Filter, error) {
 			return nil, errors.New("wfp: MonitorApp must not be the client executable")
 		}
 	}
+	eps := make([]Endpoint, 0, len(c.Endpoints))
 	for _, e := range c.Endpoints {
-		if !e.Addr.IsValid() || e.Port == 0 || (e.Proto != "tcp" && e.Proto != "udp") {
+		addr := e.Addr.Unmap().WithZone("")
+		if !addr.IsValid() || addr.IsUnspecified() || e.Port == 0 || (e.Proto != "tcp" && e.Proto != "udp") {
 			return nil, fmt.Errorf("wfp: invalid endpoint %v:%d/%s", e.Addr, e.Port, e.Proto)
 		}
+		e.Addr = addr
+		eps = append(eps, e)
 	}
 	all := []Layer{ConnectV4, ConnectV6, RecvAcceptV4, RecvAcceptV6}
 	var out []Filter
@@ -288,7 +292,6 @@ func Plan(c Config) ([]Filter, error) {
 			add("tun", l, Permit, WeightTUN, Condition{Field: FieldLocalInterface, Num: c.TUNLUID})
 		}
 	}
-	eps := slices.Clone(c.Endpoints)
 	slices.SortFunc(eps, func(a, b Endpoint) int {
 		if r := a.Addr.Compare(b.Addr); r != 0 {
 			return r
@@ -301,16 +304,15 @@ func Plan(c Config) ([]Filter, error) {
 	eps = slices.Compact(eps)
 	for _, e := range eps {
 		l, proto := ConnectV4, uint64(ProtoTCP)
-		if e.Addr.Unmap().Is6() {
+		if e.Addr.Is6() {
 			l = ConnectV6
 		}
 		if e.Proto == "udp" {
 			proto = ProtoUDP
 		}
-		addr := e.Addr.Unmap()
-		add("endpoint "+netip.AddrPortFrom(addr, e.Port).String()+"/"+e.Proto, l, Permit, WeightEndpoint,
+		add("endpoint "+netip.AddrPortFrom(e.Addr, e.Port).String()+"/"+e.Proto, l, Permit, WeightEndpoint,
 			Condition{Field: FieldAppID, App: c.App},
-			Condition{Field: FieldRemoteAddr, Prefix: netip.PrefixFrom(addr, addr.BitLen())},
+			Condition{Field: FieldRemoteAddr, Prefix: netip.PrefixFrom(e.Addr, e.Addr.BitLen())},
 			Condition{Field: FieldRemotePort, Num: uint64(e.Port)},
 			Condition{Field: FieldProtocol, Num: proto})
 	}
@@ -332,18 +334,12 @@ func Plan(c Config) ([]Filter, error) {
 		}
 		add("ipv6 neighbour discovery", l, Permit, WeightLink, nd...)
 	}
+	lan, err := normalizeLAN(c.LAN)
+	if err != nil {
+		return nil, err
+	}
 	var lan4, lan6 []Condition
-	for _, p := range c.LAN {
-		if !p.IsValid() {
-			return nil, fmt.Errorf("wfp: invalid LAN prefix %v", p)
-		}
-		if p.Addr().Is4In6() {
-			if p.Bits() < 96 {
-				return nil, fmt.Errorf("wfp: invalid IPv4-mapped LAN prefix %v", p)
-			}
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-		}
-		p = p.Masked()
+	for _, p := range lan {
 		cond := Condition{Field: FieldRemoteAddr, Prefix: p}
 		if p.Addr().Is4() {
 			lan4 = append(lan4, cond)
@@ -368,6 +364,39 @@ func Plan(c Config) ([]Filter, error) {
 	}
 	if !c.InboundReplies || !c.IPv6Tunnel {
 		add("block inbound", RecvAcceptV6, Block, WeightBlockAll)
+	}
+	return out, nil
+}
+
+func normalizeLAN(in []netip.Prefix) ([]netip.Prefix, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	norm := make([]netip.Prefix, 0, len(in))
+	for _, p := range in {
+		if !p.IsValid() {
+			return nil, fmt.Errorf("wfp: invalid LAN prefix %v", p)
+		}
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return nil, fmt.Errorf("wfp: invalid IPv4-mapped LAN prefix %v", p)
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		norm = append(norm, p.Masked())
+	}
+	slices.SortFunc(norm, func(a, b netip.Prefix) int {
+		if r := a.Addr().Compare(b.Addr()); r != 0 {
+			return r
+		}
+		return a.Bits() - b.Bits()
+	})
+	out := make([]netip.Prefix, 0, len(norm))
+	for _, p := range norm {
+		if len(out) > 0 && out[len(out)-1].Bits() <= p.Bits() && out[len(out)-1].Contains(p.Addr()) {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out, nil
 }

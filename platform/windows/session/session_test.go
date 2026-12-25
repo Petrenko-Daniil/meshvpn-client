@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -769,5 +770,138 @@ func TestRecoverMetricFailureStillAppliesDNS(t *testing.T) {
 	if !strings.Contains(joined, "set dnsservers name=23 source=static address=198.18.0.3") ||
 		!strings.Contains(joined, "ipconfig /flushdns") {
 		t.Fatalf("DNS/flush skipped after metric failure:\n%s", joined)
+	}
+}
+
+func TestAttachInvalidWFPPlanDoesNotWriteState(t *testing.T) {
+	w := &world{}
+	s := newSession(t, w)
+	s.Config.App = "" // invalid for wfp.Plan
+	if err := s.Attach(context.Background()); err == nil {
+		t.Fatal("expected Attach error for empty App")
+	}
+	if _, err := os.Stat(s.Config.StateFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file written despite invalid WFP plan: %v", err)
+	}
+}
+
+func TestAutoLANRefreshAndRecover(t *testing.T) {
+	p := netip.MustParsePrefix
+	ctx := context.Background()
+	w := &world{}
+	s := newSession(t, w)
+	s.Config.LAN = nil
+	s.Config.AutoLAN = true
+	s.Config.ExtraLAN = []netip.Prefix{p("10.99.0.0/16")}
+
+	var ifs []netcfg.Interface
+	var ifErr error
+	s.Interfaces = func() ([]netcfg.Interface, error) { return ifs, ifErr }
+
+	// Boot before DHCP: no adapter prefixes yet, only ExtraLAN is permitted.
+	ifs = []netcfg.Interface{
+		{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+	}
+	if err := s.Lock(ctx); err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if !slices.Equal(w.installed.LAN, []netip.Prefix{p("10.99.0.0/16")}) {
+		t.Fatalf("Lock LAN = %v, want [10.99.0.0/16]", w.installed.LAN)
+	}
+
+	// DHCP assigns 192.168.10.5/24 (plus a public prefix that must be ignored).
+	ifs = []netcfg.Interface{
+		{
+			Name:     "Wi-Fi",
+			Index:    7,
+			LUID:     0x47000000000001,
+			Up:       true,
+			Gateway:  netip.MustParseAddr("192.168.10.1"),
+			Metric:   35,
+			Prefixes: []netip.Prefix{p("192.168.10.5/24"), p("203.0.113.5/24")},
+		},
+		{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+	}
+	if err := s.Attach(ctx); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	w.log = nil
+	if err := s.RefreshLAN(ctx); err != nil {
+		t.Fatalf("RefreshLAN: %v", err)
+	}
+	wantLAN := []netip.Prefix{p("192.168.10.0/24"), p("10.99.0.0/16")}
+	if !slices.Equal(w.installed.LAN, wantLAN) || w.installed.TUNLUID != 0x83000000000003 {
+		t.Fatalf("after RefreshLAN: lan=%v luid=%#x", w.installed.LAN, w.installed.TUNLUID)
+	}
+	if len(w.log) != 1 || !strings.HasPrefix(w.log[0], "wfp apply ") {
+		t.Fatalf("expected single wfp apply, got %v", w.log)
+	}
+
+	// Unchanged RefreshLAN is a no-op.
+	w.log = nil
+	if err := s.RefreshLAN(ctx); err != nil {
+		t.Fatalf("RefreshLAN unchanged: %v", err)
+	}
+	if len(w.log) != 0 {
+		t.Fatalf("unexpected WFP call on unchanged LAN: %v", w.log)
+	}
+
+	// AllowEndpoints preserves the refreshed AutoLAN set.
+	if err := s.AllowEndpoints(ctx, []wfp.Endpoint{epNew}); err != nil {
+		t.Fatalf("AllowEndpoints: %v", err)
+	}
+	if !slices.Equal(w.installed.LAN, wantLAN) {
+		t.Fatalf("AllowEndpoints lost refreshed LAN: %v", w.installed.LAN)
+	}
+
+	// Wi-Fi switch in Recover updates both routes and WFP LAN atomically.
+	ifs = []netcfg.Interface{
+		{
+			Name:     "Wi-Fi-2",
+			Index:    12,
+			LUID:     0x91000000000004,
+			Up:       true,
+			Gateway:  netip.MustParseAddr("10.20.0.1"),
+			Metric:   25,
+			Prefixes: []netip.Prefix{p("10.20.0.42/24")},
+		},
+		{Name: "mvtun0", Index: 23, LUID: 0x83000000000003, Up: true},
+	}
+	w.log = nil
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	wantSwitched := []netip.Prefix{p("10.20.0.0/24"), p("10.99.0.0/16")}
+	if !slices.Equal(w.installed.LAN, wantSwitched) {
+		t.Fatalf("Recover LAN = %v, want %v", w.installed.LAN, wantSwitched)
+	}
+
+	// Interface error during RefreshLAN must not wipe existing LAN.
+	ifErr = errors.New("adapters unavailable")
+	w.log = nil
+	if err := s.RefreshLAN(ctx); !errors.Is(err, ifErr) {
+		t.Fatalf("RefreshLAN error = %v, want %v", err, ifErr)
+	}
+	if len(w.log) != 0 || !slices.Equal(w.installed.LAN, wantSwitched) {
+		t.Fatalf("RefreshLAN error modified WFP: log=%v lan=%v", w.log, w.installed.LAN)
+	}
+	ifErr = nil
+
+	// After Detach/Unlock, RefreshLAN and UpdateLAN are no-ops.
+	if err := s.Detach(ctx); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	if err := s.Unlock(ctx); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	w.log = nil
+	if err := s.RefreshLAN(ctx); err != nil {
+		t.Fatalf("RefreshLAN after Unlock: %v", err)
+	}
+	if err := s.UpdateLAN(ctx, []netip.Prefix{p("192.168.1.0/24")}); err != nil {
+		t.Fatalf("UpdateLAN after Unlock: %v", err)
+	}
+	if len(w.log) != 0 || w.installed != nil {
+		t.Fatalf("LAN update ran after Unlock: log=%v installed=%+v", w.log, w.installed)
 	}
 }
