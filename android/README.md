@@ -37,22 +37,28 @@ This app uses only the exact symbols currently exported by
 `meshvpn.local/client/androidvpn` (no invented methods):
 
 - `Androidvpn.newRunner()` -> `Runner`
+- `Androidvpn.generateKey(String stateDir, boolean force)` -> `String` (hex public key; private key stays in `noBackupFilesDir/meshvpn/device.key`)
+- `Androidvpn.enroll(String stateDir, String invite, boolean force, long timeoutSeconds)` -> `EnrollResult` (auto-generates `device.key` only when missing; reuses `client/enroll`; redacts tokens and server addresses from errors)
+- `Androidvpn.installBundle(String stateDir, byte[] raw)` -> `long` (verified sequence number; reuses `enroll.Manager.ImportBytes` with full `core/bundle` verification and anti-rollback)
 - `Runner.start(Config, Protector)` (throws `Exception` on Go `error`)
 - `Runner.stop()` (throws `Exception` on Go `error`; safe to call concurrently during `start`)
 - `Runner.status()` -> `Status`
 - `Protector.protect(int fd)` (throws `Exception` when `VpnService.protect(fd)` returns `false`, failing closed)
 - `Config`: `TunFD`, `TunName`, `TunAddress`, `MTU`, `DNSServer`, `IPv4Only`, `StateDir`, `CacheDir`, `PathsFile`, `LogLevel`
 - `Status`: `State`, `Running`, `PathID`, `Server`, `Exit`, `Transport`, `PathState`, `LastError`, `BundleSeq`, `UptimeSeconds`, `DroppedEvents`
+- `EnrollResult`: `Status`, `NetworkID`, `DeviceID`, `Seq`, `CreatedKey`
 
-### Current `androidvpn` gaps (handled transparently in UI)
+### Enrollment & offline bundle flow
 
-The Go `androidvpn` package does not yet expose:
-1. Device key generation (`enroll.GenerateKey`), invite enrollment (`enroll.Manager.Enroll`), or bundle verification/installation (`enroll.Manager.ImportBytes`).
-   - Today, connecting works with either a pre-populated `noBackupFilesDir/meshvpn/{device.key,state.json,bundle.cbor}` directory OR an imported legacy `paths.json` (passed via `Config.PathsFile`).
-   - Importing a `.cbor` bundle stages it as `imported_bundle.cbor` without overwriting `bundle.cbor` (never installing unverified bytes).
-   - Importing an invite (`meshvpn-invite:...` or JSON) validates and stores it as `pending_invite.json` with tokens redacted from all UI text and errors.
-2. An in-Go network-change notification / socket reset callback (`engine/platform.go` uses a no-op interface monitor). `NetworkChangeMonitor` updates `VpnService.setUnderlyingNetworks` at the OS level, but Go-side socket resets and baseline reloads await a future `androidvpn` API addition.
-3. Background bundle updates (`enroll.Updater`) and telemetry inside `androidvpn`.
+- Importing an invite (`meshvpn-invite:...` URI or JSON) validates and stores it in `noBackupFilesDir/meshvpn/pending_invite.json` with tokens and server addresses redacted from errors and UI text.
+- Pressing **Connect** with a pending invite and no active bundle runs `Androidvpn.enroll` **before** `VpnService.Builder.establish()` so enrollment happens before the TUN is up; on success `pending_invite.json` is deleted and the service connects immediately. If a fail-closed TUN blackhole is already open (`ERROR_LOCKED`), enrollment is refused until the user explicitly disconnects.
+- Importing a `.cbor` bundle verifies and installs it atomically via `Androidvpn.installBundle` (never overwriting `bundle.cbor` with unverified bytes).
+
+### Remaining `androidvpn` gaps
+
+1. An in-Go network-change notification / socket reset callback (`engine/platform.go` uses a no-op interface monitor). `NetworkChangeMonitor` updates `VpnService.setUnderlyingNetworks` at the OS level, but Go-side socket resets and baseline reloads await a future `androidvpn` API addition.
+2. Enrolling through `VpnService.protect(fd)` when Android Always-on Lockdown is already active before the first bundle exists.
+3. Re-enrolling onto a different network/device from the UI when an active bundle already exists.
 
 ## Build instructions
 

@@ -151,8 +151,8 @@ class MainActivity : AppCompatActivity() {
                 ConfigStorage.FileImportResult.PathsSaved -> {
                     showFeedback(getString(R.string.msg_import_paths_ok))
                 }
-                ConfigStorage.FileImportResult.BundleStaged -> {
-                    showFeedback(getString(R.string.msg_import_bundle_staged))
+                is ConfigStorage.FileImportResult.BundleInstalled -> {
+                    showFeedback(getString(R.string.msg_import_bundle_installed, result.seq))
                 }
                 is ConfigStorage.FileImportResult.InviteSaved -> {
                     showFeedback(getString(R.string.msg_import_invite_saved))

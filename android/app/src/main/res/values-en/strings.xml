@@ -38,8 +38,8 @@
     <string name="config_none">No configuration loaded. Import a bundle, paths.json, or invite.</string>
     <string name="config_active_bundle">Active bundle (bundle.cbor) found.</string>
     <string name="config_paths_file">Using paths.json (%1$s).</string>
-    <string name="config_staged_bundle">Staged bundle saved (imported_bundle.cbor). Verification and install are not yet wired in androidvpn.</string>
-    <string name="config_pending_invite">Pending invite saved: network %1$s…, device %2$s…, authorities: %3$d. Enrollment is not yet wired in androidvpn.</string>
+    <string name="config_staged_bundle">Staged bundle found (imported_bundle.cbor). Re-import it to verify and install.</string>
+    <string name="config_pending_invite">Pending invite saved: network %1$s…, device %2$s…, authorities: %3$d. Tap Connect to enroll and connect.</string>
     <string name="btn_import_file">Import file (bundle / paths.json)</string>
     <string name="btn_import_invite">Enter invite</string>
     <string name="btn_clear_paths">Clear paths.json</string>
@@ -50,11 +50,12 @@
     <string name="dialog_cancel">Cancel</string>
 
     <string name="msg_import_paths_ok">paths.json saved.</string>
-    <string name="msg_import_bundle_staged">bundle.cbor saved as imported_bundle.cbor. Verification and install require an import API in androidvpn.</string>
-    <string name="msg_import_invite_saved">Invite validated and saved locally. Token redacted. Activation requires an enroll API in androidvpn.</string>
+    <string name="msg_import_bundle_installed">Bundle verified and installed (seq %1$d).</string>
+    <string name="msg_import_invite_saved">Invite validated and saved locally. Token redacted. Tap Connect to enroll and connect.</string>
     <string name="msg_import_error">Import error: %1$s</string>
     <string name="msg_vpn_permission_denied">VPN permission denied.</string>
-    <string name="msg_no_config_before_connect">Add an active bundle.cbor + device.key + state.json or import paths.json first.</string>
+    <string name="msg_no_config_before_connect">Enter an invite, add an active bundle.cbor + device.key + state.json, or import paths.json first.</string>
+    <string name="msg_enroll_blocked_tun_locked">Disconnect the locked VPN session first, then retry enrolling the pending invite.</string>
     <string name="msg_paths_cleared">paths.json removed.</string>
 
     <string name="notif_channel_name">MeshVPN Status</string>
