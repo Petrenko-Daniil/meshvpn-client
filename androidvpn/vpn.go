@@ -42,7 +42,11 @@ const (
 	stateError      = "error"
 )
 
-var errStartCanceled = errors.New("androidvpn: start canceled")
+var (
+	errStartCanceled = errors.New("androidvpn: start canceled")
+	errStopping      = errors.New("androidvpn: still stopping previous session")
+	errStopTimeout   = errors.New("androidvpn: timed out waiting for bundle update to stop")
+)
 
 // Protector is implemented by Android's VpnService (wrapping
 // VpnService.protect(fd)) to exempt outbound engine sockets from the VPN
@@ -164,6 +168,11 @@ type startFlight struct {
 	err  error
 }
 
+type stopFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // Runner manages one in-process MeshVPN client session for Android VpnService.
 type Runner struct {
 	newRuntime    func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
@@ -180,6 +189,7 @@ type Runner struct {
 	running       bool
 	stopRequested bool
 	starting      *startFlight
+	stopping      *stopFlight
 	startedAt     time.Time
 	lastError     string
 	bundleSeq     uint64
@@ -358,9 +368,13 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 	}
 
 	r.mu.Lock()
-	if r.running || r.state == stateStarting || r.state == stateStopping || r.starting != nil {
+	if r.running || r.state == stateStarting || r.starting != nil {
 		r.mu.Unlock()
 		return errors.New("androidvpn: already running")
+	}
+	if r.state == stateStopping || r.stopping != nil {
+		r.mu.Unlock()
+		return errStopping
 	}
 	flight := &startFlight{done: make(chan struct{})}
 	r.state = stateStarting
@@ -652,6 +666,11 @@ func (r *Runner) Stop() error {
 		<-flight.done
 		return flight.err
 	}
+	if r.stopping != nil {
+		sf := r.stopping
+		r.mu.Unlock()
+		return r.waitStop(sf)
+	}
 	if !r.running || r.rt == nil {
 		r.mu.Unlock()
 		return nil
@@ -661,6 +680,7 @@ func (r *Runner) Stop() error {
 	ap := r.applier
 	cancel := r.sessionCancel
 	wg := r.sessionWG
+	sf := &stopFlight{done: make(chan struct{})}
 	r.recorder = nil
 	r.rt = nil
 	r.snap = nil
@@ -674,6 +694,8 @@ func (r *Runner) Stop() error {
 	r.fromBundle = false
 	r.running = false
 	r.state = stateStopping
+	r.lastError = ""
+	r.stopping = sf
 	r.mu.Unlock()
 
 	if ap != nil {
@@ -688,40 +710,79 @@ func (r *Runner) Stop() error {
 	}
 	deadline := time.Now().Add(timeout)
 
-	var err error
-	if ap != nil {
-		if ap.close(timeout, func() { _ = rt.Shutdown() }) {
-			err = rt.Shutdown()
+	finish := func(err error) {
+		r.mu.Lock()
+		r.startedAt = time.Time{}
+		r.stopping = nil
+		sf.err = err
+		if err != nil {
+			r.state = stateError
+			r.lastError = sanitizeErr(err)
 		} else {
-			err = errors.New("androidvpn: timed out waiting for bundle update to stop")
+			r.state = stateStopped
+			r.lastError = ""
 		}
-	} else {
-		err = rt.Shutdown()
-	}
-	if wg != nil {
-		if rem := time.Until(deadline); rem > 0 {
-			waitGroupTimeout(wg, rem)
-		}
-	}
-	if rec != nil {
-		if recErr := rec.RecordSessionDown(telemetry.DownUser, ""); err == nil {
-			err = recErr
-		}
-		if recErr := rec.Close(); err == nil {
-			err = recErr
-		}
+		r.mu.Unlock()
+		close(sf.done)
 	}
 
+	shutdown := func() {
+		err := rt.Shutdown()
+		if wg != nil {
+			if rem := time.Until(deadline); rem > 0 {
+				waitGroupTimeout(wg, rem)
+			}
+		}
+		if rec != nil {
+			if recErr := rec.RecordSessionDown(telemetry.DownUser, ""); err == nil {
+				err = recErr
+			}
+			if recErr := rec.Close(); err == nil {
+				err = recErr
+			}
+		}
+		finish(err)
+	}
+
+	if ap == nil {
+		shutdown()
+		return sf.err
+	}
+	if ap.close(timeout, shutdown) {
+		return sf.err
+	}
 	r.mu.Lock()
-	r.startedAt = time.Time{}
-	if err != nil {
-		r.state = stateError
-		r.lastError = sanitizeErr(err)
-	} else {
-		r.state = stateStopped
+	if r.stopping == sf {
+		r.lastError = sanitizeErr(errStopTimeout)
+		r.mu.Unlock()
+		return errStopTimeout
 	}
 	r.mu.Unlock()
-	return err
+	<-sf.done
+	return sf.err
+}
+
+func (r *Runner) waitStop(sf *stopFlight) error {
+	timeout := r.stopTimeout
+	if timeout <= 0 {
+		timeout = updaterStopTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-sf.done:
+		return sf.err
+	case <-timer.C:
+		r.mu.Lock()
+		if r.stopping == sf {
+			r.lastError = sanitizeErr(errStopTimeout)
+			r.mu.Unlock()
+			return errStopTimeout
+		}
+		r.mu.Unlock()
+		<-sf.done
+		return sf.err
+	}
 }
 
 // Status returns a secret-free snapshot of the runner state.

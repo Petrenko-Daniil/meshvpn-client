@@ -81,30 +81,30 @@ func (b *bundleApplier) beginClose() {
 }
 
 // close marks the applier closed under b.mu so no subsequent apply can touch
-// the runtime. It waits up to timeout for any in-flight apply to finish.
-// When close returns true, b.closed is true and no apply is running or can
-// start, so the caller may shut down the runtime immediately.
-// When close returns false (an in-flight apply is still holding b.mu after
-// timeout), onLateClose runs as soon as that apply releases b.mu and b.closed
-// has been set, keeping Shutdown ordered after SetPaths without letting Stop
-// block forever.
-func (b *bundleApplier) close(timeout time.Duration, onLateClose func()) bool {
+// the runtime, then invokes shutdown exactly once (if non-nil) once b.mu is
+// acquired and b.closed is set. It waits up to timeout for that sequence to
+// complete and returns true if it finished in time, or false if an in-flight
+// apply or shutdown is still running (in which case the single background
+// goroutine still finishes closing and running shutdown).
+func (b *bundleApplier) close(timeout time.Duration, shutdown func()) bool {
 	b.closing.Store(true)
 	if b.mu.TryLock() {
 		b.closed = true
 		b.mu.Unlock()
+		if shutdown != nil {
+			shutdown()
+		}
 		return true
 	}
 	done := make(chan struct{})
-	var handedOff atomic.Bool
 	go func() {
+		defer close(done)
 		b.mu.Lock()
 		b.closed = true
 		b.mu.Unlock()
-		if handedOff.Swap(true) && onLateClose != nil {
-			onLateClose()
+		if shutdown != nil {
+			shutdown()
 		}
-		close(done)
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -112,10 +112,6 @@ func (b *bundleApplier) close(timeout time.Duration, onLateClose func()) bool {
 	case <-done:
 		return true
 	case <-timer.C:
-		if handedOff.Swap(true) {
-			<-done
-			return true
-		}
 		return false
 	}
 }

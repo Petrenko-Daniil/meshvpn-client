@@ -1324,9 +1324,11 @@ type orderedStopRuntime struct {
 	setPathsCalls           int
 	setPathsAfterShutdown   int
 	shutdownWhileInSetPaths bool
+	shutdownCalls           int
 	shutdownCalled          bool
 	shutdownDone            chan struct{}
 	onSetPaths              func(call int) error
+	onShutdown              func() error
 }
 
 func newOrderedStopRuntime(onSetPaths func(call int) error) *orderedStopRuntime {
@@ -1366,13 +1368,25 @@ func (rt *orderedStopRuntime) Shutdown() error {
 	if rt.inSetPaths > 0 {
 		rt.shutdownWhileInSetPaths = true
 	}
+	rt.shutdownCalls++
 	first := !rt.shutdownCalled
 	rt.shutdownCalled = true
+	onShutdown := rt.onShutdown
 	rt.mu.Unlock()
+	var err error
+	if onShutdown != nil {
+		err = onShutdown()
+	}
 	if first {
 		close(rt.shutdownDone)
 	}
-	return nil
+	return err
+}
+
+func (rt *orderedStopRuntime) shutdownCount() int {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.shutdownCalls
 }
 
 func (rt *orderedStopRuntime) stats() (calls, afterShutdown int, shutdownCalled, overlap bool) {
@@ -1494,8 +1508,10 @@ func TestStopBlocksLateApplyAfterUpdateGoroutineTimeout(t *testing.T) {
 // TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever verifies that
 // if SetPaths is already running and ignores its context (like Engine.EnsurePaths),
 // Stop returns promptly after stopTimeout without shutting down the engine
-// concurrently, skips rollback SetPaths, defers Shutdown until SetPaths exits,
-// and rejects any subsequent apply.
+// concurrently, keeps the runner in stateStopping (rejecting Start until the
+// deferred shutdown completes), skips rollback SetPaths, runs Shutdown exactly
+// once strictly after SetPaths exits, rejects any subsequent apply, and allows
+// restart once late shutdown completes.
 func TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever(t *testing.T) {
 	f := newBundleFixture(t)
 	stateDir := filepath.Join(t.TempDir(), "state")
@@ -1531,10 +1547,15 @@ func TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever(t *testing.T
 		return nil
 	})
 
+	newRuntimeCalls := 0
 	r := NewRunner()
 	r.stopTimeout = 30 * time.Millisecond
 	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
-		return rt, &fakeStatus{}, nil
+		newRuntimeCalls++
+		if newRuntimeCalls == 1 {
+			return rt, &fakeStatus{}, nil
+		}
+		return newOrderedStopRuntime(nil), &fakeStatus{}, nil
 	}
 
 	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
@@ -1563,13 +1584,29 @@ func TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever(t *testing.T
 		close(releaseSetPaths)
 		t.Fatal("Stop blocked forever while SetPaths was stuck")
 	}
-	if stopErr == nil {
+	if !errors.Is(stopErr, errStopTimeout) {
 		close(releaseSetPaths)
-		t.Fatal("expected Stop to report timeout error while SetPaths was stuck")
+		t.Fatalf("Stop err = %v, want %v", stopErr, errStopTimeout)
 	}
-	if st := r.Status(); st.Running || st.State != stateError {
+	if st := r.Status(); st.Running || st.State != stateStopping || st.LastError != sanitizeErr(errStopTimeout) {
 		close(releaseSetPaths)
-		t.Fatalf("status after timed-out Stop = %+v, want stopped error state", st)
+		t.Fatalf("status after timed-out Stop = %+v, want stopping with timeout error", st)
+	}
+
+	// Start must be rejected while the deferred shutdown is still pending.
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); !errors.Is(err, errStopping) {
+		close(releaseSetPaths)
+		t.Fatalf("Start while stopping err = %v, want %v", err, errStopping)
+	}
+	if newRuntimeCalls != 1 {
+		close(releaseSetPaths)
+		t.Fatalf("newRuntime called %d times while stopping, want 1", newRuntimeCalls)
+	}
+
+	// A second Stop while still stuck must also return timeout without calling Shutdown.
+	if err := r.Stop(); !errors.Is(err, errStopTimeout) {
+		close(releaseSetPaths)
+		t.Fatalf("second Stop while stopping err = %v, want %v", err, errStopTimeout)
 	}
 
 	// Shutdown must not have run while SetPaths is still active.
@@ -1579,10 +1616,19 @@ func TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever(t *testing.T
 		t.Fatalf("Shutdown raced in-flight SetPaths: shutdownCalled=%v overlap=%v", shutdownCalled, overlap)
 	}
 
+	r.mu.Lock()
+	sf := r.stopping
+	r.mu.Unlock()
+	if sf == nil {
+		close(releaseSetPaths)
+		t.Fatal("expected pending stopFlight while in stateStopping")
+	}
+
 	// Release the stuck SetPaths; Shutdown must now run strictly after it exits,
 	// and switchToLocked must skip rollback SetPaths while stopping.
 	close(releaseSetPaths)
 	waitFor(t, rt.shutdownDone, "deferred Shutdown after SetPaths")
+	waitFor(t, sf.done, "late stop completion")
 
 	if err := <-applyErrCh; !errors.Is(err, errApplierClosed) {
 		t.Fatalf("ApplyBundle err = %v, want %v", err, errApplierClosed)
@@ -1601,6 +1647,335 @@ func TestStopOrdersShutdownAfterStuckSetPathsWithoutBlockingForever(t *testing.T
 		t.Fatalf("unexpected runtime ordering: calls=%d afterShutdown=%d shutdownCalled=%v overlap=%v",
 			calls, afterShutdown, shutdownCalled, overlap)
 	}
+	if got := rt.shutdownCount(); got != 1 {
+		t.Fatalf("Shutdown called %d times, want 1", got)
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after late shutdown = %+v, want stopped with empty LastError", st)
+	}
+	assertClosedTelemetrySession(t, stateDir)
+
+	// Once late shutdown completed, restarting on the same TUN fd succeeds.
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start after late shutdown: %v", err)
+	}
+	if newRuntimeCalls != 2 {
+		t.Fatalf("newRuntimeCalls = %d, want 2", newRuntimeCalls)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+// TestStopLateShutdownErrorThenRestart verifies that if the deferred shutdown
+// after a timed-out Stop returns an error, the runner transitions from
+// stateStopping (where Start is rejected) to stateError (with that error), and
+// only then allows a fresh Start.
+func TestStopLateShutdownErrorThenRestart(t *testing.T) {
+	f := newBundleFixture(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	devPub, err := enroll.GenerateKey(stateDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok := f.token(t)
+	_, auth, setBundle := startTestAuthority(t, f, tok, devPub)
+	setBundle(f.makeBundle(t, devPub, bundleBuildOpts{seq: 1, entryByte: 10}), 1)
+
+	if _, err := enroll.NewManager(stateDir).Enroll(context.Background(), &enroll.Invite{
+		Version:     enroll.InviteVersion,
+		NetworkID:   hex.EncodeToString(f.netID[:]),
+		DeviceID:    hex.EncodeToString(f.deviceID),
+		BundleToken: tok,
+		Authorities: []enroll.Authority{auth},
+	}, false); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+
+	b2 := f.makeBundle(t, devPub, bundleBuildOpts{seq: 2, entryByte: 11})
+
+	inSetPaths := make(chan struct{})
+	releaseSetPaths := make(chan struct{})
+	wantErr := errors.New("shutdown boom")
+	rt := newOrderedStopRuntime(func(call int) error {
+		if call == 1 {
+			close(inSetPaths)
+			<-releaseSetPaths
+		}
+		return nil
+	})
+	rt.onShutdown = func() error { return wantErr }
+
+	call := 0
+	r := NewRunner()
+	r.stopTimeout = 30 * time.Millisecond
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		call++
+		if call == 1 {
+			return rt, &fakeStatus{}, nil
+		}
+		return newOrderedStopRuntime(nil), &fakeStatus{}, nil
+	}
+
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	applyErrCh := make(chan error, 1)
+	go func() {
+		applyErrCh <- r.ApplyBundle(b2)
+	}()
+	waitFor(t, inSetPaths, "SetPaths entry")
+
+	if err := r.Stop(); !errors.Is(err, errStopTimeout) {
+		close(releaseSetPaths)
+		t.Fatalf("Stop err = %v, want %v", err, errStopTimeout)
+	}
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); !errors.Is(err, errStopping) {
+		close(releaseSetPaths)
+		t.Fatalf("Start while stopping err = %v, want %v", err, errStopping)
+	}
+
+	r.mu.Lock()
+	sf := r.stopping
+	r.mu.Unlock()
+	if sf == nil {
+		close(releaseSetPaths)
+		t.Fatal("expected pending stopFlight")
+	}
+
+	close(releaseSetPaths)
+	waitFor(t, sf.done, "late stop completion")
+	_ = <-applyErrCh
+
+	if got := rt.shutdownCount(); got != 1 {
+		t.Fatalf("Shutdown called %d times, want 1", got)
+	}
+	if st := r.Status(); st.Running || st.State != stateError || st.LastError != "shutdown boom" {
+		t.Fatalf("status after failed late shutdown = %+v, want error %q", st, wantErr)
+	}
+
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start after failed late shutdown: %v", err)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+// TestStopTimesOutWhileShutdownInFlightCallsShutdownOnce deterministically
+// reproduces the boundary where the close goroutine has already won the applier
+// lock and entered rt.Shutdown() when Stop's timeout expires. Shutdown must
+// run exactly once, the runner must stay in stateStopping (rejecting Start)
+// until Shutdown returns, and restart must succeed afterwards.
+func TestStopTimesOutWhileShutdownInFlightCallsShutdownOnce(t *testing.T) {
+	f := newBundleFixture(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	devPub, err := enroll.GenerateKey(stateDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok := f.token(t)
+	_, auth, setBundle := startTestAuthority(t, f, tok, devPub)
+	setBundle(f.makeBundle(t, devPub, bundleBuildOpts{seq: 1, entryByte: 10}), 1)
+
+	if _, err := enroll.NewManager(stateDir).Enroll(context.Background(), &enroll.Invite{
+		Version:     enroll.InviteVersion,
+		NetworkID:   hex.EncodeToString(f.netID[:]),
+		DeviceID:    hex.EncodeToString(f.deviceID),
+		BundleToken: tok,
+		Authorities: []enroll.Authority{auth},
+	}, false); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+
+	b2 := f.makeBundle(t, devPub, bundleBuildOpts{seq: 2, entryByte: 11})
+
+	inSetPaths := make(chan struct{})
+	releaseSetPaths := make(chan struct{})
+	inShutdown := make(chan struct{})
+	releaseShutdown := make(chan struct{})
+	var shutdownOnce sync.Once
+
+	rt := newOrderedStopRuntime(func(call int) error {
+		if call == 1 {
+			close(inSetPaths)
+			<-releaseSetPaths
+		}
+		return nil
+	})
+	rt.onShutdown = func() error {
+		shutdownOnce.Do(func() { close(inShutdown) })
+		<-releaseShutdown
+		return nil
+	}
+
+	newRuntimeCalls := 0
+	r := NewRunner()
+	r.stopTimeout = 50 * time.Millisecond
+	r.newRuntime = func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error) {
+		newRuntimeCalls++
+		if newRuntimeCalls == 1 {
+			return rt, &fakeStatus{}, nil
+		}
+		return newOrderedStopRuntime(nil), &fakeStatus{}, nil
+	}
+
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	r.mu.Lock()
+	applier := r.applier
+	r.mu.Unlock()
+
+	applyErrCh := make(chan error, 1)
+	go func() {
+		applyErrCh <- r.ApplyBundle(b2)
+	}()
+	waitFor(t, inSetPaths, "SetPaths entry")
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.Stop()
+	}()
+
+	// Wait until Stop has begun closing the applier, then release SetPaths so
+	// the close goroutine wins the lock and enters rt.Shutdown() while Stop's
+	// timeout timer is still running.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !applier.closing.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	if !applier.closing.Load() {
+		close(releaseSetPaths)
+		close(releaseShutdown)
+		t.Fatal("Stop did not mark applier closing")
+	}
+	close(releaseSetPaths)
+	waitFor(t, inShutdown, "rt.Shutdown entry")
+
+	// Stop must time out while rt.Shutdown() is still in flight.
+	if err := <-stopErrCh; !errors.Is(err, errStopTimeout) {
+		close(releaseShutdown)
+		t.Fatalf("Stop err = %v, want %v", err, errStopTimeout)
+	}
+	if st := r.Status(); st.Running || st.State != stateStopping {
+		close(releaseShutdown)
+		t.Fatalf("status while Shutdown in flight = %+v, want stateStopping", st)
+	}
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); !errors.Is(err, errStopping) {
+		close(releaseShutdown)
+		t.Fatalf("Start while Shutdown in flight err = %v, want %v", err, errStopping)
+	}
+	if newRuntimeCalls != 1 {
+		close(releaseShutdown)
+		t.Fatalf("newRuntime called %d times while Shutdown in flight, want 1", newRuntimeCalls)
+	}
+
+	r.mu.Lock()
+	sf := r.stopping
+	r.mu.Unlock()
+	if sf == nil {
+		close(releaseShutdown)
+		t.Fatal("expected pending stopFlight while Shutdown in flight")
+	}
+
+	close(releaseShutdown)
+	waitFor(t, sf.done, "stop completion after Shutdown")
+	waitFor(t, rt.shutdownDone, "rt.Shutdown completion")
+	if err := <-applyErrCh; !errors.Is(err, errApplierClosed) {
+		t.Fatalf("ApplyBundle err = %v, want %v", err, errApplierClosed)
+	}
+	if got := rt.shutdownCount(); got != 1 {
+		t.Fatalf("Shutdown called %d times, want 1", got)
+	}
+	if st := r.Status(); st.Running || st.State != stateStopped || st.LastError != "" {
+		t.Fatalf("status after Shutdown completed = %+v, want stopped", st)
+	}
+
+	if err := r.Start(&Config{TunFD: 12, StateDir: stateDir, DisableAutoUpdate: true}, &fakeProtector{}); err != nil {
+		t.Fatalf("Start after Shutdown completed: %v", err)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+// TestApplierCloseShutdownExactlyOnce checks single-owner shutdown semantics
+// across fast path, waited completion, and timeout paths.
+func TestApplierCloseShutdownExactlyOnce(t *testing.T) {
+	t.Run("fast_path", func(t *testing.T) {
+		ap := &bundleApplier{}
+		var calls int
+		if ok := ap.close(time.Second, func() { calls++ }); !ok {
+			t.Fatal("expected close to return true on uncontended lock")
+		}
+		if calls != 1 || !ap.closed {
+			t.Fatalf("calls=%d closed=%v, want 1, true", calls, ap.closed)
+		}
+	})
+
+	t.Run("timeout_while_locked", func(t *testing.T) {
+		ap := &bundleApplier{}
+		ap.mu.Lock()
+		var mu sync.Mutex
+		var calls int
+		done := make(chan struct{})
+		if ok := ap.close(20*time.Millisecond, func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			close(done)
+		}); ok {
+			ap.mu.Unlock()
+			t.Fatal("expected close to time out while ap.mu is held")
+		}
+		mu.Lock()
+		if calls != 0 {
+			mu.Unlock()
+			ap.mu.Unlock()
+			t.Fatalf("shutdown ran before ap.mu was released: calls=%d", calls)
+		}
+		mu.Unlock()
+		ap.mu.Unlock()
+		waitFor(t, done, "late shutdown")
+		mu.Lock()
+		got := calls
+		mu.Unlock()
+		if got != 1 || !ap.closed {
+			t.Fatalf("calls=%d closed=%v, want 1, true", got, ap.closed)
+		}
+	})
+
+	t.Run("waited_and_completed", func(t *testing.T) {
+		ap := &bundleApplier{}
+		ap.mu.Lock()
+		var mu sync.Mutex
+		var calls int
+		okCh := make(chan bool, 1)
+		go func() {
+			okCh <- ap.close(2*time.Second, func() {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+			})
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !ap.closing.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		ap.mu.Unlock()
+		if ok := <-okCh; !ok {
+			t.Fatal("expected close to return true after ap.mu released")
+		}
+		mu.Lock()
+		got := calls
+		mu.Unlock()
+		if got != 1 || !ap.closed {
+			t.Fatalf("calls=%d closed=%v, want 1, true", got, ap.closed)
+		}
+	})
 }
 
 // TestStopWaitsForInFlightSetPathsBeforeShutdown verifies that when an in-flight
@@ -1690,6 +2065,9 @@ func TestStopWaitsForInFlightSetPathsBeforeShutdown(t *testing.T) {
 	if !shutdownCalled || overlap || afterShutdown != 0 || calls != 1 {
 		t.Fatalf("unexpected runtime ordering: calls=%d afterShutdown=%d shutdownCalled=%v overlap=%v",
 			calls, afterShutdown, shutdownCalled, overlap)
+	}
+	if got := rt.shutdownCount(); got != 1 {
+		t.Fatalf("Shutdown called %d times, want 1", got)
 	}
 	if st := r.Status(); st.Running || st.State != stateStopped {
 		t.Fatalf("status after Stop = %+v, want stopped", st)
