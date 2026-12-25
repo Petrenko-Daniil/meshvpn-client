@@ -158,13 +158,14 @@ require (
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f // indirect
-	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/mobile v0.0.0-20261210021432-8278c22f72ca // indirect
+	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	golang.org/x/tools v0.53.0 // indirect
+	golang.org/x/tools v0.54.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
@@ -178,7 +179,7 @@ require (
 	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
 	github.com/sagernet/sing-box v1.14.9
 	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc
-	golang.org/x/net v0.64.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	meshvpn.local/core v0.0.0
 	meshvpn.local/engine v0.0.0
@@ -205,3 +206,5 @@ replace (
 	github.com/sagernet/sing-vmess => ../engine/third_party/sing-vmess
 	github.com/sagernet/wireguard-go => ../engine/third_party/sing-box-lx/submodules/wireguard-go
 )
+
+tool golang.org/x/mobile/cmd/gobind

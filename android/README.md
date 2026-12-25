@@ -1,11 +1,10 @@
 # MeshVPN Android App
 
-> **Status: NOT YET COMPILED.** This project was authored on a host without the
-> Android SDK, NDK, Gradle, Kotlin compiler, or `gomobile`. Neither the
-> `gomobile bind` AAR nor the Gradle APK nor the JUnit unit tests have been
-> compiled or executed yet. Treat every dependency version, Android API call,
-> and `gomobile` Java signature binding as unverified until built with an
-> Android toolchain.
+> **Status: COMPILED & UNIT-TESTED (NOT YET DEVICE-TESTED).** The `gomobile bind`
+> AAR (`android/arm64`), JVM unit tests, Android Lint (`lintDebug`), and debug
+> APK have been built and verified with Android SDK 35, NDK 27.2.12479018,
+> Gradle 8.11.1, and Go 1.27.5. Runtime behavior on real Android devices
+> (VpnService, Always-on / Lockdown, IPv6 capture, OEM ROMs) remains unverified.
 
 Minimal Android `VpnService` client for MeshVPN wrapping the gomobile-bindable
 Go package [`client/androidvpn`](../androidvpn/vpn.go).
@@ -145,11 +144,14 @@ Always-on VPN** AND **Block connections without VPN** (Lockdown mode):
 - **Pre-API 29 devices:** `isAlwaysOn` and `isLockdownEnabled` are unavailable, so the UI shows an unknown status and directs the user to check system settings.
 - **Unestablished TUN failure:** if `VpnService.Builder.establish()` itself returns `null` (or fails before a TUN fd exists), the app cannot hold a TUN blackhole; only OS Lockdown prevents leaks.
 
-## Unverified assumptions to check on first SDK build
+## Build verification status & remaining device checks
 
-1. **Gradle / AGP / Kotlin / AndroidX versions** (`AGP 8.7.3`, `Gradle 8.9`, `Kotlin 2.0.21`, `compileSdk 35`, `core-ktx 1.15.0`, `appcompat 1.7.0`, `lifecycle-runtime-ktx 2.8.7`, `kotlinx-coroutines-android 1.9.0`, `junit 4.13.2`).
-2. **`gomobile bind` generated Java names & package:** with `-javapkg=org.meshvpn.core ./androidvpn`, the Java package is expected to be `org.meshvpn.core.androidvpn` with `Androidvpn.newRunner()`, explicit getters/setters `setTunFD`/`setMTU`/`setDNSServer`/`setIPv4Only`/`getPathID`/`getRunning`/etc., and `Protector.protect(int)` throwing `Exception`.
-3. **`gomobile bind` compatibility with `meshvpn.local/client/androidvpn`** (Go 1.27.5 + `sing-box-lx` + `CLIENT_TAGS` including `with_gvisor`, `with_awg`, `with_utls`, `with_quic`, `with_xhttp`).
+Verified on SDK build (Go 1.27.5, NDK 27.2.12479018, SDK 35, Gradle 8.11.1):
+1. **Gradle / AGP / Kotlin / AndroidX versions** (`AGP 8.7.3`, `Kotlin 2.0.21`, `compileSdk 35`, `core-ktx 1.15.0`, `appcompat 1.7.0`, `lifecycle-runtime-ktx 2.8.7`, `kotlinx-coroutines-android 1.9.0`, `junit 4.13.2`).
+2. **`gomobile bind` generated Java names & package:** `-javapkg=org.meshvpn.core ./androidvpn` produces `org.meshvpn.core.androidvpn` matching `EngineBridge.kt` (`Androidvpn.newRunner()`, `Config` getters/setters, `Protector.protect(int) throws Exception`, `Runner`, `Status`).
+3. **`gomobile bind` compatibility with `meshvpn.local/client/androidvpn`** (Go 1.27.5 + `sing-box-lx` + `CLIENT_TAGS` including `with_gvisor`, `with_awg`, `with_utls`, `with_quic`, `with_xhttp`) with `golang.org/x/mobile/cmd/gobind` recorded as a `tool` dependency in `client/go.mod`.
+
+Still unverified without a real Android device:
 4. **`VpnService.Builder.addRoute("::", 0)` without an IPv6 `addAddress`:** expected to capture/block IPv6 on modern Android; some OEM ROMs may reject `::/0` without an IPv6 address (e.g. ULA `fd00::/126`) and should be tested on real devices.
 5. **Foreground service type `specialUse`:** avoids `SecurityException` if `startForeground()` runs before `establish()` during Always-on boot; verify Android 14/15 runtime behavior and Play Store policy (versus `systemExempted`).
 6. **`VpnService` `android:exported="false"` with `BIND_VPN_SERVICE`:** verify Always-on VPN launch works on target Android versions and OEM skins.
