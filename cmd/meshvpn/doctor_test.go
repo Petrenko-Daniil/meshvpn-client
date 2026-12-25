@@ -163,12 +163,10 @@ func TestDoctorHealthyAndNoSecrets(t *testing.T) {
 	var textBuf bytes.Buffer
 	formatDoctor(&textBuf, rep)
 	combined := string(jb) + "\n" + textBuf.String()
-	// The authority_list check shows scheme://host:port by design; the host
-	// may appear nowhere else.
-	if !strings.Contains(combined, "https://auth-secret.example.invalid:8443") {
-		t.Fatalf("doctor output lacks the redacted authority:\n%s", combined)
+	al := doctorCheckByName(t, rep, authorityListCheckName)
+	if al.Status != doctorOK || al.Detail != "source=invite, entries=1" {
+		t.Fatalf("authority_list = %+v, want ok with source=invite, entries=1", al)
 	}
-	combined = strings.ReplaceAll(combined, "https://auth-secret.example.invalid:8443", "")
 	for _, forbidden := range []string{
 		tok,
 		hex.EncodeToString(key.Private[:]),
@@ -176,7 +174,9 @@ func TestDoctorHealthyAndNoSecrets(t *testing.T) {
 		hex.EncodeToString(f.netID[:]),
 		hex.EncodeToString(f.deviceID),
 		auth.URL,
+		"https://auth-secret.example.invalid:8443",
 		"auth-secret.example.invalid",
+		":8443",
 		auth.PinKey,
 		auth.PinID,
 		"198.51.100.42",
@@ -232,7 +232,9 @@ func TestDoctorRedactsSecretsInErrors(t *testing.T) {
 		"198.51.100.77",
 		"2001:db8::1",
 		"2001:db8::2",
+		"https://auth-secret.example.invalid:8443",
 		"auth-secret.example.invalid",
+		":8443",
 		tok,
 		privHex,
 		pubHex,
@@ -243,7 +245,7 @@ func TestDoctorRedactsSecretsInErrors(t *testing.T) {
 		"tok999",
 		"should-never-appear",
 	} {
-		if strings.Contains(strings.ReplaceAll(out, "https://auth-secret.example.invalid:8443", ""), forbidden) {
+		if strings.Contains(out, forbidden) {
 			t.Fatalf("redacted output still contains %q: %s", forbidden, out)
 		}
 	}
@@ -753,13 +755,20 @@ func TestDoctorAndStatusCLIEnrolledNoSecrets(t *testing.T) {
 			}
 		}
 	}
-	// Authority addresses are shown as scheme://host:port only.
-	want := "https://" + closedAddr
-	if !strings.Contains(docOut.String(), want) {
-		t.Fatalf("doctor --json does not show the redacted authority %q:\n%s", want, docOut.String())
+	// status --json shows scheme://host:port only; doctor --json redacts
+	// authority host and port completely (docs/CLIENT.md §12.4).
+	wantStatus := "https://" + closedAddr
+	if !strings.Contains(statOut.String(), wantStatus) {
+		t.Fatalf("status --json does not show the redacted authority %q:\n%s", wantStatus, statOut.String())
 	}
-	if !strings.Contains(statOut.String(), want) {
-		t.Fatalf("status --json does not show the redacted authority %q:\n%s", want, statOut.String())
+	_, closedPort, err := net.SplitHostPort(closedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{wantStatus, closedAddr, "127.0.0.1", ":" + closedPort} {
+		if strings.Contains(docOut.String(), forbidden) {
+			t.Fatalf("doctor --json leaked authority address component %q:\n%s", forbidden, docOut.String())
+		}
 	}
 }
 
