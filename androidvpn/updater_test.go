@@ -1746,7 +1746,9 @@ func TestStopLateShutdownErrorThenRestart(t *testing.T) {
 
 	close(releaseSetPaths)
 	waitFor(t, sf.done, "late stop completion")
-	<-applyErrCh
+	if err := <-applyErrCh; err != nil {
+		t.Logf("apply that overlapped Stop: %v", err)
+	}
 
 	if got := rt.shutdownCount(); got != 1 {
 		t.Fatalf("Shutdown called %d times, want 1", got)
