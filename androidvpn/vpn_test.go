@@ -1,6 +1,7 @@
 package androidvpn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -26,11 +27,13 @@ func (p *fakeProtector) Protect(fd int32) error {
 }
 
 type fakeRuntime struct {
-	started  bool
-	stopped  bool
-	startErr error
-	stopErr  error
-	dropped  uint64
+	started     bool
+	stopped     bool
+	startErr    error
+	stopErr     error
+	dropped     uint64
+	controlAddr string
+	setPathsErr error
 }
 
 func (f *fakeRuntime) Start() error {
@@ -47,6 +50,12 @@ func (f *fakeRuntime) Shutdown() error {
 }
 
 func (f *fakeRuntime) Dropped() uint64 { return f.dropped }
+
+func (f *fakeRuntime) SetPaths(context.Context, []path.Candidate, []path.PathID) error {
+	return f.setPathsErr
+}
+
+func (f *fakeRuntime) ControlAddr() string { return f.controlAddr }
 
 type fakeStatus struct {
 	snap    agent.Snapshot

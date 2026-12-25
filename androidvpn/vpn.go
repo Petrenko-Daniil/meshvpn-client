@@ -5,6 +5,7 @@
 package androidvpn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -80,6 +81,13 @@ type Config struct {
 	PathsFile string
 	// LogLevel is the engine log level (default "warn").
 	LogLevel string
+	// DisableAutoUpdate disables background signed-bundle polling when true.
+	// By default background updates run whenever enrolled with authorities and
+	// PathsFile is empty.
+	DisableAutoUpdate bool
+	// UpdateIntervalSeconds overrides the background bundle poll interval in
+	// seconds. Zero uses enroll.DefaultUpdateInterval (5 minutes).
+	UpdateIntervalSeconds int64
 }
 
 // Status is a secret-free snapshot of the current VPN session state.
@@ -113,6 +121,8 @@ type runtimeHandle interface {
 	Start() error
 	Shutdown() error
 	Dropped() uint64
+	SetPaths(ctx context.Context, cands []path.Candidate, rebuild []path.PathID) error
+	ControlAddr() string
 }
 
 type engineRuntime struct {
@@ -138,6 +148,12 @@ func (rt *engineRuntime) Shutdown() error {
 
 func (rt *engineRuntime) Dropped() uint64 { return rt.eng.Dropped() }
 
+func (rt *engineRuntime) SetPaths(ctx context.Context, cands []path.Candidate, rebuild []path.PathID) error {
+	return rt.agent.SetPaths(ctx, cands, rebuild)
+}
+
+func (rt *engineRuntime) ControlAddr() string { return rt.eng.ControlAddr() }
+
 type statusSource interface {
 	Snapshot() agent.Snapshot
 	Primary(key string) path.PathID
@@ -150,9 +166,12 @@ type startFlight struct {
 
 // Runner manages one in-process MeshVPN client session for Android VpnService.
 type Runner struct {
-	newRuntime func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
-	loadConfig func(stateDir, pathsFile string, now func() time.Time) (*loadedConfig, error)
-	now        func() time.Time
+	newRuntime   func(engine.Config, *pathconf.File) (runtimeHandle, statusSource, error)
+	loadConfig   func(stateDir, pathsFile string, now func() time.Time) (*loadedConfig, error)
+	now          func() time.Time
+	newManager   func(stateDir string) *enroll.Manager
+	updaterClock enroll.UpdaterClock
+	updateJitter time.Duration
 
 	mu            sync.Mutex
 	state         string
@@ -166,6 +185,15 @@ type Runner struct {
 	rt            runtimeHandle
 	snap          statusSource
 	recorder      *telemetry.Recorder
+
+	stateDir      string
+	fromBundle    bool
+	live          *liveConfig
+	applier       *bundleApplier
+	fallback      []enroll.Channel
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
+	sessionWG     *sync.WaitGroup
 }
 
 // NewRunner returns a stopped Runner configured with the default embedded
@@ -182,11 +210,21 @@ func NewRunner() *Runner {
 func defaultNewRuntime(engCfg engine.Config, cfg *pathconf.File) (runtimeHandle, statusSource, error) {
 	a := agent.New(agent.Config{}, cfg.Candidates())
 	engCfg.Decider = a.Decider()
-	engCfg.Resolver = cfg.MarkedResolver(0)
-	engCfg.ProbeTarget = cfg.Probe.Target
-	engCfg.ProbeTargetFor = cfg.ProbeTargetOf
-	engCfg.ProbeLightPath = cfg.Probe.LightPath
-	engCfg.ProbeDeepPath = cfg.Probe.DeepPath
+	if engCfg.Resolver == nil {
+		engCfg.Resolver = cfg.MarkedResolver(0)
+	}
+	if engCfg.ProbeTarget == "" {
+		engCfg.ProbeTarget = cfg.Probe.Target
+	}
+	if engCfg.ProbeTargetFor == nil {
+		engCfg.ProbeTargetFor = cfg.ProbeTargetOf
+	}
+	if engCfg.ProbeLightPath == "" {
+		engCfg.ProbeLightPath = cfg.Probe.LightPath
+	}
+	if engCfg.ProbeDeepPath == "" {
+		engCfg.ProbeDeepPath = cfg.Probe.DeepPath
+	}
 	eng, err := engine.New(engCfg)
 	if err != nil {
 		return nil, nil, err
@@ -218,16 +256,18 @@ func defaultLoadConfig(stateDir, pathsFile string, now func() time.Time) (*loade
 }
 
 type validatedConfig struct {
-	tunFD     int
-	tunName   string
-	tunAddr   netip.Prefix
-	mtu       uint32
-	dnsServer string
-	ipv4Only  bool
-	stateDir  string
-	cacheDir  string
-	pathsFile string
-	logLevel  string
+	tunFD             int
+	tunName           string
+	tunAddr           netip.Prefix
+	mtu               uint32
+	dnsServer         string
+	ipv4Only          bool
+	stateDir          string
+	cacheDir          string
+	pathsFile         string
+	logLevel          string
+	disableAutoUpdate bool
+	updateInterval    time.Duration
 }
 
 func validateConfig(cfg *Config, protector Protector) (*validatedConfig, error) {
@@ -270,17 +310,25 @@ func validateConfig(cfg *Config, protector Protector) (*validatedConfig, error) 
 	if logLevel == "" {
 		logLevel = defaultLogLevel
 	}
+	if cfg.UpdateIntervalSeconds < 0 {
+		return nil, fmt.Errorf("androidvpn: invalid update interval %d", cfg.UpdateIntervalSeconds)
+	}
+	if cfg.UpdateIntervalSeconds > math.MaxInt64/int64(time.Second) {
+		return nil, fmt.Errorf("androidvpn: update interval %d overflows duration", cfg.UpdateIntervalSeconds)
+	}
 	return &validatedConfig{
-		tunFD:     int(cfg.TunFD),
-		tunName:   cfg.TunName,
-		tunAddr:   tunAddr,
-		mtu:       uint32(cfg.MTU),
-		dnsServer: dnsServer,
-		ipv4Only:  cfg.IPv4Only,
-		stateDir:  stateDir,
-		cacheDir:  cacheDir,
-		pathsFile: strings.TrimSpace(cfg.PathsFile),
-		logLevel:  logLevel,
+		tunFD:             int(cfg.TunFD),
+		tunName:           cfg.TunName,
+		tunAddr:           tunAddr,
+		mtu:               uint32(cfg.MTU),
+		dnsServer:         dnsServer,
+		ipv4Only:          cfg.IPv4Only,
+		stateDir:          stateDir,
+		cacheDir:          cacheDir,
+		pathsFile:         strings.TrimSpace(cfg.PathsFile),
+		logLevel:          logLevel,
+		disableAutoUpdate: cfg.DisableAutoUpdate,
+		updateInterval:    time.Duration(cfg.UpdateIntervalSeconds) * time.Second,
 	}, nil
 }
 
@@ -323,6 +371,14 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		r.running = false
 		r.rt = nil
 		r.snap = nil
+		r.live = nil
+		r.applier = nil
+		r.fallback = nil
+		r.sessionCtx = nil
+		r.sessionCancel = nil
+		r.sessionWG = nil
+		r.stateDir = ""
+		r.fromBundle = false
 		r.startedAt = time.Time{}
 		r.state = state
 		r.lastError = lastErr
@@ -402,17 +458,16 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return stopCanceled(nil)
 	}
 
-	paths := make(map[path.PathID]pathMeta, len(loaded.file.Paths))
-	for _, p := range loaded.file.Paths {
-		exit := p.Exit
-		if exit == p.Entry {
-			exit = ""
-		}
-		paths[p.ID] = pathMeta{entry: p.Entry, exit: exit, transport: p.Transport}
-	}
+	paths := buildPathMeta(loaded.file)
+	live := newLiveConfig(loaded.file)
 
 	engCfg := engine.Config{
-		LogLevel: vc.logLevel,
+		LogLevel:       vc.logLevel,
+		Resolver:       live.resolver(),
+		ProbeTarget:    loaded.file.Probe.Target,
+		ProbeTargetFor: live.probeTargetFor,
+		ProbeLightPath: loaded.file.Probe.LightPath,
+		ProbeDeepPath:  loaded.file.Probe.DeepPath,
 		Protect: func(fd int) error {
 			if fd < 0 || fd > math.MaxInt32 {
 				return fmt.Errorf("androidvpn: socket fd %d out of int32 range", fd)
@@ -429,6 +484,21 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 			IPv4Only:  vc.ipv4Only,
 		},
 	}
+	var tunnelInfo *enroll.TunnelInfo
+	hasAuthorities := false
+	if vc.pathsFile == "" {
+		hasAuthorities = hasConfiguredAuthorities(vc.stateDir, r.now)
+		if hasAuthorities {
+			if ti, tiErr := enroll.NewTunnelInfo(); tiErr == nil {
+				tunnelInfo = ti
+				engCfg.Control = &engine.ControlConfig{
+					Listen:   "127.0.0.1:0",
+					Username: ti.Username,
+					Password: ti.Password,
+				}
+			}
+		}
+	}
 
 	rt, snap, err := r.newRuntime(engCfg, loaded.file)
 	if err != nil {
@@ -442,21 +512,93 @@ func (r *Runner) Start(cfg *Config, protector Protector) error {
 		return failWithShutdown(err, shutdownErr)
 	}
 
+	var fallback []enroll.Channel
+	if tunnelInfo != nil {
+		if ctrlAddr := rt.ControlAddr(); ctrlAddr != "" {
+			ti := *tunnelInfo
+			ti.Proxy = ctrlAddr
+			fallback = []enroll.Channel{ti.Channel()}
+		}
+	}
+
+	applier := &bundleApplier{
+		live:       live,
+		setter:     rt,
+		appliedSeq: loaded.bundleSeq,
+		onApplied: func(next *pathconf.File, seq uint64, lastErr string) {
+			nextPaths := buildPathMeta(next)
+			r.mu.Lock()
+			if r.running && r.rt == rt {
+				r.paths = nextPaths
+				r.bundleSeq = seq
+				if lastErr != "" {
+					r.lastError = sanitizeErr(errors.New(lastErr))
+				} else {
+					r.lastError = ""
+				}
+			}
+			r.mu.Unlock()
+		},
+		onError: func(err error) {
+			r.mu.Lock()
+			if r.running && r.rt == rt {
+				r.lastError = sanitizeErr(err)
+			}
+			r.mu.Unlock()
+		},
+	}
+
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	sessionWG := &sync.WaitGroup{}
+	startUpdater := vc.pathsFile == "" && !vc.disableAutoUpdate && hasAuthorities
+
 	r.mu.Lock()
 	if r.stopRequested {
 		r.mu.Unlock()
+		sessionCancel()
 		return stopCanceled(rt)
 	}
 	r.rt = rt
 	r.snap = snap
+	r.live = live
+	r.applier = applier
 	r.paths = paths
 	r.bundleSeq = loaded.bundleSeq
+	r.stateDir = vc.stateDir
+	r.fromBundle = vc.pathsFile == ""
+	r.fallback = fallback
+	r.sessionCtx = sessionCtx
+	r.sessionCancel = sessionCancel
+	r.sessionWG = sessionWG
 	r.startedAt = r.now().UTC()
 	r.running = true
 	r.state = stateConnecting
 	r.lastError = ""
 	r.starting = nil
+	if startUpdater {
+		sessionWG.Add(1)
+	}
 	r.mu.Unlock()
+
+	if startUpdater {
+		mgr := r.makeManager(vc.stateDir, fallback)
+		u := &enroll.Updater{
+			Manager:  mgr,
+			Apply:    applier.apply,
+			Applied:  loaded.bundleSeq,
+			Interval: vc.updateInterval,
+			Jitter:   updaterJitter(vc.updateInterval, r.updateJitter),
+			Backoff:  updaterBackoff(vc.updateInterval),
+			Clock:    r.updaterClock,
+		}
+		go func() {
+			defer sessionWG.Done()
+			if sessionCtx.Err() != nil {
+				return
+			}
+			u.Run(sessionCtx)
+		}()
+	}
 	// The recorder is deliberately local to the app-private state directory.
 	// Failure to open it must not prevent VPN connectivity.
 	if rec, recErr := telemetry.Open(telemetry.Config{Dir: filepath.Join(vc.stateDir, "telemetry")}); recErr == nil {
@@ -499,12 +641,29 @@ func (r *Runner) Stop() error {
 	}
 	rt := r.rt
 	rec := r.recorder
+	cancel := r.sessionCancel
+	wg := r.sessionWG
 	r.recorder = nil
 	r.rt = nil
 	r.snap = nil
+	r.live = nil
+	r.applier = nil
+	r.fallback = nil
+	r.sessionCtx = nil
+	r.sessionCancel = nil
+	r.sessionWG = nil
+	r.stateDir = ""
+	r.fromBundle = false
 	r.running = false
 	r.state = stateStopping
 	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if wg != nil {
+		waitGroupTimeout(wg, updaterStopTimeout)
+	}
 
 	err := rt.Shutdown()
 	if rec != nil {
@@ -615,6 +774,21 @@ func deriveState(infos []path.Info, primary path.PathID) (state, pathID, pathSta
 		return stateConnecting, string(best.Path), best.State.String()
 	}
 	return stateDegraded, string(best.Path), best.State.String()
+}
+
+func buildPathMeta(cfg *pathconf.File) map[path.PathID]pathMeta {
+	if cfg == nil {
+		return nil
+	}
+	paths := make(map[path.PathID]pathMeta, len(cfg.Paths))
+	for _, p := range cfg.Paths {
+		exit := p.Exit
+		if exit == p.Entry {
+			exit = ""
+		}
+		paths[p.ID] = pathMeta{entry: p.Entry, exit: exit, transport: p.Transport}
+	}
+	return paths
 }
 
 func clampInt64(v uint64) int64 {
